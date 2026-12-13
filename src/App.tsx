@@ -1,10 +1,13 @@
-import React, { Suspense, lazy, useEffect } from 'react';
-import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
+import { Suspense, lazy, useEffect } from 'react';
+import { BrowserRouter as Router, Routes, Route, matchPath, useLocation } from 'react-router-dom';
+import { LiquidBackground } from './components/LiquidBackground';
 import { Navbar } from './components/Navbar';
-import { SettingsProvider, useSettings } from './context/SettingsContext';
+import { SettingsProvider } from './context/SettingsContext';
 import { Loader2 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { LazyMotion, MotionConfig, domAnimation } from 'motion/react';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
+import { RouteErrorBoundary } from './components/RouteErrorBoundary';
+import { AcademicHome } from './pages/AcademicHome';
 
 const HotTopics = lazy(() => import('./pages/HotTopics').then(m => ({ default: m.HotTopics })));
 const StudyRoom = lazy(() => import('./pages/StudyRoom').then(m => ({ default: m.StudyRoom })));
@@ -18,87 +21,89 @@ const LexoraExperience = lazy(() => import('./pages/Lexora/AppExperience').then(
 const NotFound = lazy(() => import('./pages/NotFound').then(m => ({ default: m.NotFound })));
 
 const LoadingFallback = () => (
-  <div className="flex-1 flex flex-col items-center justify-center p-20 gap-4 opacity-50">
-    <Loader2 size={32} className="animate-spin text-ts-primary" />
-    <span className="text-[10px] font-medium uppercase tracking-[0.4em] text-ts-muted">Loading...</span>
+  <div className="flex flex-1 items-center justify-center p-12">
+    <div role="status" className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm text-ts-body">
+      <Loader2 aria-hidden="true" size={17} className="animate-spin text-ts-primary-ink" />
+      Loading…
+    </div>
   </div>
 );
 
-const AnimatedAppContent = () => {
-  const location = useLocation();
-  const { language } = useSettings();
+const blogMetadata = ['Blog · TemporalSync', 'Browse articles from the TemporalSync blog.'] as const;
+
+const routeMetadata: Record<string, readonly [string, string]> = {
+  '/': ['Junli Wang · TemporalSync', 'Personal academic homepage: research interests, publications, education, and open-source tools.'],
+  '/blog': blogMetadata,
+  '/blog/:id': ['Blog Article · TemporalSync', 'Read this article on the TemporalSync blog.'],
+  '/hot': ['AI Feed · TemporalSync', 'Browse recent AI news and trending topics.'],
+  '/work': ['Tools · TemporalSync', 'Find writing, reading, and publishing tools from TemporalSync.'],
+  '/settings': ['Settings · TemporalSync', 'Manage your appearance and display preferences in TemporalSync.'],
+  '/admin': ['Dashboard · TemporalSync', 'Open the TemporalSync blog administration dashboard.'],
+  '/shiyun-wechat-md': ['WeChat Post Formatter · TemporalSync', 'Format Markdown for WeChat public account posts.'],
+  '/md2red': ['Xiaohongshu Card Formatter · TemporalSync', 'Turn Markdown into cards for Xiaohongshu.'],
+  '/lexora': ['Lexora · Contextual Term Explanations', 'Understand professional terms in context.'],
+  '/lexora/app': ['Lexora Concept Hub · TemporalSync', 'Look up concepts, explore their relationships, and ask an AI tutor.'],
+  '*': ['Page Not Found · TemporalSync', 'The requested TemporalSync page could not be found.'],
+};
+
+function ScrollToTop() {
+  const { pathname } = useLocation();
 
   useEffect(() => {
-    const routeTitles: Record<string, Record<string, string>> = {
-      zh: {
-        '/': '博客 · TemporalSync',
-        '/hot': 'AI 速递 · TemporalSync',
-        '/work': '工具集 · TemporalSync',
-        '/blog': '博客 · TemporalSync',
-        '/settings': '设置 · TemporalSync',
-        '/admin': '控制台 · TemporalSync',
-        '/shiyun-wechat-md': '微信排版转换器 · TemporalSync',
-        '/md2red': '小红书卡片生成器 · TemporalSync',
-        '/lexora': 'Lexora · 专业术语解读',
-        '/lexora/app': 'Lexora 概念智库 · TemporalSync'
-      },
-      en: {
-        '/': 'Blog · TemporalSync',
-        '/hot': 'AI Feed · TemporalSync',
-        '/work': 'Tools · TemporalSync',
-        '/blog': 'Blog · TemporalSync',
-        '/settings': 'Settings · TemporalSync',
-        '/admin': 'Dashboard · TemporalSync',
-        '/shiyun-wechat-md': 'WeChat Post Formatter · TemporalSync',
-        '/md2red': 'Xiaohongshu Card Formatter · TemporalSync',
-        '/lexora': 'Lexora · Contextual Term Explanations',
-        '/lexora/app': 'Lexora Concept Hub · TemporalSync'
-      }
-    };
+    if (!window.location.hash) window.scrollTo(0, 0);
+  }, [pathname]);
 
-    const path = location.pathname;
-    const titles = routeTitles[language] || routeTitles.en;
-    if (titles[path]) {
-      document.title = titles[path];
-    } else if (path.startsWith('/blog/')) {
-      document.title = language === 'zh' ? '博客文章 · TemporalSync' : 'Blog Article · TemporalSync';
-    } else {
-      document.title = language === 'zh' ? '页面未找到 · TemporalSync' : 'Page Not Found · TemporalSync';
+  return null;
+}
+
+const AppContent = () => {
+  const location = useLocation();
+
+  useEffect(() => {
+    const route = Object.keys(routeMetadata).find((pattern) => matchPath(pattern, location.pathname)) ?? '*';
+    const [title, description] = routeMetadata[route];
+    document.title = title;
+
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'description';
+      document.head.appendChild(meta);
     }
-  }, [location.pathname, language]);
+    meta.content = description;
+  }, [location.pathname]);
 
   return (
-    <div className="min-h-screen relative flex flex-col font-sans selection:bg-ts-primary selection:text-white bg-ts-canvas">
+    <div className="min-h-screen relative flex flex-col font-sans selection:bg-ts-primary selection:text-white bg-transparent isolate">
+      <LiquidBackground />
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-60 focus:inline-flex focus:min-h-11 focus:items-center focus:rounded-xl focus:bg-ts-ink focus:px-4 focus:text-ts-canvas focus-visible:ring-2 focus-visible:ring-ts-primary"
+      >
+        Skip to main content
+      </a>
+      <ScrollToTop />
       <Navbar />
-  
-      <main className="flex-1 w-full mx-auto relative z-10 flex flex-col">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={location.pathname.startsWith('/blog') ? '/blog' : location.pathname}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.2, ease: 'easeOut' }}
-            className="flex-1 flex flex-col w-full"
-          >
-            <Suspense fallback={<LoadingFallback />}>
-              <Routes location={location}>
-                <Route path="/" element={<Blog />} />
-                <Route path="/hot" element={<HotTopics />} />
-                <Route path="/work" element={<StudyRoom />} />
-                <Route path="/blog" element={<Blog />} />
-                <Route path="/blog/:id" element={<Blog />} />
-                <Route path="/settings" element={<SettingsPage />} />
-                <Route path="/admin" element={<AdminPage />} />
-                <Route path="/shiyun-wechat-md" element={<WeChatConverter />} />
-                <Route path="/md2red" element={<Md2Red />} />
-                <Route path="/lexora" element={<Lexora />} />
-                <Route path="/lexora/app" element={<LexoraExperience />} />
-                <Route path="*" element={<NotFound />} />
-              </Routes>
-            </Suspense>
-          </motion.div>
-        </AnimatePresence>
+
+      <main id="main-content" tabIndex={-1} className="flex-1 w-full mx-auto relative z-10 flex flex-col">
+        <RouteErrorBoundary key={location.pathname}>
+          <Suspense fallback={<LoadingFallback />}>
+            <Routes location={location}>
+              <Route path="/" element={<AcademicHome />} />
+              <Route path="/hot" element={<HotTopics />} />
+              <Route path="/work" element={<StudyRoom />} />
+              <Route path="/blog" element={<Blog />} />
+              <Route path="/blog/:id" element={<Blog />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/admin" element={<AdminPage />} />
+              <Route path="/shiyun-wechat-md" element={<WeChatConverter />} />
+              <Route path="/md2red" element={<Md2Red />} />
+              <Route path="/lexora" element={<Lexora />} />
+              <Route path="/lexora/app" element={<LexoraExperience />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </Suspense>
+        </RouteErrorBoundary>
       </main>
     </div>
   );
@@ -108,9 +113,13 @@ export default function App() {
   return (
     <Router>
       <SettingsProvider>
-        <AppErrorBoundary>
-          <AnimatedAppContent />
-        </AppErrorBoundary>
+        <LazyMotion features={domAnimation} strict>
+          <MotionConfig reducedMotion="user">
+            <AppErrorBoundary>
+              <AppContent />
+            </AppErrorBoundary>
+          </MotionConfig>
+        </LazyMotion>
       </SettingsProvider>
     </Router>
   );

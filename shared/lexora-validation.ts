@@ -15,19 +15,45 @@ export function parseTutorInput(value: unknown): { question: string; conceptEngl
   const result = { question: value.question.trim(), conceptEnglish: '', conceptChinese: '', conciseDefinition: '' };
   for (const key of ['conceptEnglish', 'conceptChinese', 'conciseDefinition'] as const) {
     if (value[key] === undefined) continue;
-    if (typeof value[key] !== 'string' || value[key].length > 4000) throw new Error('Invalid concept context');
+    if (typeof value[key] !== 'string' || value[key].length > (key === 'conciseDefinition' ? 600 : 200)) throw new Error('Invalid concept context');
     result[key] = value[key];
   }
   return result;
 }
 
 export function parseConcept(value: unknown): Concept {
-  if (!isRecord(value) || !['id', 'domain', 'english', 'chinese', 'pronunciation', 'conciseDefinition'].every((key) => typeof value[key] === 'string') ||
-    typeof value.id !== 'string' || !value.id.trim() || !Array.isArray(value.deepExplanation) ||
-    !value.deepExplanation.every((text) => typeof text === 'string') || !Array.isArray(value.relations) ||
-    !value.relations.every((relation) => isRecord(relation) && ['id', 'english', 'chinese'].every((key) => typeof relation[key] === 'string') &&
-      ['prerequisite', 'current', 'derived', 'analogy'].includes(String(relation.type)))) throw new Error('Invalid concept response');
-  return { ...value, learningState: 'new' } as unknown as Concept;
+  if (!isRecord(value)) throw new Error('Invalid concept response');
+  const stringField = (record: Record<string, unknown>, key: string): string => {
+    const field = record[key];
+    if (typeof field !== 'string') throw new Error('Invalid concept response');
+    return field;
+  };
+  const id = stringField(value, 'id');
+  if (!id.trim() || !Array.isArray(value.deepExplanation) ||
+    !value.deepExplanation.every((text): text is string => typeof text === 'string') ||
+    !Array.isArray(value.relations)) throw new Error('Invalid concept response');
+  return {
+    id, domain: stringField(value, 'domain'), english: stringField(value, 'english'),
+    chinese: stringField(value, 'chinese'), pronunciation: stringField(value, 'pronunciation'),
+    conciseDefinition: stringField(value, 'conciseDefinition'),
+    deepExplanation: value.deepExplanation.map((text) => text), learningState: 'new',
+    relations: value.relations.map((relation) => {
+      if (!isRecord(relation)) throw new Error('Invalid concept response');
+      const type = relation.type;
+      if (type !== 'prerequisite' && type !== 'current' && type !== 'derived' && type !== 'analogy') {
+        throw new Error('Invalid concept response');
+      }
+      return { id: stringField(relation, 'id'), type, english: stringField(relation, 'english'), chinese: stringField(relation, 'chinese') };
+    }),
+  };
+}
+
+export function stripMarkdownCodeFences(raw: string): string {
+  return raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+}
+
+export function parseConceptJson(raw: string): Concept {
+  return parseConcept(JSON.parse(stripMarkdownCodeFences(raw)));
 }
 
 export function parseTutorAnswer(value: unknown): string {

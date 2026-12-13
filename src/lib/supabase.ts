@@ -1,55 +1,81 @@
-import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
+import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { hasAdminRole } from './auth';
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
-let supabaseClient: SupabaseClient | null = null;
+let supabaseClientPromise: Promise<SupabaseClient | null> | null = null;
+let missingCredentialsWarned = false;
 
-if (supabaseUrl && supabaseAnonKey) {
-  try {
-    supabaseClient = createClient(supabaseUrl, supabaseAnonKey);
-  } catch (err) {
-    console.error('[Supabase] Failed to initialize client:', err);
+async function getSupabaseClient(): Promise<SupabaseClient | null> {
+  if (!supabaseUrl || !supabaseAnonKey) {
+    if (!missingCredentialsWarned) {
+      missingCredentialsWarned = true;
+      console.warn('[Supabase] Missing credentials in environment variables.');
+    }
+    return null;
   }
-} else {
-  console.warn('[Supabase] Missing credentials in environment variables.');
+  if (!supabaseClientPromise) {
+    supabaseClientPromise = import('@supabase/supabase-js')
+      .then(({ createClient }) => createClient(supabaseUrl, supabaseAnonKey))
+      .catch((err) => {
+        console.error('[Supabase] Failed to initialize client:', err);
+        supabaseClientPromise = null;
+        return null;
+      });
+  }
+  return supabaseClientPromise;
 }
 
-export const supabase = supabaseClient;
+let hasActiveSession = false;
+
+function hasPotentialSession(): boolean {
+  if (hasActiveSession) return true;
+  try {
+    return typeof localStorage !== 'undefined' && Object.keys(localStorage).some((key) => /^sb-.*-auth-token$/.test(key));
+  } catch { return false; }
+}
+
+export async function fetchBlogs(): Promise<Record<string, unknown>[]> {
+  return loadCollection('blogs');
+}
 
 export async function getCollection(collectionName: string): Promise<Record<string, unknown>[]> {
+  return collectionName === 'blogs' ? fetchBlogs() : loadCollection(collectionName);
+}
+
+async function loadCollection(collectionName: string): Promise<Record<string, unknown>[]> {
   let isAuth = false;
-  if (supabase) {
-    const { data } = await supabase.auth.getSession();
-    if (data?.session) {
-      isAuth = true;
+  let client: SupabaseClient | null = null;
+  if (hasPotentialSession()) {
+    client = await getSupabaseClient();
+    if (client) {
+      const { data } = await client.auth.getSession();
+      isAuth = Boolean(data?.session);
+      hasActiveSession = isAuth;
     }
   }
-
-  // Use CDN proxy for blogs only if NOT authenticated.
-  // This prevents the 5-minute CDN cache from hiding newly published posts from the admin.
+  // Authenticated reads bypass the public CDN so newly published posts appear immediately.
   if (collectionName === 'blogs' && !isAuth) {
     try {
       const res = await fetch('/api/blogs', {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(8000),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          return data;
-        }
+      const data: unknown = res.ok ? await res.json() : null;
+      if (Array.isArray(data)) {
+        return data.filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null && !Array.isArray(row));
       }
     } catch (err) {
-      console.warn('[Supabase Proxy] /api/blogs fetch failed or timed out, using direct SDK client fallback:', err);
+      console.warn('[Supabase Proxy] /api/blogs fetch failed, using direct SDK client fallback:', err);
     }
   }
 
-  if (!supabase) {
+  client ??= await getSupabaseClient();
+  if (!client) {
     throw new Error('Supabase client is not initialized due to missing environment variables.');
   }
-  const { data, error } = await supabase
+  const { data, error } = await client
     .from(collectionName)
     .select('*');
   if (error) {
@@ -63,7 +89,8 @@ export async function addDocument(
   collectionName: string,
   data: Record<string, unknown>
 ): Promise<{ id: string }> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     throw new Error('Supabase client is not initialized due to missing environment variables.');
   }
   const cleanData = { ...data };
@@ -71,7 +98,7 @@ export async function addDocument(
   delete cleanData.id;
   delete cleanData._id;
 
-  const { data: inserted, error } = await supabase
+  const { data: inserted, error } = await client
     .from(collectionName)
     .insert([cleanData])
     .select();
@@ -80,7 +107,8 @@ export async function addDocument(
     throw error;
   }
   const doc = inserted?.[0];
-  return { id: doc?.id || "" };
+  if (typeof doc?.id !== 'string' || !doc.id.trim()) throw new Error('Inserted document has no valid id.');
+  return { id: doc.id };
 }
 
 export async function updateDocument(
@@ -88,14 +116,15 @@ export async function updateDocument(
   docId: string,
   data: Record<string, unknown>
 ): Promise<void> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     throw new Error('Supabase client is not initialized due to missing environment variables.');
   }
   const cleanData = { ...data };
   delete cleanData.id;
   delete cleanData._id;
 
-  const { error } = await supabase
+  const { error } = await client
     .from(collectionName)
     .update(cleanData)
     .eq('id', docId);
@@ -109,10 +138,11 @@ export async function deleteDocument(
   collectionName: string,
   docId: string
 ): Promise<void> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     throw new Error('Supabase client is not initialized due to missing environment variables.');
   }
-  const { error } = await supabase
+  const { error } = await client
     .from(collectionName)
     .delete()
     .eq('id', docId);
@@ -124,10 +154,11 @@ export async function deleteDocument(
 
 // Authentication Helpers
 export async function loginAdmin(email: string, password: string): Promise<User> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     throw new Error('Supabase client is not initialized due to missing environment variables.');
   }
-  const { data, error } = await supabase.auth.signInWithPassword({
+  const { data, error } = await client.auth.signInWithPassword({
     email,
     password,
   });
@@ -135,27 +166,32 @@ export async function loginAdmin(email: string, password: string): Promise<User>
     throw error;
   }
   if (!hasAdminRole(data.user)) {
-    await supabase.auth.signOut();
+    await client.auth.signOut();
+    hasActiveSession = false;
     throw new Error('This account does not have administrator access.');
   }
+  hasActiveSession = true;
   return data.user;
 }
 
 export async function logoutAdmin(): Promise<void> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     return;
   }
-  const { error } = await supabase.auth.signOut();
+  const { error } = await client.auth.signOut();
   if (error) {
     throw error;
   }
+  hasActiveSession = false;
 }
 
 export async function getCurrentAdminUser(): Promise<User | null> {
-  if (!supabase) {
+  const client = await getSupabaseClient();
+  if (!client) {
     return null;
   }
-  const { data: { user }, error } = await supabase.auth.getUser();
+  const { data: { user }, error } = await client.auth.getUser();
   if (error) {
     return null;
   }

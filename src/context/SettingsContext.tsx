@@ -1,115 +1,124 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 
 type Theme = 'light' | 'dark' | 'system';
 type Language = 'zh' | 'en';
+type ResolvedTheme = Exclude<Theme, 'system'>;
 
 interface SettingsContextType {
   theme: Theme;
+  resolvedTheme: ResolvedTheme;
   setTheme: (theme: Theme, event?: React.MouseEvent | MouseEvent) => void;
   accentColor: string;
   setAccentColor: (color: string) => void;
   fontSize: number;
   setFontSize: (size: number) => void;
   language: Language;
-  setLanguage: (lang: Language) => void;
   resetSettings: () => void;
 }
 
+const readStorage = (key: string): string | null => {
+  try { return localStorage.getItem(key); } catch { return null; }
+};
+const writeStorage = (key: string, value: string): void => {
+  try { localStorage.setItem(key, value); } catch { /* Settings still work in memory. */ }
+};
+const clampFontSize = (size: number): number => Number.isNaN(size) ? 100 : Math.min(110, Math.max(90, size));
+const lightAccentInk: Record<string, string> = {
+  '#6fa4ff': '#2558D4',
+  '#8b85ff': '#4F46E5',
+  '#3fd0b2': '#0D7A66',
+  '#e5a952': '#9A6300',
+  '#e87b95': '#B52B49',
+};
+const sanitizeAccentColor = (value: string | null | undefined): string => {
+  if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) && Object.hasOwn(lightAccentInk, value.toLowerCase())) {
+    return value;
+  }
+  return '#6FA4FF';
+};
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined);
 
 export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [theme, setTheme] = useState<Theme>(
-    () => (localStorage.getItem('ts-theme') as Theme) || 'dark'
-  );
-  const [accentColor, setAccentColor] = useState(
-    () => {
-      const stored = localStorage.getItem('ts-accent');
-      if (!stored || stored === '#B497CF' || stored === '#c084fc') {
-        localStorage.setItem('ts-accent', '#F9B9A6');
-        return '#F9B9A6';
-      }
-      return stored;
-    }
-  );
-  const [fontSize, setFontSize] = useState(
-    () => parseInt(localStorage.getItem('ts-font-size') || '100')
-  );
-  const [language, setLanguage] = useState<Language>(
-    () => (localStorage.getItem('ts-lang') as Language) || 'en'
-  );
+  const [theme, updateTheme] = useState<Theme>(() => {
+    const stored = readStorage('ts-theme');
+    return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'dark';
+  });
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
+  const [accentColor, updateAccentColor] = useState(() => sanitizeAccentColor(readStorage('ts-accent')));
+  const [fontSize, updateFontSize] = useState(() => clampFontSize(Number(readStorage('ts-font-size') ?? '100')));
+  const language: Language = 'en';
+  const transitionTimeout = useRef<number | null>(null);
 
-  // Apply Theme DOM mutation
   useEffect(() => {
-    localStorage.setItem('ts-theme', theme);
-    const root = window.document.documentElement;
-    const meta = window.document.getElementById('theme-color-meta');
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    setSystemDark(media.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
 
-    if (theme === 'dark') {
-      root.classList.add('dark');
-      root.classList.remove('light');
-      root.style.backgroundColor = '#120D26';
-      if (meta) meta.setAttribute('content', '#120D26');
-    } else {
-      root.classList.add('light');
-      root.classList.remove('dark');
-      root.style.backgroundColor = 'rgb(250, 250, 250)';
-      if (meta) meta.setAttribute('content', 'rgb(250, 250, 250)');
-    }
+  useEffect(() => {
+    writeStorage('ts-theme', theme);
+    const root = document.documentElement;
+    root.classList.toggle('dark', resolvedTheme === 'dark');
+    root.classList.toggle('light', resolvedTheme === 'light');
+    const background = resolvedTheme === 'dark' ? '#0B0D12' : '#F7F8FA';
+    root.style.backgroundColor = background;
+    document.getElementById('theme-color-meta')?.setAttribute('content', background);
+  }, [theme, resolvedTheme]);
+
+  const setTheme = useCallback((newTheme: Theme) => {
+    if (newTheme === theme) return;
+    if (transitionTimeout.current !== null) window.clearTimeout(transitionTimeout.current);
+    document.documentElement.classList.add('theme-swapping');
+    updateTheme(newTheme);
+    transitionTimeout.current = window.setTimeout(() => {
+      document.documentElement.classList.remove('theme-swapping');
+      transitionTimeout.current = null;
+    }, 700);
   }, [theme]);
 
-  const setThemeWithTransition = (newTheme: Theme) => {
-    if (newTheme === theme) return;
-    const root = window.document.documentElement;
-    root.classList.add('theme-swapping');
-    setTheme(newTheme);
-    setTimeout(() => {
-      root.classList.remove('theme-swapping');
-    }, 700);
-  };
+  useEffect(() => () => {
+    if (transitionTimeout.current !== null) window.clearTimeout(transitionTimeout.current);
+    document.documentElement.classList.remove('theme-swapping');
+  }, []);
 
-  // Apply Accent Color
   useEffect(() => {
-    localStorage.setItem('ts-accent', accentColor);
-    document.documentElement.style.setProperty('--color-ts-primary', accentColor);
-    document.documentElement.style.setProperty('--color-ts-sunset', accentColor);
-  }, [accentColor]);
+    writeStorage('ts-accent', accentColor);
+    const root = document.documentElement;
+    const ink = resolvedTheme === 'dark' ? accentColor : lightAccentInk[accentColor.toLowerCase()] ?? '#2558D4';
+    root.style.setProperty('--color-ts-primary', accentColor);
+    root.style.setProperty('--ts-primary-ink', ink);
+    root.style.setProperty('--ts-primary-surface', ink);
+    root.style.setProperty('--ts-primary-on-surface', resolvedTheme === 'dark' ? '#0B0D12' : '#FFFFFF');
+  }, [accentColor, resolvedTheme]);
 
-  // Apply Font Size
   useEffect(() => {
-    localStorage.setItem('ts-font-size', fontSize.toString());
+    writeStorage('ts-font-size', fontSize.toString());
     document.documentElement.style.fontSize = `${fontSize}%`;
   }, [fontSize]);
-
-  // Apply Language
   useEffect(() => {
-    localStorage.setItem('ts-lang', language);
-    document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
-  }, [language]);
+    document.documentElement.lang = 'en';
+  }, []);
 
-  const resetSettings = () => {
+  const setAccentColor = useCallback((color: string) => updateAccentColor(sanitizeAccentColor(color)), []);
+  const setFontSize = useCallback((size: number) => updateFontSize(clampFontSize(size)), []);
+  const resetSettings = useCallback(() => {
     setTheme('dark');
-    setAccentColor('#F9B9A6');
-    setFontSize(100);
-    setLanguage('en');
-  };
+    updateAccentColor('#6FA4FF');
+    updateFontSize(100);
+  }, [setTheme]);
+  const value = useMemo(() => ({
+    theme, resolvedTheme, setTheme, accentColor, setAccentColor, fontSize, setFontSize,
+    language, resetSettings,
+  }), [theme, resolvedTheme, setTheme, accentColor, setAccentColor, fontSize, setFontSize, language, resetSettings]);
 
-  return (
-    <SettingsContext.Provider value={{
-      theme, setTheme: setThemeWithTransition,
-      accentColor, setAccentColor,
-      fontSize, setFontSize,
-      language, setLanguage,
-      resetSettings
-    }}>
-      {children}
-    </SettingsContext.Provider>
-  );
+  return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 };
 
 export const useSettings = () => {
   const context = useContext(SettingsContext);
-  if (context === undefined) {
-    throw new Error('useSettings must be used within a SettingsProvider');
-  }
+  if (context === undefined) throw new Error('useSettings must be used within a SettingsProvider');
   return context;
 };

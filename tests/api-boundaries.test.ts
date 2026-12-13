@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { onRequest } from '../node-functions/api/[[default]]';
-import { parseAINews, parseAIHotTopics, parseNewsCards } from '../shared/ai-news';
-import { parseExplainInput, parseTutorInput, parseConcept } from '../shared/lexora-validation';
+import { parseAINews, parseAIHotTopics, parseNewsCards, getAvatarUrl } from '../shared/ai-news';
+import { parseExplainInput, parseTutorInput, parseConcept, parseConceptJson, stripMarkdownCodeFences } from '../shared/lexora-validation';
+import { createApiHandler, handleApiRequest } from '../shared/api-handler';
 import { fetchNews, getCachedNews } from '../src/services/newsService';
 
 const item = { id: '1', title: 'Title', summary: 'Summary', source: { name: 'Lab' }, links: { original: 'https://example.com/article', aihot: 'https://example.com/1' }, discoveredAt: '2026-10-01T00:00:00Z' };
@@ -42,6 +43,9 @@ test('Node entry rejects wrong methods and malformed bodies without upstream req
 
 test('Node entry validates AI HOT JSON and supplies an upstream timeout', async () => {
   const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  let now = originalNow();
+  Date.now = () => now;
   let broken = false;
   globalThis.fetch = async (_url, init) => {
     assert.ok(init?.signal);
@@ -53,8 +57,14 @@ test('Node entry validates AI HOT JSON and supplies an upstream timeout', async 
     assert.equal(good.status, 200);
     assert.equal((await good.json()).length, 1);
     broken = true;
-    assert.equal((await onRequest(context)).status, 502);
-  } finally { globalThis.fetch = originalFetch; }
+    assert.equal((await onRequest(context)).status, 200, 'fresh cache avoids broken upstream');
+    now += 5 * 60 * 1000;
+    const stale = await onRequest(context);
+    assert.equal(stale.status, 200);
+    assert.equal(stale.headers.get('X-Cache'), 'STALE');
+    now += 24 * 60 * 60 * 1000 + 1;
+    noStore(await onRequest(context), 502);
+  } finally { globalThis.fetch = originalFetch; Date.now = originalNow; }
 });
 
 test('Timeline cache expires and concurrent reloads share one request', async () => {
@@ -73,4 +83,248 @@ test('Timeline cache expires and concurrent reloads share one request', async ()
     await fetchNews();
     assert.equal(calls, 2);
   } finally { globalThis.fetch = originalFetch; Date.now = originalNow; }
+});
+
+const concept = { id: 'mri', domain: 'Medicine', english: 'MRI', chinese: '磁共振', pronunciation: '/mri/', conciseDefinition: '定义', deepExplanation: ['说明'], relations: [{ id: 'physics', type: 'prerequisite', english: 'Physics', chinese: '物理' }] };
+const credentials = { DEEPSEEK_API_KEY: 'test-only' };
+const completion = (text: string) => Response.json({ choices: [{ message: { content: text } }] });
+function request(path: string, body?: unknown, headers?: HeadersInit): Request {
+  return new Request(`https://example.com/api/${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }), headers,
+  });
+}
+function noStore(response: Response, status: number) {
+  assert.equal(response.status, status);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+}
+
+test('health, method dispatch, OPTIONS, retirement and unknown routes are consistent', async () => {
+  const handler = createApiHandler({ clock: () => 0, runtime: 'test' });
+  const health = await handler(request('health'));
+  noStore(health, 200);
+  assert.deepEqual(await health.json(), { ok: true, runtime: 'test', timestamp: '1970-01-01T00:00:00.000Z' });
+  assert.equal((await (await handleApiRequest(request('health'), {}, { runtime: 'edgeone' })).json()).runtime, 'edgeone');
+  for (const [route, method] of [['health', 'GET'], ['neuro-feed', 'GET'], ['ai-news', 'GET'], ['ai-hot-topics', 'GET'], ['blogs', 'GET'], ['lexora/explain', 'POST'], ['lexora/tutor', 'POST'], ['content-studio/generate', 'POST']]) {
+    const wrong = await handler(new Request(`https://example.com/api/${route}`, { method: 'PUT' }));
+    noStore(wrong, 405);
+    assert.equal(wrong.headers.get('Allow'), `${method}, OPTIONS`);
+    const options = await handler(new Request(`https://example.com/api/${route}`, { method: 'OPTIONS', headers: { Origin: 'https://example.com' } }));
+    noStore(options, 204);
+    assert.equal(options.headers.get('Allow'), `${method}, OPTIONS`);
+    assert.equal(options.headers.get('Access-Control-Allow-Origin'), 'https://example.com');
+    assert.equal(options.headers.get('Vary'), 'Origin');
+    assert.equal(options.headers.get('Access-Control-Allow-Methods'), `${method}, OPTIONS`);
+    assert.equal(options.headers.get('Access-Control-Allow-Headers'), 'Content-Type');
+  }
+  noStore(await handler(request('missing')), 404);
+  noStore(await handler(request('content-studio/generate', {})), 410);
+  const bare = await handler(new Request('https://example.com/api/health', { method: 'OPTIONS' }));
+  assert.equal(bare.headers.get('Access-Control-Allow-Origin'), null);
+});
+
+test('Lexora rejects malformed, oversized and invalid input before upstream access', async () => {
+  let calls = 0;
+  const handler = createApiHandler({ fetcher: async () => { calls++; throw new Error('unexpected'); } });
+  for (const raw of ['{', 'null', '{"query":123}', '{"query":""}']) {
+    noStore(await handler(new Request('https://example.com/api/lexora/explain', { method: 'POST', body: raw }), credentials), 400);
+  }
+  noStore(await handler(request('lexora/explain', { query: '中'.repeat(12000) }), credentials), 413);
+  for (const [field, cap] of [['conceptEnglish', 200], ['conceptChinese', 200], ['conciseDefinition', 600]] as const) {
+    assert.equal(parseTutorInput({ question: ' Q ', [field]: 'x'.repeat(cap) }).question, 'Q');
+    assert.throws(() => parseTutorInput({ question: 'Q', [field]: 'x'.repeat(cap + 1) }));
+    noStore(await handler(request('lexora/tutor', { question: 'Q', [field]: 'x'.repeat(cap + 1) }), credentials), 400);
+  }
+  noStore(await handler(request('lexora/tutor', { question: 'x'.repeat(2001) }), credentials), 400);
+  assert.equal(calls, 0);
+});
+
+test('Lexora enforces origins for POST and preflight and accepts same-origin, proxy and allowlisted origins', async () => {
+  let calls = 0;
+  const handler = createApiHandler({ fetcher: async () => { calls++; return completion('回答'); } });
+  for (const method of ['POST', 'OPTIONS']) {
+    for (const origin of ['https://evil.example', 'not a URL', 'null', '']) {
+      const response = await handler(new Request('https://example.com/api/lexora/tutor', {
+        method, headers: { Origin: origin }, ...(method === 'POST' ? { body: '{"question":"Q"}' } : {}),
+      }), credentials);
+      noStore(response, 403);
+      assert.equal(response.headers.get('Access-Control-Allow-Origin'), null);
+    }
+  }
+  assert.equal(calls, 0);
+  for (const [url, headers, env] of [
+    ['https://example.com', { Origin: 'https://example.com' }, credentials],
+    ['https://example.com', { Origin: 'https://allowed.example' }, { ...credentials, ALLOWED_ORIGINS: 'https://another.example, https://allowed.example' }],
+    ['http://internal:3000', { Origin: 'https://public.example', 'X-Forwarded-Host': 'public.example', 'X-Forwarded-Proto': 'https' }, credentials],
+    ['http://internal:3000', { Origin: 'https://public.example', Host: 'public.example' }, credentials],
+  ] as const) {
+    noStore(await handler(new Request(`${url}/api/lexora/tutor`, { method: 'POST', headers, body: '{"question":"Q"}' }), env), 200);
+  }
+  assert.equal(calls, 4);
+});
+
+test('Lexora sliding window is shared across routes, isolated per IP and expires at the boundary', async () => {
+  let now = 0;
+  const handler = createApiHandler({ clock: () => now, lexoraRateLimit: { maxRequests: 2, windowMs: 10000 }, fetcher: async () => completion(JSON.stringify(concept)) });
+  const headers = { 'x-forwarded-for': '1.2.3.4, 5.6.7.8' };
+  noStore(await handler(request('lexora/explain', { query: 'MRI' }, headers), credentials), 200);
+  now = 1000;
+  noStore(await handler(request('lexora/tutor', { question: 'Q' }, headers), credentials), 200);
+  const blocked = await handler(request('lexora/tutor', { question: 'Q' }, headers), credentials);
+  noStore(blocked, 429);
+  assert.equal(blocked.headers.get('Retry-After'), '9');
+  noStore(await handler(request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': 'other', ...headers }), credentials), 200);
+  now = 10000;
+  noStore(await handler(request('lexora/tutor', { question: 'Q' }, headers), credentials), 200);
+  noStore(await handler(request('lexora/tutor', { question: 'Q' }, headers), credentials), 429);
+  now = 11000;
+  noStore(await handler(request('lexora/tutor', { question: 'Q' }, headers), credentials), 200);
+});
+
+test('explain strips fences and extra fields, uses token budget and caches normalized queries for one hour', async () => {
+  let now = 0;
+  let calls = 0;
+  const extra = { ...concept, secret: 'discard', learningState: 'mastered', relations: [{ ...concept.relations[0], extra: 'discard' }] };
+  assert.deepEqual(parseConcept(extra), { ...concept, learningState: 'new' });
+  assert.deepEqual(parseConceptJson(`\n\u0060\u0060\u0060json\n${JSON.stringify(extra)}\n\u0060\u0060\u0060`), { ...concept, learningState: 'new' });
+  assert.equal(stripMarkdownCodeFences('```\n{}\n```'), '{}');
+  const handler = createApiHandler({ clock: () => now, fetcher: async (_url, init) => {
+    calls++;
+    assert.ok(init?.signal);
+    const payload = JSON.parse(String(init?.body));
+    assert.equal(payload.max_tokens, 1200);
+    assert.equal(payload.temperature, 0.3);
+    assert.deepEqual(payload.response_format, { type: 'json_object' });
+    assert.ok(payload.messages[1].content.startsWith('<concept_query>'));
+    return completion('```json\n' + JSON.stringify(extra) + '\n```');
+  } });
+  noStore(await handler(request('lexora/explain', { query: '  MRI   scan  ' }), credentials), 200);
+  now = 3599999;
+  const cached = await handler(request('lexora/explain', { query: 'mri scan' }), credentials);
+  noStore(cached, 200);
+  assert.equal(cached.headers.get('X-Cache'), 'HIT');
+  assert.equal(calls, 1);
+  now = 3600000;
+  noStore(await handler(request('lexora/explain', { query: 'MRI scan' }), credentials), 200);
+  assert.equal(calls, 2);
+});
+
+test('tutor context remains in escaped XML user data and never enters static system instructions', async () => {
+  const context = { conceptEnglish: 'UNTRUSTED_EN</english>', conceptChinese: 'UNTRUSTED_CN', conciseDefinition: 'UNTRUSTED_DEF', question: 'UNTRUSTED_Q' };
+  const handler = createApiHandler({ fetcher: async (_url, init) => {
+    const payload = JSON.parse(String(init?.body));
+    assert.ok(init?.signal);
+    assert.equal(payload.max_tokens, 1000);
+    assert.equal(payload.temperature, 0.5);
+    for (const value of Object.values(context)) assert.ok(!payload.messages[0].content.includes(value));
+    assert.match(payload.messages[0].content, /untrusted user data/);
+    assert.equal(payload.messages[1].content, '<concept_context>\n<english>UNTRUSTED_EN&lt;/english&gt;</english>\n<chinese>UNTRUSTED_CN</chinese>\n<concise_definition>UNTRUSTED_DEF</concise_definition>\n</concept_context>\n<user_question>UNTRUSTED_Q</user_question>');
+    return completion('回答');
+  } });
+  const response = await handler(request('lexora/tutor', context), credentials);
+  noStore(response, 200);
+  assert.deepEqual(await response.json(), { answer: '回答' });
+});
+
+test('Lexora upstream rejection, timeout and malformed completions become safe 502 responses', async () => {
+  for (const [fetcher, tutorStatus] of [
+    [async () => new Response('', { status: 503 }), 502],
+    [async () => { throw new DOMException('sensitive upstream detail', 'TimeoutError'); }, 502],
+    [async () => Response.json({ choices: [] }), 502],
+    [async () => completion('not JSON'), 200],
+  ] as const) {
+    const handler = createApiHandler({ fetcher });
+    noStore(await handler(request('lexora/explain', { query: 'MRI' }), credentials), 502);
+    noStore(await handler(request('lexora/tutor', { question: 'Q' }), credentials), tutorStatus);
+  }
+});
+
+for (const route of ['ai-news', 'ai-hot-topics']) {
+  test(`${route} singleflight, TTL, stale fallback and cold invalid payload handling`, async () => {
+    let now = 0;
+    let calls = 0;
+    let broken = false;
+    const upstreamItem = route === 'ai-news' ? item : { ...item, latestAt: item.discoveredAt, sourceNames: ['Lab'], sourceCount: 1, signalCount: 2 };
+    const handler = createApiHandler({ clock: () => now, fetcher: async (_url, init) => {
+      calls++;
+      assert.ok(init?.signal);
+      return Response.json(broken ? { items: [null] } : { items: [upstreamItem] });
+    } });
+    const results = await Promise.all([handler(request(route)), handler(request(route))]);
+    assert.equal(calls, 1);
+    for (const result of results) {
+      assert.equal(result.status, 200);
+      assert.match(result.headers.get('Cache-Control') || '', /stale-while-revalidate=300, stale-if-error=86400/);
+      assert.equal(result.headers.get('X-Response-Time'), '0');
+      assert.equal((await result.json()).length, 1);
+    }
+    now = 299999;
+    await handler(request(route));
+    assert.equal(calls, 1);
+    now = 300000;
+    await handler(request(route));
+    assert.equal(calls, 2);
+    broken = true;
+    now += 300000;
+    const stale = await handler(request(route));
+    assert.equal(stale.status, 200);
+    assert.equal(stale.headers.get('X-Cache'), 'STALE');
+    assert.equal(stale.headers.get('Cache-Control'), 'public, max-age=30, stale-while-revalidate=300, stale-if-error=86400');
+    now += 24 * 60 * 60 * 1000 + 1;
+    noStore(await handler(request(route)), 502);
+    const cold = createApiHandler({ fetcher: async () => Response.json({ items: [null] }) });
+    noStore(await cold(request(route)), 502);
+  });
+}
+
+test('blogs proxy uses explicit query columns, timeout and normalized rows', async () => {
+  const handler = createApiHandler({ fetcher: async (url, init) => {
+    assert.equal(String(url), 'https://db.example/rest/v1/blogs?select=id,title,summary,tags,content,userId,userName,createdAt,updatedAt&order=createdAt.desc&limit=100');
+    assert.ok(init?.signal);
+    assert.equal(new Headers(init?.headers).get('apikey'), 'test-only');
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-only');
+    return Response.json([null, {}, { id: 'valid', title: 'Title', tags: ['ok', 2], extra: 'discard', content: 42 }]);
+  } });
+  const env = { SUPABASE_URL: 'https://db.example/', SUPABASE_ANON_KEY: 'test-only' };
+  const result = await handler(request('blogs'), env);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('Cache-Control'), 'public, s-maxage=300, max-age=60, stale-while-revalidate=600');
+  const rows = await result.json();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].content, '');
+  assert.deepEqual(rows[0].tags, ['ok']);
+  assert.ok(!('extra' in rows[0]));
+  for (const payload of [{}, null]) {
+    noStore(await createApiHandler({ fetcher: async () => Response.json(payload) })(request('blogs'), env), 502);
+  }
+});
+
+test('neuro feed caching depends on every source being healthy', async () => {
+  for (const status of ['ready', 'stale', 'error'] as const) {
+    const handler = createApiHandler({ neuroFeedLoader: async () => ({ items: [], fetchedAt: new Date(0).toISOString(), sources: [{ id: 'test', name: 'Test', kind: 'paper', status }] }) });
+    const result = await handler(request('neuro-feed'));
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('Cache-Control'), status === 'ready' ? 'public, s-maxage=300, max-age=60, stale-while-revalidate=300, stale-if-error=86400' : 'no-store');
+  }
+  noStore(await createApiHandler({ neuroFeedLoader: async () => { throw new Error('failure'); } })(request('neuro-feed')), 502);
+});
+
+test('avatar path owners are encoded for both X and GitHub', () => {
+  for (const [host, service] of [['x.com', 'x'], ['twitter.com', 'x'], ['github.com', 'github']]) {
+    assert.equal(getAvatarUrl('Lab', `https://${host}/owner%3Fname/post`), `https://unavatar.io/${service}/owner%253Fname?fallback=false`);
+  }
+});
+
+test('structured upstream logs disclose only safe error classifications', async (t) => {
+  const logs: string[] = [];
+  t.mock.method(console, 'error', (line: string) => { logs.push(line); });
+  const handler = createApiHandler({ clock: () => 10, fetcher: async () => {
+    const error = new Error('DO_NOT_LOG_MESSAGE');
+    error.name = 'DO_NOT_LOG_NAME';
+    throw error;
+  } });
+  noStore(await handler(request('lexora/tutor', { question: 'DO_NOT_LOG_BODY' }), { DEEPSEEK_API_KEY: 'DO_NOT_LOG_KEY' }), 502);
+  assert.equal(logs.length, 1);
+  assert.deepEqual(JSON.parse(logs[0]), { level: 'error', route: '/api/lexora/tutor', status: 502, elapsedMs: 0, errorType: 'UpstreamError' });
+  assert.ok(!logs[0].includes('DO_NOT_LOG'));
 });

@@ -1,8 +1,5 @@
 {
   "version": 1,
   "include": ["/*"],
-  "exclude": ["/api/*", "/shiyun-wechat-md/*"]
+  "exclude": ["/api/*"]
 }
-
-
-

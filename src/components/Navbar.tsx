@@ -1,300 +1,265 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { Mail, Globe, Settings, Menu, X, Moon, Sun } from 'lucide-react';
+import { Mail, Settings, Menu, X, Moon, Sun, ChevronDown } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useSettings } from '../context/SettingsContext';
 
-interface NavItemProps {
-  to: string;
-  label: string;
-}
-
-const NavItem = ({ to, label }: NavItemProps) => (
-  <NavLink
-    to={to}
-    className={({ isActive }) =>
-      cn(
-        "flex w-20 items-center justify-center h-full px-2 text-[15.3px] font-medium tracking-[0.08em] transition-all relative text-ts-ink/70 hover:text-ts-ink uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ts-primary",
-        isActive && "text-ts-ink"
-      )
-    }
-  >
-    {({ isActive }) => (
-      <>
-        <span>{label}</span>
-        {isActive && (
-                    <div aria-hidden="true" className="absolute bottom-0 left-3 right-3 h-[2px] bg-ts-ink rounded-full" />
-        )}
-      </>
-    )}
-  </NavLink>
-);
+const navPill = 'liquid-pill flex min-h-11 items-center justify-center whitespace-nowrap px-2.5 text-sm font-medium lg:px-4';
+const iconPill = 'liquid-pill inline-flex h-11 w-11 shrink-0 items-center justify-center';
+const menuItem = 'liquid-pill flex min-h-11 items-center rounded-xl px-3 text-sm font-medium';
+const contactEmail = 'wjunli1007@qq.com';
 
 export const Navbar = () => {
-  const { language, setLanguage, theme, setTheme } = useSettings();
-  const location = useLocation();
+  const { theme, resolvedTheme, setTheme } = useSettings();
+  const { pathname } = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [workDropdownOpen, setWorkDropdownOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const toolsTriggerRef = useRef<HTMLButtonElement>(null);
+  const toolsMenuRef = useRef<HTMLDivElement>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement>(null);
+  const mobileMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!workDropdownOpen) return;
+    toolsMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !toolsRef.current?.contains(event.target)) setWorkDropdownOpen(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (toolsRef.current?.contains(document.activeElement)) toolsTriggerRef.current?.focus();
+        setWorkDropdownOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [workDropdownOpen]);
 
   useEffect(() => {
     setMobileMenuOpen(false);
     setWorkDropdownOpen(false);
-  }, [location.pathname]);
+  }, [pathname]);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMobileMenuOpen(false);
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (mobileMenuRef.current?.contains(document.activeElement)) mobileTriggerRef.current?.focus();
+        setMobileMenuOpen(false);
+      }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
   }, [mobileMenuOpen]);
 
-  const mobileItems = [
-    { to: '/', label: language === 'zh' ? '博客' : 'Blog' },
-    { to: '/hot', label: language === 'zh' ? 'AI 速递' : 'AI Feed' },
-    { to: '/lexora', label: language === 'zh' ? 'Lexora 专业术语解读' : 'Lexora Term Explanations' },
-    { to: '/work', label: language === 'zh' ? '工具集' : 'Tools' },
-    { to: '/shiyun-wechat-md', label: language === 'zh' ? '微信排版工具' : 'WeChat Formatter' },
-    { to: '/md2red', label: language === 'zh' ? '小红书卡片生成' : 'Red Formatter' },
-    { to: '/settings', label: language === 'zh' ? '偏好设置' : 'Settings' },
+  const onToolsMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    if (!items.length) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === 'Home') items[0].focus();
+    else if (event.key === 'End') items[items.length - 1].focus();
+    else items[(current + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length].focus();
+  };
+
+  const isHome = pathname === '/';
+  const dark = resolvedTheme === 'dark';
+  const ThemeIcon = dark ? Sun : Moon;
+  const themeLabel = dark ? 'Switch to light mode' : 'Switch to dark mode';
+  const settingsLabel = 'Settings';
+  const emailLabel = 'Email';
+  const blogActive = pathname.startsWith('/blog');
+  const workActive = pathname === '/shiyun-wechat-md' || pathname === '/md2red' || pathname.startsWith('/lexora');
+
+  const primaryLinks = [
+    { to: '/', label: 'Home' },
+    { to: '/blog', label: 'Blog', sectionActive: blogActive },
+    { to: '/hot', label: 'Feed' },
+  ];
+  const toolLinks = [
+    { to: '/lexora', label: 'Lexora Term Explanations' },
+    { to: '/shiyun-wechat-md', label: 'WeChat Formatter' },
+    { to: '/md2red', label: 'Red Formatter' },
+  ];
+  const workLink = { to: '/work', label: 'Tools', sectionActive: workActive };
+  const mobileSections: { id: string; label: string; items: { to: string; label: string; sectionActive?: boolean }[] }[] = [
+    { id: 'primary', label: 'Primary', items: primaryLinks },
+    { id: 'tools', label: 'Tools', items: [workLink, ...toolLinks] },
+    { id: 'preferences', label: 'Preferences', items: [{ to: '/settings', label: settingsLabel }] },
   ];
 
   return (
-    <header className="w-full h-16 sticky top-0 bg-ts-canvas/75 backdrop-blur-2xl flex items-center select-none z-50">
-      <div className="w-full max-w-[1440px] mx-auto px-6 md:px-12 flex items-center justify-between h-full">
-        {/* Left Section: Logo & Brand */}
-        <div className="flex items-center h-full">
-          <NavLink to="/" className="flex items-center gap-3 group md:mr-8 md:w-24" aria-label="TemporalSync home">
-            <img
-              src="/logo-mark.png"
-              alt="Logo"
-              className="h-[28px] w-[28px] object-contain transition-transform duration-300 group-hover:-translate-y-0.5"
-            />
-            <span className="font-sans font-medium text-sm tracking-widest text-ts-ink uppercase">
-              {language === 'zh' ? '时韵' : 'TSync'}
-            </span>
+    <header className="sticky top-3 md:top-4 z-50 w-full select-none pointer-events-none">
+      <div className={cn('relative w-full mx-auto px-5 sm:px-6', isHome ? 'max-w-[920px]' : 'max-w-[1240px] md:px-10')}>
+        <div className="pointer-events-auto relative flex h-14 items-center justify-between gap-3 px-3.5 md:px-4">
+          <div aria-hidden="true" className="liquid-nav pointer-events-none absolute inset-0 -z-10 rounded-2xl md:rounded-full" />
+          <NavLink to="/" end aria-label="TemporalSync home" className="liquid-pill inline-flex min-h-11 shrink-0 items-center gap-2 px-2.5">
+            <img src="/logo-mark.png" alt="" width={28} height={28} className="size-7 object-contain" />
+            <span className="font-display text-sm font-semibold tracking-[0.06em] text-ts-ink">TSYNC</span>
           </NavLink>
 
-          {/* Navigation Links */}
-          <nav className="hidden md:flex items-center h-full gap-1">
-            <NavLink
-              to="/"
-              className={({ isActive }) =>
-                cn(
-                  "flex w-20 items-center justify-center h-full px-2 text-[15.3px] font-medium tracking-[0.08em] transition-all relative text-ts-ink/70 hover:text-ts-ink uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ts-primary",
-                  (isActive || location.pathname.startsWith('/blog')) && "text-ts-ink"
-                )
-              }
-            >
-              {({ isActive }) => (
-                <>
-                  <span>{language === 'zh' ? '博客' : 'BLOG'}</span>
-                  {(isActive || location.pathname.startsWith('/blog')) && (
-                              <div aria-hidden="true" className="absolute bottom-0 left-3 right-3 h-[2px] bg-ts-ink rounded-full" />
-                  )}
-                </>
-              )}
-            </NavLink>
-            <NavItem to="/hot" label={language === 'zh' ? '速递' : 'FEED'} />
-            
-            {/* WORK Item with hover sub-navigation */}
-            <div 
-              className="relative h-full flex items-center"
-              onMouseEnter={() => setWorkDropdownOpen(true)}
-              onMouseLeave={() => setWorkDropdownOpen(false)}
-              onFocus={() => setWorkDropdownOpen(true)}
-              onBlur={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+          <nav aria-label="Primary navigation" className="relative hidden items-center gap-0.5 p-1 md:flex">
+            <div aria-hidden="true" className="liquid-segment pointer-events-none absolute inset-0 -z-10 rounded-full" />
+            {primaryLinks.map(({ to, label, sectionActive }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={to === '/'}
+                className={({ isActive }) => cn(navPill, (isActive || sectionActive) && 'liquid-pill-active')}
+              >
+                {label}
+              </NavLink>
+            ))}
+
+            <div
+              ref={toolsRef}
+              className="relative flex items-center"
+              onBlur={(event) => {
+                if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
                   setWorkDropdownOpen(false);
                 }
               }}
             >
-              <NavLink
-                to="/work"
-                className={({ isActive }) =>
-                  cn(
-                    "flex w-20 items-center justify-center h-full px-2 text-[15.3px] font-medium tracking-[0.08em] transition-all relative text-ts-ink/70 hover:text-ts-ink uppercase",
-                    (isActive || location.pathname === '/shiyun-wechat-md' || location.pathname === '/md2red' || location.pathname.startsWith('/lexora')) && "text-ts-ink"
-                  )
-                }
-              >
-                {({ isActive }) => (
-                  <>
-                    <span>{language === 'zh' ? '工具集' : 'TOOLS'}</span>
-                    {(isActive || location.pathname === '/shiyun-wechat-md' || location.pathname === '/md2red' || location.pathname.startsWith('/lexora')) && (
-                      <div className="absolute bottom-0 left-3 right-3 h-[2px] bg-ts-ink rounded-full" />
-                    )}
-                  </>
-                )}
+              <NavLink to="/work" className={({ isActive }) => cn(navPill, (isActive || workActive) && 'liquid-pill-active')}>
+                {workLink.label}
               </NavLink>
-
-              {/* Sub-navigation Dropdown popup (Replicating user's design reference) */}
-              <div 
-                className={cn(
-                  "absolute top-[calc(100%-12px)] left-4 pt-3.5 transition-all duration-300 ease-out origin-top-left z-[100] w-60",
-                  workDropdownOpen ? "opacity-100 scale-100 pointer-events-auto" : "opacity-0 scale-95 pointer-events-none"
-                )}
+              <button
+                ref={toolsTriggerRef}
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={workDropdownOpen}
+                aria-controls="tools-dropdown-menu"
+                aria-label="Toggle tools menu"
+                onClick={() => setWorkDropdownOpen(open => !open)}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ArrowDown') return;
+                  event.preventDefault();
+                  setWorkDropdownOpen(true);
+                }}
+                className="liquid-pill flex min-h-11 min-w-11 items-center justify-center"
               >
-                <div className="bg-ts-surface/85 backdrop-blur-2xl border border-ts-hairline rounded-[18px] shadow-[0_20px_50px_rgba(0,0,0,0.35)] p-2 flex flex-col gap-1 select-none">
+                <ChevronDown size={16} className={cn('transition-transform', workDropdownOpen && 'rotate-180')} />
+              </button>
+              <div
+                ref={toolsMenuRef}
+                id="tools-dropdown-menu"
+                role="menu"
+                aria-label={workLink.label}
+                aria-hidden={!workDropdownOpen}
+                hidden={!workDropdownOpen}
+                onKeyDown={onToolsMenuKeyDown}
+                className="liquid-popover absolute right-0 top-[calc(100%+0.75rem)] w-60 space-y-1 rounded-2xl p-2"
+              >
+                {toolLinks.map(({ to, label }) => (
                   <NavLink
-                    to="/lexora"
-                    className={({ isActive }) =>
-                      cn(
-                        "px-3.5 py-2.5 rounded-xl text-[13px] font-semibold font-display uppercase tracking-[0.06em] transition-all flex items-center justify-between text-left",
-                        isActive
-                          ? "bg-ts-surface-elevated text-ts-ink shadow-xs"
-                          : "text-ts-ink/75 hover:text-ts-ink hover:bg-ts-surface-elevated/70"
-                      )
-                    }
+                    key={to}
+                    to={to}
+                    role="menuitem"
+                    tabIndex={-1}
+                    onClick={() => setWorkDropdownOpen(false)}
+                    className={({ isActive }) => cn(menuItem, isActive && 'liquid-pill-active')}
                   >
-                    <span>{language === 'zh' ? 'Lexora 专业术语解读' : 'Lexora Term Explanations'}</span>
+                    {label}
                   </NavLink>
-                  <NavLink
-                    to="/shiyun-wechat-md"
-                    className={({ isActive }) =>
-                      cn(
-                        "px-3.5 py-2.5 rounded-xl text-[13px] font-semibold font-display uppercase tracking-[0.06em] transition-all flex items-center justify-between text-left",
-                        isActive
-                          ? "bg-ts-surface-elevated text-ts-ink shadow-xs"
-                          : "text-ts-ink/75 hover:text-ts-ink hover:bg-ts-surface-elevated/70"
-                      )
-                    }
-                  >
-                    <span>{language === 'zh' ? '微信排版工具' : 'WeChat Formatter'}</span>
-                  </NavLink>
-                  <NavLink
-                    to="/md2red"
-                    className={({ isActive }) =>
-                      cn(
-                        "px-3.5 py-2.5 rounded-xl text-[13px] font-semibold font-display uppercase tracking-[0.06em] transition-all flex items-center justify-between text-left",
-                        isActive
-                          ? "bg-ts-surface-elevated text-ts-ink shadow-xs"
-                          : "text-ts-ink/75 hover:text-ts-ink hover:bg-ts-surface-elevated/70"
-                      )
-                    }
-                  >
-                    <span>{language === 'zh' ? '小红书卡片生成' : 'Red Formatter'}</span>
-                  </NavLink>
-                </div>
+                ))}
               </div>
             </div>
           </nav>
-        </div>
 
-        {/* Desktop controls */}
-        <div className="hidden md:flex items-center gap-4 text-ts-ink/70">
-          <div className="flex items-center gap-3 lg:gap-4">
-            {/* Language Toggle */}
+          <div className="hidden items-center gap-1.5 md:flex">
             <button
               type="button"
-              onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}
-              className="h-11 w-11 inline-flex items-center justify-center hover:text-ts-ink transition-colors rounded-xl hover:bg-ts-ink/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              title={language === 'zh' ? 'Switch to English' : '切换到中文'}
-              aria-label={language === 'zh' ? 'Switch to English' : '切换到中文'}
+              onClick={(event) => setTheme(dark ? 'light' : 'dark', event)}
+              className={iconPill}
+              title={themeLabel}
+              aria-label={themeLabel}
             >
-              <Globe size={16} />
+              <ThemeIcon size={18} />
             </button>
-
-            <button
-              type="button"
-              onClick={(e) => setTheme(theme === 'dark' ? 'light' : 'dark', e)}
-              className="h-11 w-11 inline-flex items-center justify-center hover:text-ts-ink transition-colors rounded-xl hover:bg-ts-ink/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            >
-              {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
-            </button>
-
-            {/* Settings Link */}
             <NavLink
               to="/settings"
-              className={({ isActive }) =>
-                cn(
-                  "h-11 w-11 inline-flex items-center justify-center hover:text-ts-ink transition-colors rounded-xl hover:bg-ts-ink/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary",
-                  isActive && "text-ts-ink"
-                )
-              }
-              title="Settings"
-              aria-label="Settings"
+              className={({ isActive }) => cn(iconPill, isActive && 'liquid-pill-active')}
+              title={settingsLabel}
+              aria-label={settingsLabel}
             >
-              <Settings size={16} />
+              <Settings size={18} />
             </NavLink>
-
-            <a
-              href="mailto:contact@temporalsync.online"
-              className="h-11 w-11 inline-flex items-center justify-center hover:text-ts-ink transition-colors rounded-xl hover:bg-ts-ink/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              title="Email"
-              aria-label="Email"
-            >
-              <Mail size={16} />
+            <a href={`mailto:${contactEmail}`} className={iconPill} title={emailLabel} aria-label={emailLabel}>
+              <Mail size={18} />
             </a>
+          </div>
+
+          <div className="flex items-center gap-1.5 md:hidden">
+            <button
+              ref={mobileTriggerRef}
+              type="button"
+              onClick={() => setMobileMenuOpen(open => !open)}
+              className={iconPill}
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-navigation"
+            >
+              {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
+            </button>
           </div>
         </div>
 
-        {/* Mobile controls */}
-        <div className="flex md:hidden items-center gap-2 text-ts-ink/75">
-          <button
-            type="button"
-            onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}
-            className="h-11 w-11 inline-flex items-center justify-center rounded-xl hover:bg-ts-ink/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-            aria-label={language === 'zh' ? 'Switch to English' : '切换到中文'}
-          >
-            <Globe size={18} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(open => !open)}
-            className="h-11 w-11 inline-flex items-center justify-center rounded-xl hover:bg-ts-ink/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-            aria-label={mobileMenuOpen ? (language === 'zh' ? '关闭菜单' : 'Close menu') : (language === 'zh' ? '打开菜单' : 'Open menu')}
-            aria-expanded={mobileMenuOpen}
-            aria-controls="mobile-navigation"
-          >
-            {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
-          </button>
+        <div
+          ref={mobileMenuRef}
+          id="mobile-navigation"
+          hidden={!mobileMenuOpen}
+          className="pointer-events-auto liquid-popover absolute inset-x-5 sm:inset-x-6 top-[calc(100%+0.5rem)] max-h-[calc(100dvh-5.5rem)] overflow-y-auto rounded-2xl p-2 md:hidden"
+        >
+          <nav aria-label="Mobile navigation">
+            {mobileSections.map(({ id, label, items }, index) => (
+              <div key={id} className={cn('space-y-1', index > 0 && 'mt-2 border-t border-ts-hairline pt-2')}>
+                <p className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-widest text-ts-muted">{label}</p>
+                {items.map(item => (
+                  <NavLink
+                    key={item.to}
+                    to={item.to}
+                    end={item.to === '/'}
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={({ isActive }) => cn(
+                      menuItem, (isActive || item.sectionActive) && 'liquid-pill-active'
+                    )}
+                  >
+                    {item.label}
+                  </NavLink>
+                ))}
+                {id === 'preferences' && (
+                  <button
+                    type="button"
+                    onClick={(event) => setTheme(dark ? 'light' : 'dark', event)}
+                    className={cn(menuItem, 'w-full justify-between gap-2')}
+                    aria-label={themeLabel}
+                  >
+                    Appearance
+                    <span className="inline-flex items-center gap-2 text-xs text-ts-muted">
+                      {theme === 'system' && 'System · '}
+                      {dark ? 'Dark' : 'Light'}
+                      <ThemeIcon size={17} />
+                    </span>
+                  </button>
+                )}
+              </div>
+            ))}
+          </nav>
+          <div className="mt-2 border-t border-ts-hairline pt-2">
+            <a href={`mailto:${contactEmail}`} className={cn(menuItem, 'gap-2')}>
+              <Mail size={17} />
+              {contactEmail}
+            </a>
+          </div>
         </div>
       </div>
-
-      {mobileMenuOpen && (
-        <div
-          id="mobile-navigation"
-          className="absolute inset-x-0 top-16 md:hidden border-t border-ts-hairline bg-ts-canvas/95 backdrop-blur-xl shadow-2xl"
-        >
-          <nav className="px-6 py-5 grid grid-cols-1 gap-1" aria-label="Mobile navigation">
-            {mobileItems.map(item => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                className={({ isActive }) => cn(
-                  "min-h-11 flex items-center justify-between rounded-xl px-4 text-sm font-medium tracking-wide text-ts-ink/75 hover:bg-ts-surface-elevated hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary",
-                  isActive && "bg-ts-surface-elevated text-ts-ink"
-                )}
-              >
-                {item.label}
-              </NavLink>
-            ))}
-            <button
-              type="button"
-              onClick={(e) => setTheme(theme === 'dark' ? 'light' : 'dark', e)}
-              className="min-h-11 flex items-center justify-between rounded-xl px-4 text-sm font-medium tracking-wide text-ts-ink/75 hover:bg-ts-surface-elevated hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-            >
-              <span>{language === 'zh' ? '外观模式' : 'Appearance'}</span>
-              <span className="inline-flex items-center gap-2 text-xs text-ts-muted">
-                {theme === 'dark'
-                  ? (language === 'zh' ? '深色' : 'Dark')
-                  : (language === 'zh' ? '浅色' : 'Light')}
-                {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
-              </span>
-            </button>
-          </nav>
-          <div className="px-10 pb-6 flex items-center gap-3 text-sm text-ts-muted">
-            <Mail size={17} />
-            <a href="mailto:contact@temporalsync.online" className="hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
-              contact@temporalsync.online
-            </a>
-          </div>
-        </div>
-      )}
     </header>
   );
 };

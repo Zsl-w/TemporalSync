@@ -1,8 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
-import { Brain, Clock, ExternalLink, Radio, Search, Sparkles, Zap } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, m, useReducedMotion } from "motion/react";
+import { Brain, Clock, ExternalLink, Radio, RefreshCw, Search, Sparkles, X, Zap } from "lucide-react";
 import { NeuroFeed } from "../components/NeuroFeed";
-import { useSettings } from "../context/SettingsContext";
 import { cn } from "../lib/utils";
 import {
   fetchHotTopics,
@@ -12,36 +11,72 @@ import {
   type HotTopicItem,
   type NewsItem,
 } from "../services/newsService";
-import type { AihotCategory } from "../../shared/ai-news";
+import { parseHotTopicCards, parseNewsCards, type AihotCategory } from "../../shared/ai-news";
 
 type FeedView = "timeline" | "hotspots" | "neuro";
 type CategoryFilter = "all" | Exclude<AihotCategory, "other">;
 
 const categoryKeys: Exclude<AihotCategory, "other">[] = ["ai-models", "ai-products", "industry", "paper", "tip"];
 
-const categoryLabels: Record<AihotCategory, { zh: string; en: string }> = {
-  "ai-models": { zh: "模型", en: "Models" },
-  "ai-products": { zh: "产品", en: "Products" },
-  industry: { zh: "行业", en: "Industry" },
-  paper: { zh: "论文", en: "Papers" },
-  tip: { zh: "技巧", en: "Tips" },
-  other: { zh: "其他", en: "Other" },
+const categoryLabels: Record<AihotCategory, string> = {
+  "ai-models": "Models",
+  "ai-products": "Products",
+  industry: "Industry",
+  paper: "Papers",
+  tip: "Tips",
+  other: "Other",
 };
+
+const feedCopy = {
+  title: "Feed",
+  subtitle: "AI news, hot topics, and neuroimaging papers.",
+  clearSearch: "Clear search",
+  refresh: "Refresh",
+  timeline: "Timeline",
+  hotspots: "Hot topics",
+  neuro: "Neuroimaging",
+  searchNews: "Search feed…",
+  searchTopics: "Search topics…",
+  results: "items",
+  sources: "sources",
+  signals: "signals",
+  emptyNewsTitle: "No matching items",
+  emptyNewsDesc: "Try a different filter.",
+  emptyHotTitle: "No hot topics",
+  emptyHotDesc: "Refresh to check again.",
+  retry: "Retry",
+  reset: "Reset",
+  errorTitle: "Unable to load",
+  errorDesc: "Please try again.",
+  loading: "Loading…",
+  all: "All",
+} as const;
+
+const REFRESH_CACHE_TTL = 5 * 60 * 1000;
+
+async function refreshFeed<T>(endpoint: string, parse: (data: unknown) => T[]): Promise<T[]> {
+  const response = await fetch(endpoint, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`News API returned ${response.status}`);
+  return parse(await response.json());
+}
 
 const AuthorAvatar = ({ avatarUrl }: { avatarUrl?: string }) => {
   const [failed, setFailed] = useState(false);
   if (!avatarUrl || failed) return null;
 
   return (
-    <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full bg-ts-surface shadow-sm">
-      <img src={avatarUrl} alt="" className="h-full w-full object-cover" onError={() => setFailed(true)} />
+    <div className="liquid-glass-thin h-8 w-8 shrink-0 overflow-hidden rounded-full ring-1 ring-ts-hairline">
+      <img src={avatarUrl} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" className="h-full w-full object-cover" onError={() => setFailed(true)} />
     </div>
   );
 };
 
 export const HotTopics = () => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const { language } = useSettings();
+  const reduceMotion = useReducedMotion();
+  const searchRef = useRef<HTMLInputElement>(null);
+  const pendingRefresh = useRef<FeedView | null>(null);
+  const refreshedNews = useRef<{ items: NewsItem[]; expiresAt: number } | null>(null);
+  const refreshedTopics = useRef<{ items: HotTopicItem[]; expiresAt: number } | null>(null);
   const [view, setView] = useState<FeedView>("timeline");
   const [news, setNews] = useState<NewsItem[]>([]);
   const [hotTopics, setHotTopics] = useState<HotTopicItem[]>([]);
@@ -52,56 +87,24 @@ export const HotTopics = () => {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-
-  const t = language === "zh" ? {
-    timeline: "资讯流",
-    hotspots: "热点",
-    neuro: "神经精神影像 · AI",
-    searchNews: "搜索标题、摘要或来源...",
-    searchTopics: "搜索热点或来源...",
-    results: "条结果",
-    sources: "个来源",
-    signals: "条信号",
-    latest: "最近更新",
-    emptyNewsTitle: "暂无精选资讯",
-    emptyNewsDesc: "当前筛选条件下没有匹配的资讯。",
-    emptyHotTitle: "暂无聚合热点",
-    emptyHotDesc: "当前没有可展示的多来源热点事件。",
-    retry: "重新加载",
-    reset: "重置筛选",
-    errorTitle: "资讯加载失败",
-    errorDesc: "暂时无法连接资讯源，请稍后重试。",
-    loading: "正在获取最新 AI 资讯...",
-    all: "全部",
-  } : {
-    timeline: "Timeline",
-    hotspots: "Hot topics",
-    neuro: "Neuroimaging · AI",
-    searchNews: "Search titles, summaries, or sources...",
-    searchTopics: "Search topics or sources...",
-    results: "results",
-    sources: "sources",
-    signals: "signals",
-    latest: "Latest",
-    emptyNewsTitle: "No curated items",
-    emptyNewsDesc: "No items match the current filters.",
-    emptyHotTitle: "No aggregated topics",
-    emptyHotDesc: "There are no multi-source topics to show right now.",
-    retry: "Try again",
-    reset: "Reset filters",
-    errorTitle: "Unable to load news",
-    errorDesc: "The news source is temporarily unavailable. Please try again.",
-    loading: "Fetching the latest AI intelligence...",
-    all: "All",
-  };
+  const t = feedCopy;
 
   useEffect(() => {
     if (view === "neuro") return;
     let active = true;
     let hintTimer: ReturnType<typeof setTimeout>;
     setLoadingLong(false);
-    const cachedNews = view === "timeline" ? getCachedNews() : null;
-    const cachedTopics = view === "hotspots" ? getCachedHotTopics() : null;
+    const force = pendingRefresh.current === view;
+    pendingRefresh.current = null;
+    const localNews = refreshedNews.current;
+    const localTopics = refreshedTopics.current;
+    const now = Date.now();
+    const cachedNews = !force && view === "timeline"
+      ? (localNews && localNews.expiresAt > now ? localNews.items : getCachedNews())
+      : null;
+    const cachedTopics = !force && view === "hotspots"
+      ? (localTopics && localTopics.expiresAt > now ? localTopics.items : getCachedHotTopics())
+      : null;
 
     if (cachedNews) {
       setNews(cachedNews);
@@ -123,11 +126,17 @@ export const HotTopics = () => {
       setLoadError(false);
       try {
         if (view === "timeline") {
-          const items = await fetchNews();
-          if (active) setNews(items);
+          const items = await (force ? refreshFeed("/api/ai-news", parseNewsCards) : fetchNews());
+          if (active) {
+            if (force) refreshedNews.current = { items, expiresAt: Date.now() + REFRESH_CACHE_TTL };
+            setNews(items);
+          }
         } else {
-          const items = await fetchHotTopics();
-          if (active) setHotTopics(items);
+          const items = await (force ? refreshFeed("/api/ai-hot-topics", parseHotTopicCards) : fetchHotTopics());
+          if (active) {
+            if (force) refreshedTopics.current = { items, expiresAt: Date.now() + REFRESH_CACHE_TTL };
+            setHotTopics(items);
+          }
         }
       } catch (error) {
         console.error("Failed to fetch AI HOT data:", error);
@@ -166,46 +175,59 @@ export const HotTopics = () => {
     return !query || [item.title, item.source, ...item.sourceNames].some((value) => value.toLowerCase().includes(query));
   }), [hotTopics, searchQuery]);
 
+  const dateFormatter = useMemo(
+    () => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }),
+    [],
+  );
+  const timeFormatter = useMemo(
+    () => new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hour12: false }),
+    [],
+  );
+
   const groupedNews = useMemo(() => {
     const groups: Record<string, NewsItem[]> = {};
     filteredNews.forEach((item) => {
       const date = new Date(item.time);
-      const label = Number.isNaN(date.getTime())
-        ? (language === "zh" ? "较早之前" : "Earlier")
-        : new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" }).format(date);
+      const label = Number.isNaN(date.getTime()) ? "Earlier" : dateFormatter.format(date);
       (groups[label] ??= []).push(item);
     });
     return Object.entries(groups).map(([dateLabel, items]) => ({ dateLabel, items }));
-  }, [filteredNews, language]);
+  }, [filteredNews, dateFormatter]);
+
+  const handleRefresh = () => {
+    pendingRefresh.current = view;
+    setLoadAttempt((attempt) => attempt + 1);
+  };
 
   const activeResultCount = view === "timeline" ? filteredNews.length : filteredHotTopics.length;
   const toggleGroup = (dateLabel: string) => setCollapsedGroups((current) => ({ ...current, [dateLabel]: !current[dateLabel] }));
   const formatTime = (time: string) => {
     const date = new Date(time);
-    return Number.isNaN(date.getTime()) ? "--:--" : new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-US", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+    return Number.isNaN(date.getTime()) ? "--:--" : timeFormatter.format(date);
   };
-  const categoryLabel = (category: AihotCategory) => categoryLabels[category][language];
+  const categoryLabel = (category: AihotCategory) => categoryLabels[category];
 
   return (
-    <div className="flex min-h-screen w-full flex-col bg-ts-canvas">
-      <div ref={containerRef} className="immersive-section space-y-8 pb-24 pt-10 text-left">
-        <motion.div
-          initial={{ opacity: 0, y: 15 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5, ease: "easeOut" }}
-          className="space-y-4"
-        >
-          <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-h-screen w-full flex-col bg-transparent pb-12">
+      <div className="immersive-section text-left">
+        <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
+          <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
+            <Radio size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
+            <span>{t.title}</span>
+          </h1>
+          <p className="mt-1.5 text-sm text-ts-muted sm:text-base">{t.subtitle}</p>
+          <div role="group" aria-label="Feed views" className="liquid-segment mt-4 inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
             {(["timeline", "hotspots", "neuro"] as FeedView[]).map((candidate) => {
               const active = view === candidate;
               const Icon = candidate === "timeline" ? Clock : candidate === "neuro" ? Brain : Radio;
               return (
                 <button
                   key={candidate}
+                  type="button"
                   onClick={() => { setView(candidate); setSearchQuery(""); }}
                   className={cn(
-                    "inline-flex h-10 items-center gap-2 rounded-full px-4 text-xs font-barlow font-bold tracking-wider transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink",
-                    active ? "bg-ts-ink text-ts-canvas shadow-sm" : "bg-ts-surface-elevated text-ts-muted hover:bg-ts-surface hover:text-ts-ink",
+                    "liquid-pill inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 text-xs font-medium sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary",
+                    active && "liquid-pill-active text-ts-ink",
                   )}
                   aria-pressed={active}
                 >
@@ -215,107 +237,135 @@ export const HotTopics = () => {
               );
             })}
           </div>
+        </header>
+        <div className="mt-5 space-y-5 sm:mt-6">
+        {view !== "neuro" && <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          {view === "timeline" ? (
+            <div role="group" aria-label="News categories" className="liquid-segment inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
+              {(["all", ...categoryKeys] as CategoryFilter[]).map((category) => {
+                const active = selectedCategory === category;
+                return (
+                  <button
+                    key={category}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setSelectedCategory(category)}
+                    className={cn(
+                      "liquid-pill relative min-h-10 whitespace-nowrap rounded-full px-3.5 text-xs font-medium sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary",
+                      active && "liquid-pill-active text-ts-ink",
+                    )}
+                  >
+                    {category === "all" ? t.all : categoryLabel(category)}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
-          {view !== "neuro" && <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-            {view === "timeline" ? (
-              <div className="flex items-center gap-2 overflow-x-auto py-1">
-                {(["all", ...categoryKeys] as CategoryFilter[]).map((category) => {
-                  const active = selectedCategory === category;
-                  return (
-                    <button
-                      key={category}
-                      onClick={() => setSelectedCategory(category)}
-                      className={cn(
-                        "relative whitespace-nowrap rounded-full px-4 py-2 text-xs font-barlow font-bold tracking-wider transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink",
-                        active ? "bg-ts-ink text-ts-canvas shadow-sm" : "bg-ts-surface-elevated text-ts-muted hover:bg-ts-surface hover:text-ts-ink",
-                      )}
-                    >
-                      {category === "all" ? t.all : categoryLabel(category)}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : <div className="hidden md:block" />}
-
-            <div className="relative w-full md:w-72">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-ts-muted-soft" size={16} />
+          <div className="flex w-full items-center gap-2 md:ml-auto md:w-72 md:shrink-0">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-4 top-1/2 z-10 -translate-y-1/2 text-ts-muted-soft" size={16} aria-hidden="true" />
               <input
+                ref={searchRef}
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
-                className="h-10 w-full rounded-[6px] bg-ts-surface-elevated pl-10 pr-4 text-xs font-medium text-ts-ink placeholder:text-ts-muted-soft transition-all focus:bg-ts-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink"
+                className="liquid-input h-11 min-h-11 w-full rounded-full pl-10 pr-11 text-sm font-medium text-ts-ink placeholder:text-ts-muted-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
                 placeholder={view === "timeline" ? t.searchNews : t.searchTopics}
                 aria-label={view === "timeline" ? t.searchNews : t.searchTopics}
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={t.clearSearch}
+                  onClick={() => { setSearchQuery(""); searchRef.current?.focus(); }}
+                  className="absolute inset-y-0 right-0 z-10 grid min-h-11 w-11 place-items-center rounded-full text-ts-muted hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                >
+                  <X size={16} aria-hidden="true" />
+                </button>
+              )}
             </div>
-          </div>}
-        </motion.div>
+            <button
+              type="button"
+              aria-label={t.refresh}
+              title={t.refresh}
+              disabled={loading}
+              onClick={handleRefresh}
+              className="liquid-btn grid h-11 min-h-11 w-11 shrink-0 place-items-center rounded-full text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary disabled:opacity-60"
+            >
+              <RefreshCw size={17} className={loading ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
+            </button>
+          </div>
+        </div>}
 
         {view === "neuro" ? <NeuroFeed /> : <>
-        {!loading && !loadError && <p className="-mt-4 text-xs text-ts-muted" aria-live="polite">{activeResultCount} {t.results}</p>}
+        {!loading && !loadError && <p className="text-xs text-ts-muted" aria-live="polite">{activeResultCount} {t.results}</p>}
 
-        <div className="relative pt-2">
+        <div className="relative">
           {loading ? (
-            <div className="space-y-6 animate-pulse">
-              {Array.from({ length: 3 }).map((_, index) => (
-                <div key={index} className="space-y-4 rounded-2xl bg-ts-surface p-6 shadow-md">
+            <div className="grid gap-6 md:grid-cols-2 motion-safe:animate-pulse">
+              {Array.from({ length: 4 }).map((_, index) => (
+                <div key={index} className="liquid-glass space-y-4 rounded-[24px] p-5">
                   <div className="h-3 w-28 rounded bg-ts-surface-elevated" />
-                  <div className="h-5 w-2/3 rounded bg-ts-surface-elevated" />
-                  <div className="h-12 rounded bg-ts-surface-elevated" />
+                  <div className="h-5 w-3/4 rounded bg-ts-surface-elevated" />
+                  <div className="h-10 rounded bg-ts-surface-elevated" />
                 </div>
               ))}
-              {loadingLong && <p className="pt-4 text-center text-sm text-ts-muted">{t.loading}</p>}
+              {loadingLong && <p className="pt-2 text-center text-sm text-ts-muted md:col-span-2">{t.loading}</p>}
             </div>
           ) : loadError ? (
-            <EmptyState title={t.errorTitle} description={t.errorDesc} actionLabel={t.retry} onAction={() => setLoadAttempt((attempt) => attempt + 1)} />
+            <EmptyState title={t.errorTitle} description={t.errorDesc} actionLabel={t.retry} onAction={handleRefresh} />
           ) : view === "timeline" ? (
             groupedNews.length > 0 ? (
-              <div className="space-y-12">
+              <div className="space-y-10">
                 {groupedNews.map((group) => (
                   <div key={group.dateLabel}>
                     <button
+                      type="button"
                       onClick={() => toggleGroup(group.dateLabel)}
-                      className="mb-4 inline-flex items-center gap-2 rounded-full bg-ts-surface-elevated px-3 py-1.5 text-xs font-barlow font-bold tracking-wider text-ts-ink shadow-sm transition-colors hover:bg-ts-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink"
+                      className="liquid-glass-thin liquid-pill mb-4 inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
                       aria-expanded={!collapsedGroups[group.dateLabel]}
                     >
                       <Clock size={13} />
                       {group.dateLabel}
                     </button>
 
-                    <AnimatePresence>
+                    <AnimatePresence initial={false}>
                       {!collapsedGroups[group.dateLabel] && (
-                        <motion.div
-                          initial={{ height: 0, opacity: 0, overflow: "hidden" }}
+                        <m.div
+                          initial={reduceMotion ? false : { height: 0, opacity: 0, overflow: "hidden" }}
                           animate={{ height: "auto", opacity: 1, transitionEnd: { overflow: "visible" } }}
-                          exit={{ height: 0, opacity: 0, overflow: "hidden" }}
-                          transition={{ height: { duration: 0.25 }, opacity: { duration: 0.2 } }}
-                          className="grid grid-cols-1 gap-5 lg:grid-cols-2"
+                          exit={reduceMotion ? undefined : { height: 0, opacity: 0, overflow: "hidden" }}
+                          transition={reduceMotion ? { duration: 0 } : { height: { duration: 0.25 }, opacity: { duration: 0.2 } }}
+                          className="grid grid-cols-1 gap-5 md:grid-cols-2"
                         >
                           {group.items.map((item, index) => (
-                            <motion.article
+                            <m.article
                               key={item.id}
-                              initial={{ opacity: 0, y: 20 }}
-                              animate={{ opacity: 1, y: 0 }}
+                              initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+                              animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
                               transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-                              className="group flex min-h-56 flex-col rounded-2xl bg-ts-surface p-6 shadow-md transition-all duration-300 hover:-translate-y-0.5 hover:shadow-xl"
+                              className="liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
                             >
                               <div className="flex items-center justify-between gap-3">
                                 <div className="flex min-w-0 items-center gap-2.5">
                                   <AuthorAvatar avatarUrl={item.avatar} />
-                                  <span className="truncate text-xs font-barlow font-bold tracking-wide text-ts-ink">{item.source}</span>
+                                  <span className="truncate text-xs font-medium text-ts-muted">{item.source}</span>
                                 </div>
-                                <time className="shrink-0 text-xs font-barlow font-bold text-ts-muted">{formatTime(item.time)}</time>
+                                <time className="shrink-0 text-xs font-medium text-ts-muted">{formatTime(item.time)}</time>
                               </div>
-                              <div className="mt-5 space-y-2">
-                                <a href={item.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-start gap-1.5 group/link">
-                                  <h3 className="text-base font-bold leading-snug text-ts-ink transition-colors group-hover/link:text-ts-body sm:text-lg">{item.title}</h3>
-                                  <ExternalLink size={14} className="mt-1 shrink-0 opacity-0 transition-opacity group-hover/link:opacity-100" />
+                              <div className="mt-4 min-w-0 space-y-2">
+                                <a href={item.link} target="_blank" rel="noopener noreferrer" className="group/link inline-flex min-h-11 max-w-full min-w-0 items-start gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+                                  <h3 className="min-w-0 text-base font-semibold leading-snug [overflow-wrap:anywhere] text-ts-ink transition-colors group-hover/link:text-ts-body">{item.title}</h3>
+                                  <ExternalLink aria-hidden="true" size={14} className="mt-1 shrink-0 text-ts-muted transition-opacity group-hover/link:text-ts-ink" />
                                 </a>
-                                <p className="line-clamp-3 text-xs leading-relaxed text-ts-body sm:text-sm">{item.summary}</p>
+                                <p className="line-clamp-2 text-sm leading-6 [overflow-wrap:anywhere] text-ts-body">{item.summary}</p>
                               </div>
-                              <span className="mt-auto inline-flex w-fit rounded-md bg-ts-surface-elevated px-2.5 py-1 text-[10px] font-barlow font-bold tracking-wide text-ts-ink/80">{categoryLabel(item.category)}</span>
-                            </motion.article>
+                              <div className="mt-auto pt-4">
+                                <span className="liquid-glass-thin inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-medium text-ts-muted">{categoryLabel(item.category)}</span>
+                              </div>
+                            </m.article>
                           ))}
-                        </motion.div>
+                        </m.div>
                       )}
                     </AnimatePresence>
                   </div>
@@ -323,54 +373,54 @@ export const HotTopics = () => {
               </div>
             ) : <EmptyState title={t.emptyNewsTitle} description={t.emptyNewsDesc} actionLabel={t.reset} onAction={() => { setSearchQuery(""); setSelectedCategory("all"); }} />
           ) : filteredHotTopics.length > 0 ? (
-            <div className="grid gap-5 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
               {filteredHotTopics.map((item, index) => (
-                <motion.article
+                <m.article
                   key={item.id}
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
+                  initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+                  animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
                   transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-                  className="group flex min-h-56 flex-col rounded-2xl bg-ts-surface p-6 shadow-md transition-all duration-300 hover:-translate-y-0.5 hover:shadow-xl"
+                  className="liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
                 >
-                  <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-center justify-between gap-4">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <AuthorAvatar avatarUrl={item.avatar} />
-                      <span className="truncate text-xs font-barlow font-bold tracking-wide text-ts-ink">{item.source}</span>
+                      <span className="truncate text-xs font-medium text-ts-muted">{item.source}</span>
                     </div>
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ts-surface-elevated px-2.5 py-1 text-[10px] font-barlow font-bold tracking-wide text-ts-muted"><Radio size={11} /> {item.sourceCount} {t.sources}</span>
+                    <span className="liquid-glass-thin inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-ts-muted"><Radio size={11} /> {item.sourceCount} {t.sources}</span>
                   </div>
-                  <a href={item.link} target="_blank" rel="noopener noreferrer" className="mt-5 inline-flex items-start gap-1.5 group/link">
-                    <h3 className="text-lg font-bold leading-snug text-ts-ink transition-colors group-hover/link:text-ts-body">{item.title}</h3>
-                    <ExternalLink size={15} className="mt-1 shrink-0 opacity-0 transition-opacity group-hover/link:opacity-100" />
+                  <a href={item.link} target="_blank" rel="noopener noreferrer" className="mt-4 group/link inline-flex min-h-11 max-w-full min-w-0 items-start gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+                    <h3 className="min-w-0 text-base font-semibold leading-snug [overflow-wrap:anywhere] text-ts-ink transition-colors group-hover/link:text-ts-body">{item.title}</h3>
+                    <ExternalLink aria-hidden="true" size={14} className="mt-1 shrink-0 text-ts-muted transition-opacity group-hover/link:text-ts-ink" />
                   </a>
-                  <div className="mt-auto space-y-4 pt-6">
+                  <div className="mt-auto space-y-3 pt-5">
                     <div className="flex flex-wrap gap-1.5">
-                      {item.sourceNames.slice(0, 4).map((source) => <span key={source} className="rounded-md bg-ts-surface-elevated px-2.5 py-1 text-[10px] font-barlow font-bold tracking-wide text-ts-ink/80">{source}</span>)}
+                      {item.sourceNames.slice(0, 3).map((source) => <span key={source} className="liquid-glass-thin rounded-full px-2.5 py-0.5 text-[11px] font-medium text-ts-muted">{source}</span>)}
                     </div>
-                    <div className="flex items-center justify-between gap-3 text-xs font-barlow font-bold text-ts-muted">
+                    <div className="flex items-center justify-between gap-3 text-xs font-medium text-ts-muted">
                       <span className="inline-flex items-center gap-1.5"><Sparkles size={12} /> {item.signalCount} {t.signals}</span>
-                      <span>{t.latest} · {formatTime(item.time)}</span>
+                      <span>{formatTime(item.time)}</span>
                     </div>
                   </div>
-                </motion.article>
+                </m.article>
               ))}
             </div>
           ) : <EmptyState title={t.emptyHotTitle} description={t.emptyHotDesc} actionLabel={t.reset} onAction={() => setSearchQuery("")} />}
         </div>
 
-        <p className="pt-4 text-center text-[11px] leading-5 text-ts-muted">
-          {language === "zh" ? "数据由 " : "Data via "}
+        <p className="pt-2 text-center text-xs text-ts-muted">
+          Source:{" "}
           <a
             href="https://aihot.virxact.com/agent?tab=api"
             target="_blank"
             rel="noopener noreferrer"
-            className="font-barlow font-bold tracking-wide text-ts-muted transition-colors hover:text-ts-ink"
+            className="inline-flex min-h-11 items-center rounded-sm font-medium text-ts-muted transition-colors hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
           >
-            AI HOT Public API
+            AI HOT API
           </a>
-          {language === "zh" ? " 提供；标题链接前往原文。" : "; headlines link to the original source."}
         </p>
         </>}
+        </div>
       </div>
     </div>
   );
@@ -378,11 +428,13 @@ export const HotTopics = () => {
 
 function EmptyState({ title, description, actionLabel, onAction }: { title: string; description: string; actionLabel: string; onAction: () => void }) {
   return (
-    <div className="flex flex-col items-center justify-center rounded-2xl bg-ts-surface-elevated/40 py-24 text-center shadow-sm">
-      <Zap size={44} className="mb-4 text-ts-muted" />
-      <p className="text-sm font-barlow font-bold tracking-wider text-ts-ink">{title}</p>
+    <div className="liquid-glass flex flex-col items-center justify-center rounded-[24px] px-6 py-16 text-center">
+      <span className="liquid-glass-thin mb-4 inline-grid size-12 place-items-center rounded-full text-ts-muted">
+        <Zap size={22} aria-hidden="true" />
+      </span>
+      <p className="text-sm font-semibold text-ts-ink">{title}</p>
       <p className="mt-1 text-xs text-ts-muted">{description}</p>
-      <button onClick={onAction} className="mt-6 rounded-[6px] bg-ts-ink px-6 py-2.5 text-xs font-barlow font-bold tracking-wide text-ts-canvas shadow-sm transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink">{actionLabel}</button>
+      <button type="button" onClick={onAction} className="liquid-btn-primary mt-5 min-h-11 rounded-full px-5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">{actionLabel}</button>
     </div>
   );
 }

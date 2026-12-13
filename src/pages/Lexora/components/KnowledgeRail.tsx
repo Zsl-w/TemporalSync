@@ -1,6 +1,7 @@
 import React from 'react';
-import { Bookmark, Clock, Network, AlertCircle, CheckCircle2, RotateCcw } from 'lucide-react';
-import { Concept, LearningState } from '../types';
+import { Clock, Network, CheckCircle2, RotateCcw } from 'lucide-react';
+import { useSettings } from '../../../context/SettingsContext';
+import type { Concept, LearningState } from '../types';
 
 interface KnowledgeRailProps {
   concept: Concept;
@@ -9,34 +10,36 @@ interface KnowledgeRailProps {
 }
 
 export const KnowledgeRail: React.FC<KnowledgeRailProps> = ({ concept, onUpdateLearningState, onSelectRelation }) => {
+  const { language } = useSettings();
+  const isZh = language === 'zh';
   const renderLearningState = () => {
     switch (concept.learningState) {
       case 'mastered':
         return (
-          <div className="flex items-center gap-1.5 text-ts-success">
+          <div className="liquid-glass-thin inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-ts-ink">
             <CheckCircle2 size={14} />
-            <span className="text-[12px] font-medium">已掌握</span>
+            <span className="text-[12px] font-medium">{isZh ? '已掌握' : 'Mastered'}</span>
           </div>
         );
       case 'review':
         return (
-          <div className="flex items-center gap-1.5 text-ts-warning">
+          <div className="liquid-glass-thin inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-ts-ink">
             <Clock size={14} />
-            <span className="text-[12px] font-medium">待复习</span>
+            <span className="text-[12px] font-medium">{isZh ? '待复习' : 'To review'}</span>
           </div>
         );
       case 'learning':
         return (
-          <div className="flex items-center gap-1.5 text-lexora-accent">
+          <div className="liquid-glass-thin inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-ts-ink">
             <div className="w-2 h-2 rounded-full border-[1.5px] border-current border-t-transparent animate-spin" />
-            <span className="text-[12px] font-medium">学习中</span>
+            <span className="text-[12px] font-medium">{isZh ? '学习中' : 'Learning'}</span>
           </div>
         );
       case 'new':
       default:
         return (
-          <div className="flex items-center gap-1.5 text-ts-muted">
-            <span className="text-[12px] font-medium">尚未学习</span>
+          <div className="liquid-glass-thin inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-ts-muted">
+            <span className="text-[12px] font-medium">{isZh ? '尚未学习' : 'New'}</span>
           </div>
         );
     }
@@ -54,10 +57,10 @@ export const KnowledgeRail: React.FC<KnowledgeRailProps> = ({ concept, onUpdateL
 
   const getTypeLabel = (type: string) => {
     switch(type) {
-      case 'prerequisite': return '上游概念 (Prerequisite)';
-      case 'current': return '当前概念 (Current)';
-      case 'derived': return '衍生概念 (Derived)';
-      case 'analogy': return '类比概念 (Analogy)';
+      case 'prerequisite': return isZh ? '上游概念' : 'Prerequisite';
+      case 'current': return isZh ? '当前概念' : 'Current';
+      case 'derived': return isZh ? '衍生概念' : 'Derived';
+      case 'analogy': return isZh ? '类比概念' : 'Analogy';
       default: return type;
     }
   };
@@ -66,36 +69,30 @@ export const KnowledgeRail: React.FC<KnowledgeRailProps> = ({ concept, onUpdateL
   const isMastered = concept.learningState === 'mastered';
 
   return (
-    <div className="hidden lg:flex flex-col w-[360px] 2xl:w-[380px] flex-shrink-0 p-[32px] pt-[36px] overflow-y-auto bg-ts-canvas">
+    <div className="liquid-glass hidden min-h-0 w-60 shrink-0 flex-col overflow-y-auto rounded-3xl p-4 lg:flex xl:w-72 xl:p-5">
       
       {/* Learning State Action Card */}
-      <div className="bg-ts-surface rounded-[12px] p-5 mb-8 shadow-[0_8px_30px_rgb(0,0,0,0.08)] dark:shadow-[0_8px_30px_rgb(0,0,0,0.2)]">
-        <div className="flex items-center justify-between mb-4">
-          <span className="text-[13px] font-semibold text-ts-muted tracking-wide">学习状态</span>
+      <div className="liquid-glass-thin mb-6 rounded-2xl p-3 xl:p-4">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[13px] font-semibold text-ts-muted tracking-wide">{isZh ? '学习状态' : 'Learning status'}</span>
           {renderLearningState()}
         </div>
         <div className="flex gap-2">
           <button 
             onClick={handleToggleReview}
-            className={`flex-1 h-[36px] rounded-[6px] shadow-sm hover:shadow-md flex items-center justify-center gap-1.5 text-[13px] font-medium transition-all ${
-              isReviewing 
-                ? 'bg-ts-warning/15 text-ts-warning hover:bg-ts-warning/25' 
-                : 'bg-ts-surface hover:bg-ts-surface-elevated text-ts-ink'
-            }`}
+            aria-pressed={isReviewing}
+            className={`liquid-btn inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium text-ts-ink ${isReviewing ? 'liquid-pill-active' : ''}`}
           >
             {isReviewing ? <RotateCcw size={14} /> : <Clock size={14} />}
-            <span>{isReviewing ? '已在复习中' : '加入复习'}</span>
+            <span>{isZh ? (isReviewing ? '已在复习中' : '加入复习') : (isReviewing ? 'In review' : 'Review')}</span>
           </button>
           <button 
             onClick={handleToggleMastered}
-            className={`flex-1 h-[36px] rounded-[6px] flex items-center justify-center gap-1.5 text-[13px] font-medium transition-all ${
-              isMastered 
-                ? 'bg-ts-success text-white shadow-sm hover:bg-ts-success/90' 
-                : 'bg-ts-ink hover:bg-ts-ink/90 text-ts-canvas shadow-sm'
-            }`}
+            aria-pressed={isMastered}
+            className={`liquid-btn inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium text-ts-ink ${isMastered ? 'liquid-pill-active' : ''}`}
           >
             <CheckCircle2 size={14} />
-            <span>{isMastered ? '已标记掌握' : '标记掌握'}</span>
+            <span>{isZh ? (isMastered ? '已标记掌握' : '标记掌握') : (isMastered ? 'Mastered' : 'Mark mastered')}</span>
           </button>
         </div>
       </div>
@@ -104,21 +101,21 @@ export const KnowledgeRail: React.FC<KnowledgeRailProps> = ({ concept, onUpdateL
       <div>
         <div className="flex items-center gap-2 mb-4">
           <Network size={16} className="text-ts-muted" />
-          <h4 className="text-[13px] font-semibold text-ts-ink tracking-[0.02em]">知识关系</h4>
+          <h4 className="text-[13px] font-semibold text-ts-ink tracking-[0.02em]">{isZh ? '知识关系' : 'Knowledge relationships'}</h4>
         </div>
         
         <div className="flex flex-col relative before:absolute before:left-2.5 before:top-4 before:bottom-4 before:w-[1px] before:bg-ts-hairline">
           {concept.relations?.map((relation) => {
             const isCurrent = relation.type === 'current';
             return (
-              <div key={relation.id} className="flex gap-4 relative py-3 group">
-                <div className={`w-[5px] h-[5px] rounded-full mt-1.5 z-10 relative left-[8.5px] transition-colors ${
+              <div key={relation.id} className="group relative flex items-start gap-4 py-1">
+                <div className={`relative left-[8.5px] z-10 mt-4 size-1.5 shrink-0 rounded-full transition-colors ${
                   isCurrent 
                     ? 'bg-lexora-accent ring-4 ring-ts-canvas' 
                     : 'bg-ts-muted-soft group-hover:bg-lexora-accent'
                 }`} />
-                <div className="flex-1 ml-2">
-                  <div className={`text-[11px] mb-1 ${isCurrent ? 'text-lexora-accent font-medium' : 'text-ts-muted'}`}>
+                <div className={`min-w-0 flex-1 rounded-2xl p-3 ${isCurrent ? 'liquid-glass-thin' : 'liquid-glass'}`}>
+                  <div className="mb-1 text-xs font-medium text-ts-muted">
                     {getTypeLabel(relation.type)}
                   </div>
                   {isCurrent ? (
@@ -129,7 +126,7 @@ export const KnowledgeRail: React.FC<KnowledgeRailProps> = ({ concept, onUpdateL
                     <>
                       <button 
                         onClick={() => onSelectRelation && onSelectRelation(relation.english)}
-                        className="text-[14px] font-medium text-ts-ink hover:text-lexora-accent transition-colors text-left"
+                        className="break-words rounded text-left text-sm font-semibold text-ts-ink hover:underline"
                       >
                         {relation.english}
                       </button>

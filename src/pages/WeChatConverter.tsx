@@ -1,8 +1,9 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, RefreshCw, Code, Copy, Check, Upload, Sparkles, AppWindow } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Code, Copy, Check, Upload, CircleAlert } from 'lucide-react';
 import { useSettings } from '../context/SettingsContext';
 import DOMPurify from 'dompurify';
+import { Marked } from 'marked';
 
 const colors = {
   ink: '#24302f',
@@ -50,11 +51,38 @@ function smartJoinLines(lines: string[]) {
   return result;
 }
 
+const sansFont = "-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Arial,sans-serif";
+const draftKey = 'ts-wechat-markdown';
+
+function safeUrl(value: string): boolean {
+  if (/[\u0000-\u0020\u007f\\]/.test(value)) return false;
+  try {
+    const url = new URL(value, 'https://example.invalid/');
+    return ['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol);
+  } catch {
+    return false;
+  }
+}
+
+const inlineParser = new Marked({
+  renderer: {
+    html: ({ text }) => escapeHtml(text),
+    codespan: ({ text }) => `<code style="padding:2px 5px;border-radius:4px;background:${colors.greenSoft};color:${colors.greenText};font-size:13px;font-family:${sansFont};">${escapeHtml(text)}</code>`,
+    strong({ tokens }) {
+      return `<strong style="padding:1px 4px;border-radius:4px;background:${colors.greenSoft};color:${colors.greenText};font-weight:800;">${this.parser.parseInline(tokens)}</strong>`;
+    },
+    link({ href, tokens }) {
+      const label = this.parser.parseInline(tokens);
+      return safeUrl(href)
+        ? `<a href="${escapeHtml(href)}" style="color:${colors.greenText};text-decoration:underline;">${label}</a>`
+        : label;
+    },
+    image: ({ text }) => escapeHtml(text),
+  },
+});
+
 function inlineMarkdown(value: string) {
-  let text = escapeHtml(value);
-  text = text.replace(/`([^`]+)`/g, `<code style="padding:2px 5px;border-radius:4px;background:${colors.greenSoft};color:${colors.greenText};font-size:13px;font-family:myriad-pro;">$1</code>`);
-  text = text.replace(/\*\*([^*]+)\*\*/g, `<strong style="padding:1px 4px;border-radius:4px;background:${colors.greenSoft};color:${colors.greenText};font-weight:800;">$1</strong>`);
-  return text;
+  return inlineParser.parseInline(value, { async: false, gfm: true });
 }
 
 function paragraph(text: string) {
@@ -62,7 +90,7 @@ function paragraph(text: string) {
 }
 
 function h1(text: string) {
-  return `<h1 style="margin:0 0 12px;color:${colors.title};font-size:26px;line-height:1.35;font-weight:800;letter-spacing:0;font-family:'Roboto Condensed';">${inlineMarkdown(text)}</h1>`;
+  return `<h1 style="margin:0 0 12px;color:${colors.title};font-size:26px;line-height:1.35;font-weight:800;letter-spacing:0;font-family:'Roboto Condensed',${sansFont};">${inlineMarkdown(text)}</h1>`;
 }
 
 function h2(text: string) {
@@ -70,20 +98,21 @@ function h2(text: string) {
   const no = match ? match[1].padStart(2, '0') : '';
   const title = match ? match[2] : text;
   if (no) {
-    return `<section style="margin:30px 0 14px;"><p style="margin:0;color:${colors.ink};font-size:19px;line-height:1.6;font-weight:800;font-family:'Roboto Condensed';"><span style="display:inline-block;width:34px;height:34px;margin-right:8px;border-radius:50%;background:${colors.blueSoft};color:${colors.blueText};text-align:center;line-height:34px;font-family:'Roboto Condensed';font-size:16px;font-weight:800;">${no}</span>${inlineMarkdown(title)}</p></section>`;
+    return `<section style="margin:30px 0 14px;"><p style="margin:0;color:${colors.ink};font-size:19px;line-height:1.6;font-weight:800;font-family:'Roboto Condensed',${sansFont};"><span style="display:inline-block;width:34px;height:34px;margin-right:8px;border-radius:50%;background:${colors.blueSoft};color:${colors.blueText};text-align:center;line-height:34px;font-family:'Roboto Condensed',${sansFont};font-size:16px;font-weight:800;">${no}</span>${inlineMarkdown(title)}</p></section>`;
   }
-  return `<p style="margin:28px 0 12px;color:${colors.blueText};font-size:17px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed';">${inlineMarkdown(text)}</p>`;
+  return `<p style="margin:28px 0 12px;color:${colors.blueText};font-size:17px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed',${sansFont};">${inlineMarkdown(text)}</p>`;
 }
 
 function h3(text: string) {
-  return `<p style="margin:24px 0 10px;color:${colors.blueText};font-size:16px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed';">${inlineMarkdown(text)}</p>`;
+  return `<p style="margin:24px 0 10px;color:${colors.blueText};font-size:16px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed',${sansFont};">${inlineMarkdown(text)}</p>`;
 }
 
 function h4(text: string) {
-  return `<p style="margin:20px 0 8px;color:${colors.greenText};font-size:15px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed';"><span style="display:inline-block;width:6px;height:6px;margin-right:7px;border-radius:50%;background:${colors.green};vertical-align:middle;"></span>${inlineMarkdown(text)}</p>`;
+  return `<p style="margin:20px 0 8px;color:${colors.greenText};font-size:15px;line-height:1.7;font-weight:800;font-family:'Roboto Condensed',${sansFont};"><span style="display:inline-block;width:6px;height:6px;margin-right:7px;border-radius:50%;background:${colors.green};vertical-align:middle;"></span>${inlineMarkdown(text)}</p>`;
 }
 
 function image(alt: string, src: string) {
+  if (!safeUrl(src)) return paragraph(alt);
   const safeAlt = escapeHtml(alt || '图片');
   const safeSrc = escapeHtml(src);
   return `<section style="margin:22px 0;text-align:center;"><img src="${safeSrc}" alt="${safeAlt}" style="display:block;width:100%;max-width:100%;height:auto;border-radius:8px;border:1px solid ${colors.border};"></section>`;
@@ -118,11 +147,13 @@ function codeBlock(code: string, lang = '') {
     .replace(/\t/g, '&nbsp;&nbsp;&nbsp;&nbsp;')
     .replace(/ /g, '&nbsp;')
     .replace(/\n/g, '<br>');
-  return `<section style="margin:0 0 22px;border:1px solid ${colors.border};background:${colors.greenSoft};border-radius:8px;overflow:hidden;"><section style="padding:8px 12px;background:${colors.greenSoft};border-bottom:1px solid ${colors.border};"><p style="margin:0;color:${colors.greenText};font-size:13px;font-weight:800;line-height:1.6;font-family:'Barlow Condensed';">${label}</p></section><section style="padding:14px 15px;"><p style="margin:0;color:${colors.ink};font-size:13px;line-height:1.8;font-family:myriad-pro;white-space:pre-wrap;text-align:left;">${formattedCode}</p></section></section>`;
+  return `<section style="margin:0 0 22px;border:1px solid ${colors.border};background:${colors.greenSoft};border-radius:8px;overflow:hidden;"><section style="padding:8px 12px;background:${colors.greenSoft};border-bottom:1px solid ${colors.border};"><p style="margin:0;color:${colors.greenText};font-size:13px;font-weight:800;line-height:1.6;font-family:'Barlow Condensed',${sansFont};">${label}</p></section><section style="padding:14px 15px;"><p style="margin:0;color:${colors.ink};font-size:13px;line-height:1.8;font-family:${sansFont};white-space:pre-wrap;text-align:left;">${formattedCode}</p></section></section>`;
 }
 
-function list(items: string[]) {
-  return `<section style="margin:20px 0;padding:14px 15px;border:1px solid #e9e0d0;background:${colors.warmSoft};border-radius:8px;">${items.map(item => `<p style="margin:6px 0;color:#5f6964;font-size:15px;line-height:1.85;text-align:left;">· ${inlineMarkdown(item)}</p>`).join('')}</section>`;
+function list(items: string[], start: number | null) {
+  const tag = start === null ? 'ul' : 'ol';
+  const attributes = start === null ? '' : ` start="${start}"`;
+  return `<${tag}${attributes} style="margin:20px 0;padding:14px 15px 14px 38px;border:1px solid #e9e0d0;background:${colors.warmSoft};border-radius:8px;list-style-type:${start === null ? 'disc' : 'decimal'};">${items.map(item => `<li style="margin:6px 0;color:#5f6964;font-size:15px;line-height:1.85;text-align:left;">${inlineMarkdown(item)}</li>`).join('')}</${tag}>`;
 }
 
 function table(lines: string[]) {
@@ -146,7 +177,7 @@ function hr() {
 }
 
 function wrapDocument(content: string) {
-  return `<section style="max-width:720px;margin:0 auto;padding:28px 24px 56px;background:${colors.paper};font-family:myriad-pro;color:${colors.ink};">${content}</section>`;
+  return `<section style="max-width:720px;margin:0 auto;padding:28px 24px 56px;background:${colors.paper};font-family:${sansFont};color:${colors.ink};">${content}</section>`;
 }
 
 function convertMarkdownToWechatHtml(markdown: string) {
@@ -155,6 +186,7 @@ function convertMarkdownToWechatHtml(markdown: string) {
   let paragraphLines: string[] = [];
   let quoteLines: string[] = [];
   let listItems: string[] = [];
+  let listStart: number | null = null;
 
   function flushParagraph() {
     if (paragraphLines.length) {
@@ -172,7 +204,7 @@ function convertMarkdownToWechatHtml(markdown: string) {
 
   function flushList() {
     if (listItems.length) {
-      output.push(list(listItems));
+      output.push(list(listItems, listStart));
       listItems = [];
     }
   }
@@ -232,11 +264,14 @@ function convertMarkdownToWechatHtml(markdown: string) {
       continue;
     }
 
-    const listMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    const listMatch = trimmed.match(/^(?:(\d{1,9})\.|[-*+])\s+(.+)$/);
     if (listMatch) {
       flushParagraph();
       flushQuote();
-      listItems.push(listMatch[1]);
+      const start = listMatch[1] === undefined ? null : Number(listMatch[1]);
+      if ((start === null) !== (listStart === null)) flushList();
+      if (listItems.length === 0) listStart = start;
+      listItems.push(listMatch[2]);
       continue;
     }
 
@@ -316,10 +351,18 @@ AI 给出的结论要被拆开：一边放它引用到的证据，一边放它�
 };
 
 export const WeChatConverter = () => {
-  const { language } = useSettings();
+  const { language, theme, setTheme } = useSettings();
   const navigate = useNavigate();
-  const [markdown, setMarkdown] = useState(getExampleMarkdown());
-  const [toastMessage, setToastMessage] = useState('');
+  const [markdown, setMarkdown] = useState(() => {
+    try {
+      return localStorage.getItem(draftKey) ?? getExampleMarkdown();
+    } catch {
+      return getExampleMarkdown();
+    }
+  });
+  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const toastActive = useRef(false);
   const previewRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -327,11 +370,31 @@ export const WeChatConverter = () => {
     return DOMPurify.sanitize(convertMarkdownToWechatHtml(markdown));
   }, [markdown]);
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage('');
-    }, 2000);
+  useEffect(() => {
+    try {
+      localStorage.setItem(draftKey, markdown);
+    } catch {
+      // Editing still works when browser storage is unavailable.
+    }
+  }, [markdown]);
+
+  useEffect(() => {
+    toastActive.current = true;
+    return () => {
+      toastActive.current = false;
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    };
+  }, []);
+
+  const showToast = (message: string, error = false) => {
+    if (!toastActive.current) return;
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    setToast({ message, error });
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, 2500);
   };
 
   const handleReset = () => {
@@ -362,10 +425,11 @@ export const WeChatConverter = () => {
 
   const copyHtml = async () => {
     try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(previewHtml);
       showToast(language === 'zh' ? 'HTML 源码已复制' : 'HTML copied to clipboard');
     } catch (_) {
-      showToast(language === 'zh' ? '复制失败，请手动选择复制' : 'Failed to copy');
+      showToast(language === 'zh' ? '复制失败，请手动选择复制' : 'Copy failed. Select and copy the content manually.', true);
     }
   };
 
@@ -384,18 +448,18 @@ export const WeChatConverter = () => {
         throw new Error('ClipboardItem not supported');
       }
     } catch (_) {
-      // Fallback: select content and instruct user to copy manually
-      if (previewRef.current) {
+      try {
+        const selection = window.getSelection();
+        if (!previewRef.current || !selection) throw new Error('Selection unavailable');
         const range = document.createRange();
         range.selectNodeContents(previewRef.current);
-        const selection = window.getSelection();
-        if (selection) {
-          selection.removeAllRanges();
-          selection.addRange(range);
-          document.execCommand('copy');
-          selection.removeAllRanges();
-          showToast(language === 'zh' ? '已通过选择复制，直接粘贴到公众号后台' : 'Copied via selection');
-        }
+        selection.removeAllRanges();
+        selection.addRange(range);
+        if (!document.execCommand('copy')) throw new Error('Copy command failed');
+        selection.removeAllRanges();
+        showToast(language === 'zh' ? '已复制排版内容' : 'Copied formatted content');
+      } catch {
+        showToast(language === 'zh' ? '复制失败，请手动选择复制' : 'Copy failed. Select and copy the content manually.', true);
       }
     }
   };
@@ -403,9 +467,7 @@ export const WeChatConverter = () => {
   const t = {
     zh: {
       title: '时韵公众号排版转换器',
-      desc: '使用 Markdown 编写推文原文，秒级套用「时韵 AI 工作台」公众号美化样式。',
       editorTitle: 'Markdown 原文',
-      editorHint: '支持标题、列表、代码、图片、引用与表格排版',
       previewTitle: '公众号实机排版预览',
       previewHint: '复制后可直接在公众号后台编辑器粘贴与微调',
       reset: '恢复示例',
@@ -415,9 +477,7 @@ export const WeChatConverter = () => {
     },
     en: {
       title: 'Shiyun WeChat Post Formatter',
-      desc: 'Write posts in Markdown and convert instantly to the custom WeChat theme layout.',
       editorTitle: 'Markdown Source',
-      editorHint: 'Supports tables, headers, lists, code block blocks',
       previewTitle: 'WeChat Preview Layout',
       previewHint: 'Copy and paste directly into WeChat official post editor dashboard',
       reset: 'Restore Sample',
@@ -427,34 +487,35 @@ export const WeChatConverter = () => {
     }
   }[language];
 
+  const appearanceOptions = [
+    { value: 'light', label: language === 'zh' ? '浅色' : 'Light' },
+    { value: 'dark', label: language === 'zh' ? '深色' : 'Dark' },
+    { value: 'system', label: language === 'zh' ? '跟随系统' : 'System' },
+  ] as const;
+
   return (
-    <div className="w-full min-h-screen flex flex-col bg-ts-canvas">
-      <div className="flex-1 w-full max-w-[1440px] mx-auto px-6 md:px-12 pt-10 pb-8 flex flex-col gap-6 text-left relative select-none">
-        
-        {/* Back button and page header */}
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4">
+    <div className="w-full min-h-screen flex flex-col">
+      <div className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-10 py-5 sm:py-8 flex flex-col gap-4 sm:gap-6 text-left">
+
+        <header className="liquid-glass rounded-3xl flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4 p-3 sm:p-5">
           <div className="space-y-1.5">
             <button
               onClick={() => navigate('/work')}
-              className="inline-flex items-center gap-1 text-xs font-display font-bold text-ts-body hover:text-ts-ink transition-colors cursor-pointer"
+              className="liquid-btn inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <ArrowLeft size={14} />
               <span>{language === 'zh' ? '返回工具集' : 'Back'}</span>
             </button>
-            <h1 className="text-xl md:text-2xl font-display font-bold text-ts-ink flex items-center gap-2">
-              <span>{t.title}</span>
-              <Sparkles size={16} className="text-ts-primary animate-pulse" />
+            <h1 className="text-xl sm:text-2xl font-display font-bold tracking-tight text-ts-ink">
+              {t.title}
             </h1>
-            <p className="text-xs text-ts-body">
-              {t.desc}
-            </p>
           </div>
 
           {/* Action button toolbar */}
-          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+          <div className="flex flex-wrap items-center gap-2 xl:justify-end">
             <button
               onClick={handleReset}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-ts-surface-elevated text-ts-body hover:text-ts-ink text-xs font-bold transition-all cursor-pointer shadow-sm hover:shadow whitespace-nowrap"
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <RefreshCw size={13} />
               <span>{t.reset}</span>
@@ -462,7 +523,7 @@ export const WeChatConverter = () => {
 
             <button
               onClick={handleImportClick}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-ts-surface-elevated text-ts-body hover:text-ts-ink text-xs font-bold transition-all cursor-pointer shadow-sm hover:shadow whitespace-nowrap"
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <Upload size={13} />
               <span>{t.import}</span>
@@ -470,7 +531,7 @@ export const WeChatConverter = () => {
 
             <button
               onClick={copyHtml}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-ts-surface-elevated text-ts-body hover:text-ts-ink text-xs font-bold transition-all cursor-pointer font-display shadow-sm hover:shadow whitespace-nowrap"
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <Code size={13} />
               <span>{t.copyHtml}</span>
@@ -478,67 +539,72 @@ export const WeChatConverter = () => {
 
             <button
               onClick={copyRich}
-              className="w-full sm:w-auto flex items-center justify-center gap-1.5 h-9 px-4.5 rounded-lg bg-ts-ink text-ts-canvas text-xs font-bold font-display uppercase tracking-wider cursor-pointer hover:opacity-90 transition-opacity whitespace-nowrap"
+              className="liquid-btn-primary inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-semibold"
             >
               <Copy size={13} />
               <span>{t.copyRich}</span>
             </button>
           </div>
-        </div>
+        </header>
 
         {/* Editor & Preview Workspace grid */}
-        <div className="h-auto lg:h-[calc(100vh-16rem)] min-h-[500px] grid grid-cols-1 lg:grid-cols-2 gap-6">
-        
-        {/* Left pane: Editor */}
-        <div className="flex flex-col bg-ts-canvas rounded-2xl overflow-hidden h-[400px] lg:h-full min-h-0">
-          <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-ts-surface-elevated/20">
-            <span className="text-xs font-bold text-ts-ink font-display uppercase tracking-wider">{t.editorTitle}</span>
-            <span className="text-[10px] text-ts-body">{t.editorHint}</span>
-          </div>
-          <textarea
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            className="flex-1 w-full p-5 bg-transparent text-ts-ink text-xs font-sans resize-none outline-none leading-relaxed border-none focus:ring-0"
-            spellCheck="false"
-            placeholder="Type or paste markdown..."
-          />
-        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 lg:h-[max(32rem,calc(100dvh-16rem))]">
 
-        {/* Right pane: WeChat Preview */}
-        <div className="flex flex-col bg-ts-canvas rounded-2xl overflow-hidden h-[460px] lg:h-full min-h-0">
-          <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-ts-surface-elevated/20">
-            <span className="text-xs font-bold text-ts-ink font-display uppercase tracking-wider">{t.previewTitle}</span>
-            <span className="text-[10px] text-ts-body">{t.previewHint}</span>
-          </div>
-          {/* Mobile phone mock display container */}
-          <div className="flex-1 overflow-y-auto p-6 bg-[#eee9de] dark:bg-[#2b2b35]/20 select-text scrollbar-thin">
-            <div 
-              ref={previewRef}
-              className="max-w-[620px] mx-auto bg-[#fffdf8] shadow-xl"
-              dangerouslySetInnerHTML={{ __html: previewHtml }}
+          {/* Left pane: Editor */}
+          <div className="liquid-glass-thick flex min-w-0 min-h-0 flex-col gap-3 rounded-3xl h-[360px] lg:h-full p-3 sm:p-4">
+            <label htmlFor="wechat-markdown" className="liquid-glass-thin self-start rounded-full px-3 py-1.5 text-xs font-semibold text-ts-body">
+              {t.editorTitle}
+            </label>
+            <textarea
+              id="wechat-markdown"
+              value={markdown}
+              onChange={(e) => setMarkdown(e.target.value)}
+              className="liquid-input flex-1 min-h-0 w-full rounded-2xl p-3 sm:p-4 text-ts-ink placeholder:text-ts-muted text-base sm:text-sm resize-none leading-relaxed focus-visible:outline-2 focus-visible:outline-ts-primary-ink"
+              spellCheck="false"
+              placeholder="Type or paste markdown..."
             />
           </div>
+
+          {/* Right pane: WeChat Preview */}
+          <div className="liquid-glass flex min-w-0 min-h-0 flex-col rounded-3xl overflow-hidden h-[500px] lg:h-full">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-3 sm:px-4 sm:pt-4">
+              <h2 className="liquid-glass-thin rounded-full px-3 py-1.5 text-xs font-semibold text-ts-body" title={t.previewHint}>{t.previewTitle}</h2>
+              <div role="group" aria-label={language === 'zh' ? '工作台外观' : 'Workbench appearance'} className="liquid-segment inline-flex max-w-full items-center gap-0.5 rounded-full p-1">
+                {appearanceOptions.map(({ value, label }) => (
+                  <label key={value} className={`liquid-pill ${theme === value ? 'liquid-pill-active' : ''} inline-flex min-h-11 items-center rounded-full px-2.5 text-xs font-semibold has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-ts-primary-ink`}>
+                    <input type="radio" name="wechat-appearance" className="sr-only" checked={theme === value} onChange={() => setTheme(value)} />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 select-text scrollbar-thin">
+              <div
+                ref={previewRef}
+                className="max-w-[620px] mx-auto rounded-xl bg-white shadow-lg ring-1 ring-black/10 dark:ring-white/15 overflow-hidden [overflow-wrap:anywhere] [&>section]:bg-white!"
+                dangerouslySetInnerHTML={{ __html: previewHtml }}
+              />
+            </div>
+          </div>
+
         </div>
 
-      </div>
+        {/* Hidden file input */}
+        <input
+          type="file"
+          ref={fileInputRef}
+          onChange={handleFileChange}
+          accept=".md"
+          className="hidden"
+        />
 
-      {/* Hidden file input */}
-      <input
-        type="file"
-        ref={fileInputRef}
-        onChange={handleFileChange}
-        accept=".md"
-        className="hidden"
-      />
-
-      {/* Global rich overlay toast alert */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-[100] px-4.5 py-2.5 rounded-lg bg-ts-surface-elevated text-ts-ink font-semibold text-xs shadow-2xl flex items-center gap-2 animate-bounce">
-          <Check size={14} className="text-ts-success" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
-
+        {/* Global rich overlay toast alert */}
+        {toast && (
+          <div role={toast.error ? 'alert' : 'status'} className="liquid-popover fixed bottom-4 right-4 z-[100] max-w-[calc(100%-2rem)] sm:max-w-sm rounded-2xl px-4 py-3 text-ts-ink font-semibold text-sm flex items-center gap-2">
+            {toast.error ? <CircleAlert size={14} className="shrink-0 text-red-600 dark:text-red-400" /> : <Check size={14} className="shrink-0 text-ts-success" />}
+            <span>{toast.message}</span>
+          </div>
+        )}
       </div>
     </div>
   );

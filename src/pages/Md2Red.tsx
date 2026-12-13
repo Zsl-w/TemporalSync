@@ -1,9 +1,8 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, RefreshCw, Copy, Check, Upload, Sparkles, Heart, MessageCircle, Star } from 'lucide-react';
+import { ArrowLeft, RefreshCw, Copy, Check, Upload, CircleAlert, Download } from 'lucide-react';
 import { useSettings } from '../context/SettingsContext';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { markdownToPlainText, renderSafeMarkdown } from '../lib/markdown';
 
 const initialSample = `# 🎯 3个步骤，彻底戒掉拖延症！
 
@@ -15,20 +14,228 @@ const initialSample = `# 🎯 3个步骤，彻底戒掉拖延症！
 
 #时韵 #自律成长 #干货分享 #自我提升`;
 
+const themes = [
+  { name: 'Warm Paper', zh: '暖纸', top: '#fff9ed', bottom: '#f4e4ca', ink: '#35271e', accent: '#955129' },
+  { name: 'Rose Blush', zh: '玫瑰粉', top: '#fff4f5', bottom: '#f8dce2', ink: '#3e2430', accent: '#a03c5a' },
+  { name: 'Clean Slate', zh: '清雾蓝', top: '#f4fafc', bottom: '#deebf2', ink: '#233340', accent: '#35627a' },
+] as const;
+const draftKey = 'ts-md2red-draft';
+const defaultDraft = { markdown: initialSample, authorHandle: '时韵.md', themeIndex: 0 };
+const cardFont = 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
+
+function loadDraft() {
+  try {
+    const raw = localStorage.getItem(draftKey);
+    const stored = raw ? JSON.parse(raw) as Partial<typeof defaultDraft> | null : null;
+    const index = stored?.themeIndex;
+    return {
+      markdown: typeof stored?.markdown === 'string' ? stored.markdown : defaultDraft.markdown,
+      authorHandle: typeof stored?.authorHandle === 'string' ? stored.authorHandle : defaultDraft.authorHandle,
+      themeIndex: typeof index === 'number' && Number.isInteger(index) && themes[index] ? index : 0,
+    };
+  } catch {
+    return defaultDraft;
+  }
+}
+
+function downloadCard(html: string, author: string, theme: (typeof themes)[number]) {
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Canvas unavailable');
+  const ctx = context;
+
+  const width = 560;
+  const padding = 36;
+  const dpr = 2;
+  const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+  const commands: (() => void)[] = [];
+  let y = 108;
+
+  function textBlock(text: string, x: number, size: number, weight = 400, color: string = theme.ink, quote = false) {
+    if (!text.trim()) return;
+    const font = `${weight} ${size}px ${cardFont}`;
+    const lineHeight = Math.ceil(size * 1.52);
+    const maxWidth = width - padding - x;
+    const lines: string[] = [];
+    const start = y;
+    ctx.font = font;
+    for (const paragraph of text.split('\n')) {
+      let line = '';
+      for (const word of paragraph.match(/[^\s\p{Script=Han}]+|[\s\p{Script=Han}]/gu) ?? []) {
+        if (line && ctx.measureText(line + word).width > maxWidth) {
+          lines.push(line.trimEnd());
+          line = '';
+        }
+        if (ctx.measureText(word).width <= maxWidth) {
+          if (line || word.trim()) line += word;
+          continue;
+        }
+        const graphemes = segmenter
+          ? Array.from(segmenter.segment(word), entry => entry.segment)
+          : Array.from(word);
+        for (const segment of graphemes) {
+          if (line && ctx.measureText(line + segment).width > maxWidth) {
+            lines.push(line);
+            line = '';
+          }
+          line += segment;
+        }
+      }
+      lines.push(line.trimEnd());
+    }
+    y += lines.length * lineHeight + 14;
+    if (y > 6900) throw new Error('Card is too long');
+    commands.push(() => {
+      if (quote) {
+        ctx.fillStyle = theme.accent;
+        ctx.fillRect(x - 13, start, 3, lines.length * lineHeight);
+      }
+      ctx.font = font;
+      ctx.fillStyle = color;
+      lines.forEach((line, index) => ctx.fillText(line, x, start + index * lineHeight));
+    });
+  }
+
+  function drawBlocks(parent: ParentNode, indent = 0, quoted = false, marker = '') {
+    let inline = '';
+    let prefix = marker;
+    const x = padding + Math.min(indent, 144);
+    const flush = () => {
+      if (!inline.trim()) return;
+      textBlock(prefix + inline.trim(), x, 19, 400, quoted ? theme.accent : theme.ink, quoted);
+      inline = '';
+      prefix = '';
+    };
+
+    for (const node of parent.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        inline += node.textContent ?? '';
+        continue;
+      }
+      if (!(node instanceof HTMLElement)) continue;
+      const tag = node.tagName;
+      if (tag === 'BR') {
+        inline += '\n';
+      } else if (/^H[1-6]$/.test(tag)) {
+        flush();
+        textBlock(node.textContent ?? '', x, tag === 'H1' ? 32 : 24, 750);
+      } else if (tag === 'UL' || tag === 'OL') {
+        flush();
+        const start = node instanceof HTMLOListElement ? node.start : 1;
+        Array.from(node.children).forEach((item, index) => {
+          drawBlocks(item, indent + 12, quoted, tag === 'OL' ? `${start + index}. ` : '• ');
+        });
+      } else if (tag === 'BLOCKQUOTE') {
+        flush();
+        drawBlocks(node, indent + 16, true);
+      } else if (tag === 'P' || tag === 'DIV' || tag === 'PRE') {
+        flush();
+        drawBlocks(node, indent, quoted, prefix);
+        prefix = '';
+      } else if (tag === 'IMG') {
+        inline += node.getAttribute('alt') ?? '';
+      } else {
+        inline += (node.textContent ?? '').replace(/\s+/g, ' ');
+      }
+    }
+    flush();
+  }
+
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  drawBlocks(template.content);
+  const height = Math.max(234, y + 72);
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  ctx.scale(dpr, dpr);
+  ctx.textBaseline = 'top';
+  const background = ctx.createLinearGradient(0, 0, width, height);
+  background.addColorStop(0, theme.top);
+  background.addColorStop(1, theme.bottom);
+  ctx.fillStyle = background;
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = theme.accent;
+  ctx.fillRect(0, 0, width, 8);
+  ctx.beginPath();
+  ctx.arc(padding + 18, 53, 18, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = `700 17px ${cardFont}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(avatarLetter(author), padding + 18, 53);
+  ctx.fillStyle = theme.ink;
+  ctx.textAlign = 'left';
+  ctx.fillText(author, padding + 50, 53, width - padding * 2 - 50);
+  ctx.textBaseline = 'top';
+  commands.forEach(draw => draw());
+  ctx.fillStyle = theme.accent;
+  ctx.globalAlpha = 0.3;
+  ctx.fillRect(padding, height - 62, width - padding * 2, 1);
+  ctx.globalAlpha = 1;
+  ctx.font = `600 13px ${cardFont}`;
+  ctx.fillText('TemporalSync', padding, height - 42);
+
+  const image = canvas.toDataURL('image/png');
+  if (!image.startsWith('data:image/png;')) throw new Error('PNG encoding failed');
+  const link = document.createElement('a');
+  link.href = image;
+  link.download = 'xiaohongshu-card.png';
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+  }
+}
+
+function avatarLetter(author: string) {
+  return Array.from(author.replace(/^@/, ''))[0] || 'T';
+}
+
 export const Md2Red = () => {
   const navigate = useNavigate();
   const { language } = useSettings();
-  const [markdown, setMarkdown] = useState<string>(initialSample);
-  const [toastMessage, setToastMessage] = useState<string>('');
+  const [draft, setDraft] = useState(loadDraft);
+  const { markdown, authorHandle, themeIndex } = draft;
+  const author = authorHandle.trim() || defaultDraft.authorHandle;
+  const theme = themes[themeIndex];
+  const [toast, setToast] = useState<{ message: string; error: boolean } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  const toastActive = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(''), 2500);
+  useEffect(() => {
+    try {
+      localStorage.setItem(draftKey, JSON.stringify(draft));
+    } catch {
+      // Editing and export still work when storage is unavailable.
+    }
+  }, [draft]);
+
+  useEffect(() => {
+    toastActive.current = true;
+    return () => {
+      toastActive.current = false;
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    };
+  }, []);
+
+  const showToast = (message: string, error = false) => {
+    if (!toastActive.current) return;
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    setToast({ message, error });
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, 2500);
   };
 
+  const setMarkdown = (markdown: string) => setDraft(current => ({ ...current, markdown }));
+
   const handleReset = () => {
-    setMarkdown(initialSample);
+    setDraft(defaultDraft);
     showToast(language === 'zh' ? '已恢复示例数据' : 'Restored sample data');
   };
 
@@ -51,27 +258,31 @@ export const Md2Red = () => {
     e.target.value = '';
   };
 
-  const copyText = () => {
-    navigator.clipboard.writeText(markdown);
-    showToast(language === 'zh' ? '已复制帖子文本' : 'Copied post text');
+  const copyText = async (raw = false) => {
+    try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(raw ? markdown : markdownToPlainText(markdown));
+      showToast(language === 'zh' ? '已复制帖子文本' : 'Copied post text');
+    } catch {
+      showToast(language === 'zh' ? '复制失败，请检查浏览器剪贴板权限' : 'Copy failed. Check your browser clipboard permissions.', true);
+    }
   };
 
-  const previewHtml = useMemo(() => {
+  const previewHtml = useMemo(() => renderSafeMarkdown(markdown, { breaks: true }), [markdown]);
+
+  const exportPng = () => {
     try {
-      return DOMPurify.sanitize(marked.parse(markdown) as string);
+      downloadCard(previewHtml, author, theme);
     } catch {
-      return DOMPurify.sanitize(markdown).replace(/\n/g, '<br/>');
+      showToast(language === 'zh' ? 'PNG 导出失败，请尝试缩短卡片内容' : 'PNG export failed. Try shortening the card.', true);
     }
-  }, [markdown]);
+  };
 
   const t = {
     zh: {
       title: '小红书排版卡片生成器',
-      desc: '将 Markdown 笔记秒级转换为精美的小红书爆款排版卡片，自带社交交互预览。',
       editorTitle: 'Markdown 原文',
-      editorHint: '支持标题、列表、加粗、标签及 Emoji 符号',
-      previewTitle: '小红书实机卡片预览',
-      previewHint: '高保真还原小红书移动端显示效果',
+      previewTitle: '卡片预览',
       reset: '恢复示例',
       import: '导入 MD',
       copyText: '复制帖子文本',
@@ -79,46 +290,38 @@ export const Md2Red = () => {
     },
     en: {
       title: 'Xiaohongshu Card Formatter',
-      desc: 'Convert Markdown notes into trending Xiaohongshu styled social cards with interaction preview.',
       editorTitle: 'Markdown Source',
-      editorHint: 'Supports headers, list items, bolding, tags, and emojis',
-      previewTitle: 'Xiaohongshu Phone Preview',
-      previewHint: 'High-fidelity mobile UI display representation',
+      previewTitle: 'Card Preview',
       reset: 'Restore Sample',
       import: 'Import MD',
       copyText: 'Copy Post Text',
-      back: 'Back to Work'
+      back: 'Back to Tools'
     }
   }[language];
 
   return (
-    <div className="w-full min-h-screen flex flex-col bg-ts-canvas">
-      <div className="flex-1 w-full max-w-[1440px] mx-auto px-6 md:px-12 pt-10 pb-8 flex flex-col gap-6 text-left relative select-none">
-        
-        {/* Back button and page header */}
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 pb-4">
+    <div className="w-full min-h-screen flex flex-col">
+      <div className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-10 py-5 sm:py-8 flex flex-col gap-4 sm:gap-6 text-left">
+
+        <header className="liquid-glass rounded-3xl flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4 p-3 sm:p-5">
           <div className="space-y-1.5">
             <button
               onClick={() => navigate('/work')}
-              className="inline-flex items-center gap-1 text-xs font-display font-bold text-ts-body hover:text-ts-ink transition-colors cursor-pointer"
+              className="liquid-btn inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <ArrowLeft size={14} />
               <span>{t.back}</span>
             </button>
-            <h1 className="text-xl md:text-2xl font-display font-bold text-ts-ink flex items-center gap-2">
-              <span>{t.title}</span>
-              <Sparkles size={16} className="text-ts-primary animate-pulse" />
+            <h1 className="text-xl sm:text-2xl font-display font-bold tracking-tight text-ts-ink">
+              {t.title}
             </h1>
-            <p className="text-xs text-ts-body">
-              {t.desc}
-            </p>
           </div>
 
           {/* Action button toolbar */}
-          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+          <div className="flex flex-wrap items-center gap-2 xl:justify-end">
             <button
               onClick={handleReset}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-ts-surface-elevated text-ts-body hover:text-ts-ink text-xs font-bold transition-all cursor-pointer shadow-sm hover:shadow whitespace-nowrap"
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <RefreshCw size={13} />
               <span>{t.reset}</span>
@@ -126,112 +329,114 @@ export const Md2Red = () => {
 
             <button
               onClick={handleImportClick}
-              className="flex-1 sm:flex-initial flex items-center justify-center gap-1 h-9 px-3 rounded-lg bg-ts-surface-elevated text-ts-body hover:text-ts-ink text-xs font-bold transition-all cursor-pointer shadow-sm hover:shadow whitespace-nowrap"
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <Upload size={13} />
               <span>{t.import}</span>
             </button>
 
             <button
-              onClick={copyText}
-              className="w-full sm:w-auto flex items-center justify-center gap-1.5 h-9 px-4.5 rounded-lg bg-ts-ink text-ts-canvas text-xs font-bold font-display uppercase tracking-wider cursor-pointer hover:opacity-90 transition-opacity whitespace-nowrap"
+              onClick={() => void copyText()}
+              className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer"
             >
               <Copy size={13} />
               <span>{t.copyText}</span>
             </button>
+            <button onClick={() => void copyText(true)} className="liquid-btn inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink cursor-pointer">
+              {language === 'zh' ? '复制 Markdown' : 'Copy Markdown'}
+            </button>
+            <button onClick={exportPng} className="liquid-btn-primary inline-flex min-h-11 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-semibold">
+              <Download size={14} />
+              {language === 'zh' ? '下载 PNG' : 'Download PNG'}
+            </button>
           </div>
-        </div>
+        </header>
 
         {/* Editor & Preview Workspace Grid */}
-        <div className="h-auto lg:h-[calc(100vh-16rem)] min-h-[500px] grid grid-cols-1 lg:grid-cols-2 gap-6">
-        
-        {/* Left pane: Editor */}
-        <div className="flex flex-col bg-ts-canvas rounded-2xl overflow-hidden h-[400px] lg:h-full min-h-0">
-          <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-ts-surface-elevated/20">
-            <span className="text-xs font-bold text-ts-ink font-display uppercase tracking-wider">{t.editorTitle}</span>
-            <span className="text-[10px] text-ts-body">{t.editorHint}</span>
-          </div>
-          <textarea
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            className="flex-1 w-full p-5 bg-transparent text-ts-ink text-xs font-sans resize-none outline-none leading-relaxed border-none focus:ring-0"
-            spellCheck="false"
-            placeholder="Type or paste markdown..."
-          />
-        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 lg:h-[max(32rem,calc(100dvh-16rem))]">
 
-        {/* Right pane: Phone simulator preview */}
-        <div className="flex flex-col bg-ts-canvas rounded-2xl overflow-hidden h-[460px] lg:h-full min-h-0">
-          <div className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-ts-surface-elevated/20">
-            <span className="text-xs font-bold text-ts-ink font-display uppercase tracking-wider">{t.previewTitle}</span>
-            <span className="text-[10px] text-ts-body">{t.previewHint}</span>
+          {/* Left pane: Editor */}
+          <div className="liquid-glass-thick flex min-w-0 min-h-0 flex-col gap-3 rounded-3xl h-[360px] lg:h-full p-3 sm:p-4">
+            <label htmlFor="red-markdown" className="liquid-glass-thin self-start rounded-full px-3 py-1.5 text-xs font-semibold text-ts-body">
+              {t.editorTitle}
+            </label>
+            <textarea
+              id="red-markdown"
+              value={markdown}
+              onChange={(e) => setMarkdown(e.target.value)}
+              className="liquid-input flex-1 min-h-0 w-full rounded-2xl p-3 sm:p-4 text-ts-ink placeholder:text-ts-muted text-base sm:text-sm resize-none leading-relaxed focus-visible:outline-2 focus-visible:outline-ts-primary-ink"
+              spellCheck="false"
+              placeholder="Type or paste markdown..."
+            />
           </div>
-          {/* Mobile simulator environment */}
-          <div className="flex-1 overflow-y-auto p-6 bg-ts-canvas/40 dark:bg-black/20 flex justify-center items-center select-text scrollbar-thin">
-            <div className="relative w-full max-w-[290px] bg-ts-surface text-ts-ink border border-ts-hairline rounded-[24px] shadow-2xl flex flex-col overflow-hidden aspect-[3/4] h-[380px]">
-              
-              {/* Dynamic Header top band */}
-              <div className="h-2.5 bg-gradient-to-r from-ts-primary to-orange-500 shrink-0" />
-              
-              {/* Card Content (Xiaohongshu post body) */}
-              <div className="flex-1 p-4 overflow-y-auto scrollbar-thin text-left select-none">
-                <div 
-                  className="prose prose-sm text-[11px] text-ts-ink/80 leading-relaxed font-sans space-y-2
-                    [&>h1]:text-[13px] [&>h1]:font-black [&>h1]:text-ts-ink [&>h1]:mb-3 [&>h1]:pb-1.5 [&>h1]:border-b [&>h1]:border-ts-hairline
-                    [&>p]:mb-2
-                    [&>ul]:list-none [&>ul]:pl-0 [&>ul]:space-y-1.5
-                    [&>ol]:list-decimal [&>ol]:pl-4 [&>ol]:space-y-1.5
-                    [&>strong]:text-ts-ink [&>strong]:font-bold"
-                  dangerouslySetInnerHTML={{ __html: previewHtml }}
+
+          {/* Right pane: Phone simulator preview */}
+          <div className="liquid-glass flex min-w-0 min-h-0 flex-col rounded-3xl overflow-hidden h-[500px] lg:h-full">
+            <div className="flex flex-wrap items-center gap-2 px-3 pt-3 sm:px-4 sm:pt-4">
+              <h2 className="liquid-glass-thin rounded-full px-3 py-1.5 text-xs font-semibold text-ts-body">{t.previewTitle}</h2>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-ts-body">
+                {language === 'zh' ? '作者' : 'Author'}
+                <input
+                  value={authorHandle}
+                  maxLength={60}
+                  onChange={event => setDraft(current => ({ ...current, authorHandle: event.target.value }))}
+                  className="liquid-input min-h-11 w-32 rounded-full px-3 text-base sm:text-sm font-normal text-ts-ink focus-visible:outline-2 focus-visible:outline-ts-primary-ink"
                 />
-              </div>
-
-              {/* Interaction simulation footer */}
-              <div className="bg-ts-surface border-t border-ts-hairline px-4 py-3 flex items-center justify-between text-ts-muted text-[10px] shrink-0">
-                <div className="flex items-center gap-1.5">
-                  <div className="w-5.5 h-5.5 rounded-full bg-ts-primary/10 flex items-center justify-center text-ts-primary font-bold text-[9px]">
-                    时
-                  </div>
-                  <span className="font-bold text-ts-body">时韵.md</span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <div className="flex items-center gap-0.5 text-rose-500">
-                    <Heart size={12} fill="currentColor" />
-                    <span className="font-bold">99+</span>
-                  </div>
-                  <div className="flex items-center gap-0.5">
-                    <Star size={12} />
-                    <span className="font-bold">88</span>
-                  </div>
-                  <div className="flex items-center gap-0.5">
-                    <MessageCircle size={12} />
-                    <span className="font-bold">12</span>
-                  </div>
-                </div>
+              </label>
+              <div role="group" aria-label={language === 'zh' ? '卡片主题' : 'Card theme'} className="liquid-segment inline-flex max-w-full items-center gap-0.5 rounded-full p-1">
+                {themes.map((item, index) => (
+                  <label key={item.name} className={`liquid-pill ${themeIndex === index ? 'liquid-pill-active' : ''} inline-flex min-h-11 items-center rounded-full px-2 sm:px-2.5 text-xs font-semibold has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-ts-primary-ink`}>
+                    <input
+                      type="radio"
+                      name="red-card-theme"
+                      className="sr-only"
+                      checked={themeIndex === index}
+                      onChange={() => setDraft(current => ({ ...current, themeIndex: index }))}
+                    />
+                    {language === 'zh' ? item.zh : item.name}
+                  </label>
+                ))}
               </div>
             </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 select-text scrollbar-thin">
+              <article
+                className="mx-auto w-full max-w-[360px] rounded-2xl shadow-lg overflow-hidden break-words"
+                style={{ background: `linear-gradient(135deg, ${theme.top}, ${theme.bottom})`, color: theme.ink, fontFamily: cardFont }}
+              >
+                <div className="h-1.5" style={{ background: theme.accent }} />
+                <header className="flex items-center gap-2.5 px-5 pt-4 pb-3 text-xs font-bold">
+                  <span aria-hidden="true" className="size-6 shrink-0 rounded-full grid place-items-center text-white" style={{ background: theme.accent }}>{avatarLetter(author)}</span>
+                  <span className="min-w-0">{author}</span>
+                </header>
+                <div
+                  className="px-5 pb-4 text-[13px] leading-relaxed space-y-2 [&_h1]:text-lg [&_h1]:font-extrabold
+                    [&_h2]:text-base [&_h2]:font-bold [&_h3]:font-bold [&_ul]:list-disc [&_ol]:list-decimal
+                    [&_ul]:pl-5 [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:pl-2 [&_pre]:whitespace-pre-wrap"
+                  dangerouslySetInnerHTML={{ __html: previewHtml }}
+                />
+                <footer className="mx-5 border-t py-3 text-[10px] font-semibold" style={{ borderColor: `${theme.accent}55`, color: theme.accent }}>TemporalSync</footer>
+              </article>
+            </div>
           </div>
+
         </div>
 
-      </div>
+        {/* Hidden file input */}
+        <input
+          type="file"
+          ref={fileInputRef}
+          onChange={handleFileChange}
+          accept=".md"
+          className="hidden"
+        />
 
-      {/* Hidden file input */}
-      <input
-        type="file"
-        ref={fileInputRef}
-        onChange={handleFileChange}
-        accept=".md"
-        className="hidden"
-      />
-
-      {/* Global rich overlay toast alert */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-[100] px-4.5 py-2.5 rounded-lg bg-ts-surface-elevated text-ts-ink font-semibold text-xs shadow-2xl flex items-center gap-2 animate-bounce">
-          <Check size={14} className="text-ts-success" />
-          <span>{toastMessage}</span>
-        </div>
-      )}
-
+        {/* Global rich overlay toast alert */}
+        {toast && (
+          <div role={toast.error ? 'alert' : 'status'} className="liquid-popover fixed bottom-4 right-4 z-[100] max-w-[calc(100%-2rem)] sm:max-w-sm rounded-2xl px-4 py-3 text-ts-ink font-semibold text-sm flex items-center gap-2">
+            {toast.error ? <CircleAlert size={14} className="shrink-0 text-red-600 dark:text-red-400" /> : <Check size={14} className="shrink-0 text-ts-success" />}
+            <span>{toast.message}</span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1,26 +1,33 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { motion } from "motion/react";
-import { BookOpen, Clock, ExternalLink, RefreshCw, Search } from "lucide-react";
-import { useSettings } from "../context/SettingsContext";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { m, useReducedMotion } from "motion/react";
+import { Clock, ExternalLink, RefreshCw, Search, X } from "lucide-react";
 import { fetchNeuroFeed } from "../services/neuroFeedService";
 import type { NeuroFeedResponse } from "../../shared/neuro-feed";
 
 export function NeuroFeed() {
-  const { language } = useSettings();
-  const isZh = language === "zh";
+  const reduceMotion = useReducedMotion();
+  const searchRef = useRef<HTMLInputElement>(null);
   const [feed, setFeed] = useState<NeuroFeedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [query, setQuery] = useState("");
   const [attempt, setAttempt] = useState(0);
 
-  const refresh = useCallback(() => setAttempt((value) => value + 1), []);
+  const forceRefresh = useRef(false);
+  const checkForUpdates = useCallback(() => {
+    forceRefresh.current = false;
+    setAttempt((value) => value + 1);
+  }, []);
+  const refresh = useCallback(() => {
+    forceRefresh.current = true;
+    setAttempt((value) => value + 1);
+  }, []);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(false);
-    void fetchNeuroFeed(attempt > 0).then((data) => {
+    void fetchNeuroFeed(forceRefresh.current).then((data) => {
       if (active) setFeed(data);
     }).catch(() => {
       if (active) setError(true);
@@ -32,19 +39,19 @@ export function NeuroFeed() {
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") checkForUpdates();
     }, 15 * 60 * 1000);
-    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    const onVisible = () => { if (document.visibilityState === "visible") checkForUpdates(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [refresh]);
+  }, [checkForUpdates]);
 
-  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(isZh ? "zh-CN" : "en-US", {
+  const dateFormatter = useMemo(() => new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Shanghai", year: "numeric", month: "short", day: "numeric",
-  }), [isZh]);
+  }), []);
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return (feed?.items ?? []).filter((item) => !needle || [item.title, item.source, item.summary].some((text) => text.toLowerCase().includes(needle)));
@@ -53,101 +60,114 @@ export function NeuroFeed() {
     const entries = new Map<string, typeof filtered>();
     for (const item of filtered) {
       const date = dateFormatter.format(new Date(item.time));
-      entries.set(date, [...(entries.get(date) ?? []), item]);
+      const group = entries.get(date);
+      if (group) group.push(item);
+      else entries.set(date, [item]);
     }
     return [...entries];
   }, [filtered, dateFormatter]);
   const relevantSources = feed?.sources ?? [];
   const unavailable = relevantSources.filter((source) => source.status === "error" || source.status === "stale");
   const updatedAt = relevantSources.map((source) => source.updatedAt).filter((value): value is string => !!value).sort().at(-1);
-  const syncLabel = updatedAt ? new Intl.DateTimeFormat(isZh ? "zh-CN" : "en-US", {
+  const syncFormatter = useMemo(() => new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Shanghai", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
-  }).format(new Date(updatedAt)) : null;
+  }), []);
+  const syncLabel = updatedAt ? syncFormatter.format(new Date(updatedAt)) : null;
+
+  const clearSearch = () => {
+    setQuery("");
+    searchRef.current?.focus();
+  };
 
   return (
-    <section className="space-y-6" aria-label={isZh ? "神经精神影像与 AI 资讯" : "Neuroimaging and AI feed"}>
-      <p className="text-sm leading-6 text-ts-muted">
-        {isZh ? "抑郁症 · 阿尔茨海默病 · 帕金森病 · 双相情感障碍，影像模态不限。" : "Depression · Alzheimer's · Parkinson's · Bipolar disorder, across imaging modalities."}
-      </p>
-      <div className="flex justify-end">
-        <div className="flex w-full items-center gap-2 md:w-auto">
-          <div className="relative min-w-0 flex-1 md:w-72">
-            <Search size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-ts-muted-soft" />
-            <input value={query} onChange={(event) => setQuery(event.target.value)}
-              placeholder={isZh ? "搜索标题、摘要或来源..." : "Search titles, abstracts, or sources..."}
-              aria-label={isZh ? "搜索专业资讯" : "Search research feed"}
-              className="h-10 w-full rounded-[6px] bg-ts-surface-elevated pl-10 pr-4 text-xs font-medium text-ts-ink placeholder:text-ts-muted-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink" />
+    <section className="space-y-5" aria-label="Neuroimaging and AI feed">
+      <div className="liquid-glass-thin flex flex-col gap-3 rounded-[22px] p-4 sm:px-5 md:flex-row md:items-center md:justify-between">
+        <p className="text-sm leading-6 text-ts-muted">
+          Depression · Alzheimer's · Parkinson's · Bipolar
+        </p>
+        <div className="flex w-full items-center gap-2 md:w-72 md:shrink-0">
+          <div className="relative min-w-0 flex-1">
+            <Search size={16} aria-hidden="true" className="pointer-events-none absolute left-4 top-1/2 z-10 -translate-y-1/2 text-ts-muted-soft" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Search papers…"
+              aria-label="Search research feed"
+              className="liquid-input h-11 min-h-11 w-full rounded-full pl-10 pr-11 text-sm font-medium text-ts-ink placeholder:text-ts-muted-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+            />
+            {query && (
+              <button type="button" onClick={clearSearch} aria-label="Clear search"
+                className="absolute inset-y-0 right-0 z-10 grid min-h-11 w-11 place-items-center rounded-full text-ts-muted hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+                <X size={16} aria-hidden="true" />
+              </button>
+            )}
           </div>
-          <button onClick={refresh} disabled={loading} aria-label={isZh ? "刷新专业资讯" : "Refresh research feed"}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[6px] bg-ts-surface-elevated text-ts-muted hover:text-ts-ink disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink">
-            <RefreshCw size={15} className={loading ? "animate-spin" : ""} />
+          <button type="button" onClick={refresh} disabled={loading} aria-label="Refresh"
+            className="liquid-btn flex h-11 min-h-11 w-11 shrink-0 items-center justify-center rounded-full text-ts-ink disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+            <RefreshCw size={17} className={loading ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
           </button>
         </div>
       </div>
 
       {!loading && feed && <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ts-muted" aria-live="polite">
-        <span>{filtered.length} {isZh ? "条结果" : "results"}</span>
-        {syncLabel && <span>{isZh ? "最近同步" : "Last synced"} · {syncLabel}</span>}
+        <span>{filtered.length} papers</span>
+        {syncLabel && <span>Synced · {syncLabel}</span>}
       </div>}
 
-      {error && <div role="alert" className="rounded-xl bg-ts-surface-elevated p-4 text-sm text-ts-body">
-        <p>{isZh ? "专业资讯加载失败，请稍后重试。" : "Unable to load the research feed. Please try again."}</p>
-        <button onClick={refresh} className="mt-2 font-medium underline underline-offset-4">{isZh ? "重新加载" : "Try again"}</button>
+      {error && <div role="alert" className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 text-sm text-ts-body sm:p-5">
+        <p>Unable to load papers. Please try again.</p>
+        <button type="button" onClick={refresh} className="liquid-btn min-h-11 rounded-full px-4 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Retry</button>
       </div>}
-      {unavailable.length > 0 && <div role="status" className="rounded-xl bg-ts-surface-elevated p-4 text-xs leading-6 text-ts-muted">
-        <p>{isZh ? "部分来源暂时无法更新：" : "Some sources could not update: "}{unavailable.map((source) => source.name).join("、")}
-          {unavailable.some((source) => source.status === "stale") && (isZh ? "。当前保留上次成功获取的内容。" : ". Previously fetched content is retained.")}</p>
-        <button onClick={refresh} disabled={loading} className="font-medium underline underline-offset-4">{isZh ? "重新加载" : "Try again"}</button>
+      {unavailable.length > 0 && <div role="status" className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 text-sm leading-6 text-ts-body sm:p-5">
+        <p>Unavailable sources: {unavailable.map((source) => source.name).join(", ")}
+          {unavailable.some((source) => source.status === "stale") && " (showing cached)"}</p>
+        <button type="button" onClick={refresh} disabled={loading} className="liquid-btn min-h-11 rounded-full px-4 font-medium disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Retry</button>
       </div>}
 
-      {loading && !feed ? <div className="grid animate-pulse gap-5 lg:grid-cols-2" aria-label={isZh ? "正在加载专业资讯" : "Loading research feed"}>
-        {[0, 1, 2, 3].map((index) => <div key={index} className="space-y-5 rounded-2xl bg-ts-surface p-6">
-          <div className="h-3 w-28 rounded bg-ts-surface-elevated" /><div className="h-12 rounded bg-ts-surface-elevated" />
-          <div className="h-16 rounded bg-ts-surface-elevated" />
+      {loading && !feed ? <div className="grid motion-safe:animate-pulse gap-5 md:grid-cols-2" aria-label="Loading">
+        {[0, 1, 2, 3].map((index) => <div key={index} className="liquid-glass space-y-4 rounded-[24px] p-5">
+          <div className="h-3 w-28 rounded bg-ts-surface-elevated" /><div className="h-10 rounded bg-ts-surface-elevated" />
+          <div className="h-12 rounded bg-ts-surface-elevated" />
         </div>)}
-      </div> : groups.length > 0 ? <div className="space-y-10">
+      </div> : groups.length > 0 ? <div className="space-y-8">
         {groups.map(([date, items]) => <div key={date}>
-          <h2 className="mb-4 inline-flex items-center gap-2 rounded-full bg-ts-surface-elevated px-3 py-1.5 text-xs font-barlow font-bold text-ts-ink">
+          <h2 className="liquid-glass-thin mb-3.5 inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium text-ts-ink">
             <Clock size={13} />{date}
           </h2>
-          <div className="grid gap-5 lg:grid-cols-2">
-            {items.map((item, index) => <motion.article
+          <div className="grid gap-5 md:grid-cols-2">
+            {items.map((item, index) => <m.article
               key={item.id}
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
+              initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+              animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-              className="group flex flex-col gap-4 rounded-2xl bg-ts-surface p-6 shadow-md transition-all duration-300 hover:-translate-y-0.5 hover:shadow-xl"
+              className="liquid-card group flex min-w-0 flex-col gap-3 rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
             >
               <div className="flex items-start justify-between gap-3">
-                <span className="min-w-0 break-words text-xs font-barlow font-bold leading-5 text-ts-muted">{item.source}</span>
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-ts-surface-elevated px-2.5 py-1 text-[10px] font-bold text-ts-ink/80">
-                  <BookOpen size={12} />
-                  {item.preprint ? (isZh ? "预印本" : "Preprint") : (isZh ? "论文" : "Paper")}
+                <span className="min-w-0 break-words text-xs font-medium leading-5 text-ts-muted">{item.source}</span>
+                <span className="liquid-glass-thin inline-flex shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium text-ts-muted">
+                  {item.preprint ? "Preprint" : "Paper"}
                 </span>
               </div>
-              <a href={item.link} target="_blank" rel="noopener noreferrer" className="inline-flex items-start gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-ink">
-                <h3 className="min-w-0 break-words text-base font-bold leading-snug text-ts-ink sm:text-lg">{item.title}</h3>
-                <ExternalLink size={14} className="mt-1 shrink-0 text-ts-muted" />
+              <a href={item.link} target="_blank" rel="noopener noreferrer" className="group/link inline-flex min-h-11 max-w-full min-w-0 items-start gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+                <h3 className="min-w-0 [overflow-wrap:anywhere] text-base font-semibold leading-snug text-ts-ink transition-colors group-hover/link:text-ts-body">{item.title}</h3>
+                <ExternalLink size={14} aria-hidden="true" className="mt-1 shrink-0 text-ts-muted transition-opacity group-hover/link:text-ts-ink" />
               </a>
-              {item.summary && <p className="line-clamp-3 text-xs leading-relaxed text-ts-body sm:text-sm">{item.summary}</p>}
-              <div className="mt-auto flex items-center justify-between gap-3 pt-1 text-xs text-ts-muted">
+              {item.summary && <p className="line-clamp-2 text-sm leading-6 [overflow-wrap:anywhere] text-ts-body">{item.summary}</p>}
+              <div className="mt-auto pt-2 text-xs text-ts-muted">
                 <time dateTime={item.time}>{dateFormatter.format(new Date(item.time))}</time>
-                <a href={item.link} target="_blank" rel="noopener noreferrer" className="inline-flex shrink-0 items-center gap-1.5 font-medium hover:text-ts-ink">
-                  {isZh ? "阅读原文" : "Read original"}<ExternalLink size={12} />
-                </a>
               </div>
-            </motion.article>)}
+            </m.article>)}
           </div>
         </div>)}
       </div> : !loading && !error && unavailable.length === 0 ?
-        <div className="rounded-2xl bg-ts-surface-elevated/40 px-6 py-16 text-center text-sm text-ts-muted">
-          <p>{isZh ? (query ? "没有匹配的内容。" : "近期暂无新内容。") : (query ? "No matching items." : "No recent items.")}</p>
-          {query && <button onClick={() => setQuery("")} className="mt-3 underline underline-offset-4">{isZh ? "清除搜索" : "Clear search"}</button>}
+        <div className="liquid-glass rounded-[24px] px-6 py-16 text-center text-sm text-ts-muted">
+          <p>{query ? "No matching papers." : "No recent papers."}</p>
+          {query && <button type="button" onClick={clearSearch} className="liquid-btn mt-4 min-h-11 rounded-full px-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Reset</button>}
         </div> : null}
 
-      <p className="pt-4 text-center text-[11px] leading-5 text-ts-muted">
-        {isZh ? "论文来源：" : "Papers via "}<a href="https://europepmc.org" target="_blank" rel="noopener noreferrer" className="font-bold hover:text-ts-ink">Europe PMC</a>
-        {isZh ? " · 最近 90 天 · 定期检查更新，标题链接前往原文。" : " · Last 90 days · Updates checked regularly; titles link to originals."}
+      <p className="pt-2 text-center text-xs text-ts-muted">
+        Source: <a href="https://europepmc.org" target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center rounded-sm font-medium hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Europe PMC</a>{" "}(90d)
       </p>
     </section>
   );

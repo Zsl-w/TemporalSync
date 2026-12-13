@@ -1,9 +1,7 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Plus, 
   Trash2, 
-  Tag, 
   Loader2, 
   Upload, 
   Search, 
@@ -11,7 +9,9 @@ import {
   Lock, 
   Eye, 
   Check,
-  RefreshCw
+  CircleAlert,
+  RefreshCw,
+  X
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useSettings } from '../context/SettingsContext';
@@ -23,84 +23,167 @@ import {
   logoutAdmin,
   getCurrentAdminUser
 } from '../lib/supabase';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
 import { usePosts } from '../hooks/usePosts';
 import { parseStoredPosts, type BlogPost } from '../lib/blogPosts';
 import { parseMarkdownFile } from '../lib/frontmatter';
+import { formatDate, getReadTime, renderSafeMarkdown } from '../lib/markdown';
 
-const formatDate = (dateStr: string) => {
-  try {
-    const d = new Date(dateStr);
-    return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear().toString().slice(-2)}`;
-  } catch (_) {
-    return dateStr;
-  }
+type Editor = {
+  id: string | null;
+  title: string;
+  summary: string;
+  tags: string;
+  content: string;
+  createdAt: string;
 };
 
-const getReadTime = (content: string, isZh: boolean) => {
-  if (!content) return isZh ? '1 分钟' : '1 min';
-  const words = content.trim().split(/\s+/).length;
-  const chineseChars = (content.match(/[\u4e00-\u9fa5]/g) || []).length;
-  const minutes = Math.max(1, Math.ceil(words / 200 + chineseChars / 400));
-  return isZh ? `${minutes} 分钟` : `${minutes} min`;
+type AdminUser = NonNullable<Awaited<ReturnType<typeof getCurrentAdminUser>>>;
+type Status = { kind: 'success' | 'warning' | 'error'; message: string };
+const emptyEditor: Editor = { id: null, title: '', summary: '', tags: '', content: '', createdAt: '' };
+const statusAccents = {
+  success: 'border-s-ts-success',
+  warning: 'border-s-ts-warning',
+  error: 'border-s-ts-error',
 };
+const statusPanel = 'flex shrink-0 items-center justify-between gap-3 rounded-xl border-s-4 px-4 py-2 text-sm text-ts-ink';
+const localPostsKey = 'ts-local-blogs';
+
+function uniqueTags(tags: string[]) {
+  return [...new Set(tags.map(tag => tag.trim()).filter(Boolean))];
+}
+
+function isEditor(value: unknown): value is Editor {
+  if (!value || typeof value !== 'object') return false;
+  const draft = value as Partial<Editor>;
+  return (draft.id === null || (typeof draft.id === 'string' && draft.id.trim() !== ''))
+    && typeof draft.title === 'string' && typeof draft.summary === 'string'
+    && typeof draft.tags === 'string' && typeof draft.content === 'string'
+    && typeof draft.createdAt === 'string';
+}
 
 export const AdminPage = () => {
   const { language } = useSettings();
-  const navigate = useNavigate();
-
-  // Auth Status
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const zh = language === 'zh';
+  const [user, setUser] = useState<AdminUser | null>(null);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [authChecking, setAuthChecking] = useState(true);
-
-  // Hook for blogs list
   const { posts, loading: postsLoading, fetchPosts } = usePosts();
   const [searchQuery, setSearchQuery] = useState('');
-
-  // Editing workspace states
-  const [activePostId, setActivePostId] = useState<string | null>(null); // null means "New Post"
-  const [title, setTitle] = useState('');
-  const [summary, setSummary] = useState('');
-  const [tags, setTags] = useState('');
-  const [content, setContent] = useState('');
+  const [editor, setEditor] = useState(emptyEditor);
+  const [savedEditor, setSavedEditor] = useState(emptyEditor);
+  const { id: activePostId, title, summary, tags, content, createdAt } = editor;
+  const isDirty = title !== savedEditor.title || summary !== savedEditor.summary
+    || tags !== savedEditor.tags || content !== savedEditor.content || createdAt !== savedEditor.createdAt
+    || activePostId !== savedEditor.id;
+  const parsedTags = useMemo(() => uniqueTags(tags.split(/[,，]/)), [tags]);
   const [saving, setSaving] = useState(false);
-
+  const [mobileTab, setMobileTab] = useState<'edit' | 'preview'>('edit');
+  const [status, setStatus] = useState<Status | null>(null);
+  const [storageWarning, setStorageWarning] = useState(false);
+  const [recovered, setRecovered] = useState(false);
+  const toastTimer = useRef<number | null>(null);
+  const toastActive = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const hasStoredDraft = useRef(false);
+  const draftKey = user ? `ts-admin-draft:${user.id}` : null;
 
-  // Check initial Auth Session
+  const dismissStatus = () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = null;
+    setStatus(null);
+  };
+
+  const showStatus = (kind: Status['kind'], message: string) => {
+    if (!toastActive.current) return;
+    dismissStatus();
+    setStatus({ kind, message });
+    if (kind === 'success') {
+      toastTimer.current = window.setTimeout(() => {
+        setStatus(null);
+        toastTimer.current = null;
+      }, 4500);
+    }
+  };
+
   useEffect(() => {
-    const checkSession = async () => {
-      try {
-        const user = await getCurrentAdminUser();
-        if (user) {
-          setIsAuthenticated(true);
-        } else {
-          setIsAuthenticated(false);
-        }
-      } catch (_) {
-        setIsAuthenticated(false);
-      } finally {
-        setAuthChecking(false);
-      }
+    toastActive.current = true;
+    return () => {
+      toastActive.current = false;
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
     };
-    checkSession();
   }, []);
 
-  // Authenticate Admin
+  const activateUser = useCallback((nextUser: AdminUser) => {
+    setEditor(emptyEditor);
+    setSavedEditor(emptyEditor);
+    setRecovered(false);
+    setStorageWarning(false);
+    setMobileTab('edit');
+    hasStoredDraft.current = false;
+    try {
+      const raw = localStorage.getItem(`ts-admin-draft:${nextUser.id}`);
+      if (raw) {
+        const draft = JSON.parse(raw) as { editor?: unknown; baseline?: unknown } | null;
+        if (isEditor(draft?.editor) && isEditor(draft?.baseline) && draft.editor.id === draft.baseline.id) {
+          hasStoredDraft.current = true;
+          setEditor(draft.editor);
+          setSavedEditor(draft.baseline);
+          setRecovered(true);
+        }
+      }
+    } catch {
+      setStorageWarning(true);
+    }
+    setUser(nextUser);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const checkSession = async () => {
+      try {
+        const currentUser = await getCurrentAdminUser();
+        if (!cancelled && currentUser) activateUser(currentUser);
+      } catch {
+        if (!cancelled) setUser(null);
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    };
+    void checkSession();
+    return () => { cancelled = true; };
+  }, [activateUser]);
+
+  useEffect(() => {
+    if (!draftKey) return;
+    try {
+      if (isDirty) {
+        localStorage.setItem(draftKey, JSON.stringify({ editor, baseline: savedEditor }));
+        hasStoredDraft.current = true;
+      } else if (hasStoredDraft.current) {
+        localStorage.removeItem(draftKey);
+        hasStoredDraft.current = false;
+      }
+    } catch {
+      setStorageWarning(true);
+    }
+  }, [draftKey, editor, savedEditor, isDirty]);
+
+  useEffect(() => {
+    if (user) void fetchPosts();
+  }, [user, fetchPosts]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setAuthError('');
     try {
-      await loginAdmin(email, password);
-      setIsAuthenticated(true);
-      setAuthError('');
+      activateUser(await loginAdmin(email, password));
+      setPassword('');
     } catch (err: unknown) {
-      const fallback = language === 'zh' ? '登录失败或账号没有管理员权限' : 'Login failed or this account is not an administrator';
+      const fallback = zh ? '登录失败或账号没有管理员权限' : 'Login failed or this account is not an administrator';
       setAuthError(err instanceof Error ? err.message : fallback);
     } finally {
       setSaving(false);
@@ -108,39 +191,48 @@ export const AdminPage = () => {
   };
 
   const handleLogout = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       await logoutAdmin();
-      setIsAuthenticated(false);
-    } catch (err) {
-      console.error('Logout failed:', err);
+      dismissStatus();
+      setUser(null);
+      setEditor(emptyEditor);
+      setSavedEditor(emptyEditor);
+    } catch {
+      showStatus('error', zh ? '退出登录失败，请重试。' : 'Sign out failed. Please try again.');
+    } finally {
+      setSaving(false);
     }
   };
 
-  useEffect(() => {
-    if (isAuthenticated) {
-      fetchPosts();
-    }
-  }, [isAuthenticated, fetchPosts]);
+  const loadEditor = (next: Editor) => {
+    setEditor(next);
+    setSavedEditor(next);
+    setRecovered(false);
+    setMobileTab('edit');
+  };
 
-  // Select post to edit
+  const confirmDiscard = () => !isDirty || window.confirm(zh
+    ? '当前文章有未保存的修改。放弃修改并继续？'
+    : 'This post has unsaved changes. Discard them and continue?');
+
   const handleSelectPost = (post: BlogPost) => {
-    setActivePostId(post.id);
-    setTitle(post.title);
-    setSummary(post.summary);
-    setTags(post.tags.join(', '));
-    setContent(post.content);
+    if (saving || post.id === activePostId || !confirmDiscard()) return;
+    loadEditor({
+      id: post.id,
+      title: post.title,
+      summary: post.summary,
+      tags: uniqueTags(post.tags).join(', '),
+      content: post.content,
+      createdAt: post.createdAt,
+    });
   };
 
-  // Switch to "New Post"
   const handleNewPost = () => {
-    setActivePostId(null);
-    setTitle('');
-    setSummary('');
-    setTags('');
-    setContent('');
+    if (!saving && confirmDiscard()) loadEditor(emptyEditor);
   };
 
-  // MD File Import Handler
   const handleImportClick = () => {
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -148,130 +240,127 @@ export const AdminPage = () => {
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const text = event.target?.result as string;
-      if (typeof text !== 'string') return;
-      const parsed = parseMarkdownFile(file.name, text);
-      setTitle(parsed.title);
-      setSummary(parsed.summary);
-      setTags(parsed.tags.join(', '));
-      setContent(parsed.content);
-    };
-    reader.readAsText(file);
-  };
-
-  // Publish or Save Changes
-  const handleSavePost = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim() || !content.trim()) return;
+    if (!file || saving || !confirmDiscard()) return;
 
     setSaving(true);
-    const parsedTags = tags
-      .split(',')
-      .map(t => t.trim())
-      .filter(Boolean);
-
-    const postData = {
-      title: title.trim(),
-      summary: summary.trim() || (content.slice(0, 120) + '...'),
-      tags: parsedTags,
-      content: content,
-      userId: 'admin',
-      userName: 'Admin',
-      updatedAt: new Date().toISOString()
-    };
-
     try {
-      if (activePostId) {
-        // Update
-        const isLocal = activePostId.startsWith('local_');
-        if (isLocal) {
-          try {
-            const matchedLocal = posts.find(p => p.id === activePostId);
-            const newPostData = {
-              ...postData,
-              createdAt: matchedLocal?.createdAt || new Date().toISOString()
-            };
-            const res = await addDocument('blogs', newPostData);
-            // Delete from localStorage on success
-            const localBlogsRaw = localStorage.getItem('ts-local-blogs');
-            if (localBlogsRaw) {
-              const localBlogs = parseStoredPosts(localBlogsRaw).filter((post) => post.id !== activePostId);
-              localStorage.setItem('ts-local-blogs', JSON.stringify(localBlogs));
-            }
-            setActivePostId(res.id);
-          } catch (dbErr) {
-            console.warn('Uploading local post failed, updating local fallback', dbErr);
-            const localBlogsRaw = localStorage.getItem('ts-local-blogs');
-            if (localBlogsRaw) {
-              const localBlogs = parseStoredPosts(localBlogsRaw).map((post) => post.id === activePostId ? {
-                ...post,
-                ...postData
-              } : post);
-              localStorage.setItem('ts-local-blogs', JSON.stringify(localBlogs));
-            }
-          }
-        } else {
-          await updateDocument('blogs', activePostId, postData);
-        }
-      } else {
-        // Create new
-        const newPostData = {
-          ...postData,
-          createdAt: new Date().toISOString()
-        };
-        try {
-          await addDocument('blogs', newPostData);
-        } catch (dbErr) {
-          console.warn('Database save failed, writing to localStorage fallback', dbErr);
-          const localBlogsRaw = localStorage.getItem('ts-local-blogs');
-          const localBlogs = parseStoredPosts(localBlogsRaw);
-          localBlogs.unshift({
-            ...newPostData,
-            id: `local_${Date.now()}`
-          });
-          localStorage.setItem('ts-local-blogs', JSON.stringify(localBlogs));
-        }
-      }
-
-      handleNewPost();
-      await fetchPosts();
-    } catch (err) {
-      console.error('Publishing failed:', err);
+      const parsed = parseMarkdownFile(file.name, await file.text());
+      setEditor(current => ({
+        ...current,
+        ...parsed,
+        tags: uniqueTags(parsed.tags).join(', '),
+      }));
+    } catch {
+      showStatus('error', zh ? '无法读取 Markdown 文件。' : 'Could not read the Markdown file.');
     } finally {
       setSaving(false);
     }
   };
 
-  // Delete Post
-  const handleDeletePost = async (id: string) => {
-    if (!window.confirm(language === 'zh' ? '确定要删除这篇文章吗？此操作无法撤销。' : 'Are you sure you want to delete this post? This cannot be undone.')) {
+  const handleSavePost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving || !user) return;
+    if (!title.trim() || !content.trim()) {
+      showStatus('error', zh ? '请填写标题和正文。' : 'Enter a title and post content.');
       return;
     }
 
+    setSaving(true);
+    const updatedAt = new Date().toISOString();
+    const postData = {
+      title: title.trim(),
+      summary: summary.trim() || `${content.slice(0, 120)}${content.length > 120 ? '...' : ''}`,
+      tags: parsedTags,
+      content,
+      userId: user.id,
+      userName: user.email || 'Admin',
+      updatedAt,
+    };
+
+    const wasLocal = activePostId?.startsWith('local_') ?? false;
+    const savedDate = createdAt || updatedAt;
     try {
-      const isLocal = id.startsWith('local_');
+      let id: string;
+      let savedLocally = false;
+      if (activePostId && !wasLocal) {
+        await updateDocument('blogs', activePostId, postData);
+        id = activePostId;
+      } else {
+        const newPost = { ...postData, createdAt: savedDate };
+        try {
+          const inserted = await addDocument('blogs', newPost);
+          if (!inserted.id?.trim()) throw new Error('Cloud insert returned no post ID.');
+          id = inserted.id;
+        } catch {
+          id = activePostId ?? `local_${crypto.randomUUID()}`;
+          try {
+            const localPosts = parseStoredPosts(localStorage.getItem(localPostsKey));
+            localStorage.setItem(localPostsKey, JSON.stringify([{ ...newPost, id }, ...localPosts.filter(post => post.id !== id)]));
+            savedLocally = true;
+          } catch {
+            setStorageWarning(true);
+            throw new Error('Local fallback could not be written.');
+          }
+        }
+
+        if (wasLocal && !savedLocally) {
+          try {
+            const localPosts = parseStoredPosts(localStorage.getItem(localPostsKey));
+            localStorage.setItem(localPostsKey, JSON.stringify(localPosts.filter(post => post.id !== activePostId)));
+          } catch {
+            setStorageWarning(true);
+          }
+        }
+      }
+
+      loadEditor({ id, title: postData.title, summary: postData.summary, tags: parsedTags.join(', '), content, createdAt: savedDate });
+      if (savedLocally) {
+        showStatus('warning', zh ? '文章仅保存在此浏览器，尚未发布到 Supabase。' : 'Saved in this browser only. The post is unpublished on Supabase.');
+      } else if (activePostId && !wasLocal) {
+        showStatus('success', zh ? '云端文章已更新。' : 'Cloud post updated.');
+      } else {
+        showStatus('success', zh ? '文章已发布到 Supabase。' : 'Post published to Supabase.');
+      }
+      await fetchPosts();
+    } catch {
+      showStatus('error', activePostId && !wasLocal
+        ? (zh ? '云端更新失败，编辑内容已保留。' : 'Cloud update failed. Your edits are still open.')
+        : (zh ? '发布及本地保存均失败，编辑内容已保留。' : 'Publishing and local save failed. Your edits are still open.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePost = async (id: string) => {
+    if (saving || (activePostId === id && !confirmDiscard())) return;
+    if (!window.confirm(zh ? '确定要删除这篇文章吗？此操作无法撤销。' : 'Delete this post permanently?')) return;
+
+    setSaving(true);
+    const isLocal = id.startsWith('local_');
+    try {
       if (isLocal) {
-        const localBlogsRaw = localStorage.getItem('ts-local-blogs');
-        if (localBlogsRaw) {
-          const localBlogs = parseStoredPosts(localBlogsRaw).filter((post) => post.id !== id);
-          localStorage.setItem('ts-local-blogs', JSON.stringify(localBlogs));
+        try {
+          const localPosts = parseStoredPosts(localStorage.getItem(localPostsKey));
+          localStorage.setItem(localPostsKey, JSON.stringify(localPosts.filter(post => post.id !== id)));
+        } catch {
+          setStorageWarning(true);
+          throw new Error('Local post could not be deleted.');
         }
       } else {
         await deleteDocument('blogs', id);
       }
 
-      if (activePostId === id) {
-        handleNewPost();
-      }
+      if (activePostId === id) loadEditor(emptyEditor);
+      showStatus('success', isLocal
+        ? (zh ? '本地文章已删除。' : 'Local post deleted.')
+        : (zh ? '云端文章已删除。' : 'Cloud post deleted.'));
       await fetchPosts();
-    } catch (err) {
-      console.error('Delete failed:', err);
+    } catch {
+      showStatus('error', zh ? '删除文章失败，请重试。' : 'Could not delete the post. Please try again.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -286,42 +375,32 @@ export const AdminPage = () => {
     );
   }, [posts, searchQuery]);
 
-  const renderMarkdown = (md: string) => {
-    try {
-      const rawHtml = marked.parse(md) as string;
-      const cleanHtml = DOMPurify.sanitize(rawHtml);
-      return { __html: cleanHtml };
-    } catch (_) {
-      return { __html: DOMPurify.sanitize(md) };
-    }
-  };
+  const previewHtml = useMemo(() => renderSafeMarkdown(content, { stripFirstImage: true, cleanCodeFences: true }), [content]);
+  const readTime = useMemo(() => getReadTime(content, zh), [content, zh]);
 
   if (authChecking) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center min-h-[calc(100vh-4rem)] bg-ts-canvas px-6">
-        <Loader2 size={32} className="animate-spin text-ts-primary" />
+      <div className="flex-1 flex flex-col items-center justify-center min-h-[calc(100vh-4rem)] bg-transparent px-6">
+        <Loader2 size={32} className="animate-spin text-ts-primary-ink" />
       </div>
     );
   }
 
   // === LOGIN UI ===
-  if (!isAuthenticated) {
+  if (!user) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center min-h-[calc(100vh-4rem)] bg-ts-canvas px-6 select-none">
+      <div className="flex-1 flex flex-col items-center justify-center min-h-[calc(100vh-4rem)] px-4 py-8 sm:px-6">
         <form 
           onSubmit={handleLogin}
-          className="w-full max-w-[380px] p-8 rounded-2xl border border-ts-hairline bg-ts-surface space-y-6 text-left shadow-2xl"
+          className="liquid-card liquid-glass-thick w-full max-w-sm space-y-6 rounded-3xl p-6 text-left sm:p-8"
         >
           <div className="space-y-2 text-center">
-            <div className="w-12 h-12 rounded-full bg-ts-primary/10 flex items-center justify-center text-ts-primary mx-auto mb-4">
-              <Lock size={20} />
+            <div className="liquid-glass-thin mx-auto mb-4 flex size-14 items-center justify-center rounded-2xl text-ts-primary-ink">
+              <Lock size={23} strokeWidth={1.75} aria-hidden="true" />
             </div>
-            <h1 className="text-2xl font-bold tracking-tight text-ts-ink font-display uppercase">
+            <h1 className="text-2xl font-semibold tracking-tight text-ts-ink">
               {language === 'zh' ? '管理员后台' : 'Admin Console'}
             </h1>
-            <p className="text-xs text-ts-body">
-              {language === 'zh' ? '请输入管理员账号以继续' : 'Enter admin account to write blogs'}
-            </p>
           </div>
 
           <div className="space-y-4">
@@ -331,8 +410,10 @@ export const AdminPage = () => {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder={language === 'zh' ? '邮箱' : 'Email'}
-                className="w-full h-11 px-4 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-sm text-ts-ink focus:border-ts-primary outline-none transition-all placeholder:text-ts-muted"
+                aria-label={zh ? '邮箱' : 'Email'}
+                autoComplete="username"
+                placeholder={zh ? '邮箱' : 'Email'}
+                className="liquid-input h-11 w-full rounded-xl px-4 text-base text-ts-ink placeholder:text-ts-muted"
                 autoFocus
               />
             </div>
@@ -343,12 +424,15 @@ export const AdminPage = () => {
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={language === 'zh' ? '密码' : 'Password'}
-                className="w-full h-11 px-4 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-sm text-ts-ink focus:border-ts-primary outline-none transition-all placeholder:text-ts-muted"
+                aria-label={zh ? '密码' : 'Password'}
+                autoComplete="current-password"
+                placeholder={zh ? '密码' : 'Password'}
+                className="liquid-input h-11 w-full rounded-xl px-4 text-base text-ts-ink placeholder:text-ts-muted"
               />
               {authError && (
-                <p className="text-xs text-[#c66058] font-semibold pl-1 pt-1">
-                  {authError}
+                <p role="alert" className={cn('liquid-glass-thin mt-3', statusPanel, statusAccents.error)}>
+                  <CircleAlert aria-hidden="true" size={16} className="mt-0.5 shrink-0 text-red-800 dark:text-red-200" />
+                  <span className="min-w-0 flex-1 break-words">{authError}</span>
                 </p>
               )}
             </div>
@@ -357,7 +441,7 @@ export const AdminPage = () => {
           <button
             type="submit"
             disabled={saving}
-            className="w-full h-11 rounded-lg bg-ts-ink text-ts-canvas font-bold text-sm hover:opacity-90 transition-opacity cursor-pointer flex items-center justify-center gap-2 font-display uppercase tracking-wider disabled:opacity-50"
+            className="liquid-btn-primary flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-full text-sm font-semibold disabled:opacity-50"
           >
             {saving ? <Loader2 size={14} className="animate-spin" /> : null}
             <span>{language === 'zh' ? '解锁控制台' : 'Unlock Dashboard'}</span>
@@ -369,44 +453,67 @@ export const AdminPage = () => {
 
   // === DASHBOARD UI ===
   return (
-    <div className="flex-1 flex flex-col md:flex-row w-full max-w-7xl mx-auto px-6 py-6 gap-6 h-[calc(100vh-5rem)] min-h-0 select-none text-left">
-      
-      {/* 1. LEFT SIDEBAR: Post List */}
-      <div className="w-full md:w-80 flex flex-col border border-ts-hairline bg-ts-surface rounded-2xl overflow-hidden shadow-lg h-full min-h-0">
-        {/* Header toolbar */}
-        <div className="p-4 border-b border-ts-hairline flex items-center justify-between gap-3 bg-ts-surface-elevated/40">
-          <button
-            onClick={handleNewPost}
-            className="flex-1 flex items-center justify-center gap-1.5 h-9 rounded-lg bg-ts-primary text-white text-xs font-bold font-display uppercase tracking-wider cursor-pointer hover:opacity-95"
-          >
-            <Plus size={14} />
-            {language === 'zh' ? '新建博客' : 'New Post'}
-          </button>
-          
-          <button
-            onClick={fetchPosts}
-            title={language === 'zh' ? '刷新列表' : 'Refresh'}
-            className="p-2 hover:bg-ts-surface-elevated rounded-lg text-ts-muted hover:text-ts-ink transition-all cursor-pointer"
-          >
-            <RefreshCw size={14} className={cn(postsLoading && "animate-spin")} />
-          </button>
-
-          <button
-            onClick={handleLogout}
-            title={language === 'zh' ? '退出登录' : 'Logout'}
-            className="p-2 hover:bg-ts-surface-elevated rounded-lg text-[#c66058] hover:bg-[#c66058]/10 transition-all cursor-pointer"
-          >
-            <LogOut size={14} />
-          </button>
+    <div className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col gap-3 lg:h-[calc(100vh-5rem)] min-h-0 text-left">
+      {status && (
+        <div role={status.kind === 'error' ? 'alert' : 'status'} className={cn(
+          'liquid-popover', statusPanel, statusAccents[status.kind],
+        )}>
+          <span>{status.message}</span>
+          <button type="button" onClick={dismissStatus} aria-label={zh ? '关闭提示' : 'Dismiss message'} className="liquid-btn flex size-8 min-h-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-ts-ink"><X size={16} /></button>
         </div>
+      )}
+      {storageWarning && (
+        <div role="alert" className={cn('liquid-glass-thin', statusPanel, statusAccents.warning)}>
+          <span>{zh ? '无法访问或写入本地存储，请检查浏览器权限或空间。' : 'Browser storage could not be accessed or written. Check storage permissions and available space.'}</span>
+          <button type="button" onClick={() => setStorageWarning(false)} aria-label={zh ? '关闭存储提示' : 'Dismiss storage warning'} className="liquid-btn flex size-8 min-h-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-ts-ink"><X size={16} /></button>
+        </div>
+      )}
+      {recovered && (
+        <div role="status" className={cn('liquid-glass-thin', statusPanel, 'border-s-ts-primary-ink')}>
+          <span>{zh ? '已恢复此浏览器中的未保存草稿。' : 'Recovered your unsaved draft from this browser.'}</span>
+          <button type="button" onClick={() => setRecovered(false)} aria-label={zh ? '关闭草稿提示' : 'Dismiss draft message'} className="liquid-btn flex size-8 min-h-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-ts-ink"><X size={16} /></button>
+        </div>
+      )}
+      <header className="liquid-glass flex shrink-0 items-center gap-2 rounded-2xl p-2.5 sm:px-3">
+        <button
+          onClick={handleNewPost}
+          disabled={saving}
+          className="liquid-btn-primary mr-auto flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-sm font-semibold disabled:opacity-50"
+        >
+          <Plus size={14} />
+          {language === 'zh' ? '新建博客' : 'New Post'}
+        </button>
 
+        <button
+          onClick={fetchPosts}
+          disabled={saving}
+          title={language === 'zh' ? '刷新列表' : 'Refresh'}
+          className="liquid-btn flex size-11 cursor-pointer items-center justify-center rounded-full text-ts-ink disabled:opacity-50"
+        >
+          <RefreshCw size={14} className={cn(postsLoading && "animate-spin")} />
+        </button>
+
+        <button
+          onClick={handleLogout}
+          disabled={saving}
+          title={language === 'zh' ? '退出登录' : 'Logout'}
+          className="liquid-btn flex size-11 cursor-pointer items-center justify-center rounded-full text-ts-ink disabled:opacity-50"
+        >
+          <LogOut size={14} />
+        </button>
+      </header>
+
+      <div className="flex flex-col gap-4 lg:min-h-0 lg:flex-1 lg:flex-row">
+      {/* Post List */}
+      <div className="liquid-glass flex max-h-72 min-h-0 w-full flex-col overflow-hidden rounded-2xl lg:w-56 lg:max-h-none lg:shrink-0 xl:w-64">
         {/* Search */}
         <div className="p-3 border-b border-ts-hairline relative">
-          <Search className="absolute left-6 top-1/2 -translate-y-1/2 text-ts-muted" size={14} />
+          <Search className="pointer-events-none absolute left-6 top-1/2 z-10 -translate-y-1/2 text-ts-muted" size={14} />
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="bg-ts-surface-elevated text-ts-ink border border-ts-hairline pl-9 pr-3 h-9 w-full rounded-lg text-xs outline-none focus:border-ts-primary placeholder:text-ts-muted"
+            aria-label={zh ? '搜索博客' : 'Search posts'}
+            className="liquid-input h-10 w-full rounded-full pr-3 pl-9 text-base text-ts-ink placeholder:text-ts-muted lg:text-sm"
             placeholder={language === 'zh' ? '搜索博客...' : 'Search...'}
           />
         </div>
@@ -418,7 +525,7 @@ export const AdminPage = () => {
               <Loader2 className="animate-spin text-ts-muted" size={20} />
             </div>
           ) : filteredPosts.length === 0 ? (
-            <div className="py-20 text-center text-xs text-ts-muted uppercase tracking-wider font-barlow">
+            <div className="px-3 py-10 text-center text-sm text-ts-muted">
               {language === 'zh' ? '无博客内容' : 'Empty List'}
             </div>
           ) : (
@@ -429,39 +536,37 @@ export const AdminPage = () => {
                   key={p.id}
                   onClick={() => handleSelectPost(p)}
                   className={cn(
-                    "p-3 rounded-lg border text-left cursor-pointer transition-all flex justify-between items-start gap-2 relative group",
-                    isActive 
-                      ? "bg-ts-surface-elevated border-ts-primary/40" 
-                      : "bg-transparent border-ts-hairline/50 hover:bg-ts-surface-elevated/55 hover:border-ts-hairline"
+                    "flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors",
+                    isActive
+                      ? "liquid-glass-thin border-ts-primary-ink/60 ring-1 ring-inset ring-ts-primary-ink/25"
+                      : "border-transparent hover:border-ts-hairline hover:bg-ts-surface-elevated/60"
                   )}
                 >
                   <div className="space-y-1 min-w-0 flex-1">
-                    <h4 className="text-xs font-bold text-ts-ink line-clamp-1 group-hover:text-ts-primary transition-colors leading-tight">
+                    <h4 className="line-clamp-1 text-sm leading-tight font-semibold text-ts-ink">
                       {p.title}
                     </h4>
-                    <div className="flex items-center gap-1.5 text-[10px] text-ts-muted font-barlow uppercase">
-                      <span>{formatDate(p.createdAt)}</span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-ts-muted">
+                      <span>{formatDate(p.createdAt, language)}</span>
                       {p.tags.length > 0 && (
-                        <>
-                          <span>•</span>
-                          <span className="text-ts-primary truncate max-w-[80px]">{p.tags[0]}</span>
-                        </>
+                        <span className="liquid-glass-thin max-w-full truncate rounded-full px-2 py-0.5 text-ts-body">{p.tags[0]}</span>
                       )}
                       {p.id.startsWith('local_') && (
-                        <span className="text-[#c66058] px-1 rounded bg-[#c66058]/10 text-[8px]">LOCAL</span>
+                        <span className="liquid-glass-thin rounded-full px-2 py-0.5 text-ts-ink">{zh ? '本地' : 'Local'}</span>
                       )}
                     </div>
                   </div>
 
                   <button
+                    disabled={saving}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleDeletePost(p.id);
                     }}
-                    className="p-1 hover:bg-[#c66058]/10 rounded text-ts-muted hover:text-[#c66058] transition-all opacity-0 group-hover:opacity-100 cursor-pointer"
+                    className="liquid-btn flex size-8 min-h-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-red-800 hover:bg-red-700/10 dark:text-red-200 dark:hover:bg-red-400/15 disabled:opacity-50"
                     title={language === 'zh' ? '删除文章' : 'Delete'}
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={14} />
                   </button>
                 </div>
               );
@@ -470,15 +575,30 @@ export const AdminPage = () => {
         </div>
       </div>
 
-      {/* 2. MIDDLE PANEL: Markdown Editor */}
-      <div className="flex-1 flex flex-col border border-ts-hairline bg-ts-surface rounded-2xl overflow-hidden shadow-lg h-full min-h-0">
-        <form onSubmit={handleSavePost} className="flex-1 flex flex-col h-full min-h-0">
+      <div className="liquid-segment flex gap-1 rounded-full p-1 lg:hidden" role="group" aria-label={zh ? '编辑器视图' : 'Editor view'}>
+        {(['edit', 'preview'] as const).map(tab => (
+          <button
+            key={tab}
+            type="button"
+            aria-pressed={mobileTab === tab}
+            onClick={() => setMobileTab(tab)}
+            className={cn('liquid-pill flex-1 rounded-full px-3 py-2 text-sm font-semibold text-ts-ink',
+              mobileTab === tab && 'liquid-pill-active')}
+          >
+            {tab === 'edit' ? (zh ? '编辑' : 'Edit') : (zh ? '预览' : 'Preview')}
+          </button>
+        ))}
+      </div>
+
+      <div className={cn('liquid-glass-thick flex-1 min-w-0 flex-col overflow-hidden rounded-2xl lg:min-h-0',
+        mobileTab === 'edit' ? 'flex' : 'hidden lg:flex')}>
+        <form onSubmit={handleSavePost} className="flex-1 flex flex-col lg:min-h-0">
           
           {/* Form Header */}
-          <div className="p-4 border-b border-ts-hairline flex justify-between items-center bg-ts-surface-elevated/40">
-            <h2 className="text-xs font-bold text-ts-ink font-display uppercase tracking-wider flex items-center gap-2">
-              <span>{activePostId ? (language === 'zh' ? '编辑文章' : 'Edit Mode') : (language === 'zh' ? '撰写新文章' : 'New Post Mode')}</span>
-              {activePostId && <span className="text-[10px] font-barlow text-ts-muted">ID: {activePostId.slice(0, 8)}</span>}
+          <div className="liquid-glass-thin flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ts-hairline px-4 py-3">
+            <h2 className="flex flex-wrap items-center gap-2 text-sm font-semibold text-ts-ink">
+              <span>{activePostId ? (language === 'zh' ? '编辑文章' : 'Edit Post') : (language === 'zh' ? '撰写新文章' : 'New Post')}</span>
+              {isDirty && <span className="liquid-glass-thin rounded-full border-s-2 border-s-ts-warning px-2 py-0.5 text-xs text-ts-ink">{zh ? '未保存' : 'Unsaved'}</span>}
             </h2>
 
             <div className="flex items-center gap-2">
@@ -486,7 +606,8 @@ export const AdminPage = () => {
               <button
                 type="button"
                 onClick={handleImportClick}
-                className="flex items-center gap-1.5 h-8 px-3 rounded-lg border border-ts-hairline bg-ts-surface-elevated text-ts-muted hover:text-ts-ink text-xs font-bold transition-all cursor-pointer"
+                disabled={saving}
+                className="liquid-btn flex h-11 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-ts-ink disabled:opacity-50"
               >
                 <Upload size={12} />
                 <span>{language === 'zh' ? '导入 MD' : 'Import MD'}</span>
@@ -496,67 +617,71 @@ export const AdminPage = () => {
               <button
                 type="submit"
                 disabled={saving}
-                className="flex items-center gap-1.5 h-8 px-4 rounded-lg bg-ts-ink text-ts-canvas text-xs font-bold font-display uppercase tracking-wider cursor-pointer hover:opacity-90 disabled:opacity-50"
+                className="liquid-btn-primary flex h-11 cursor-pointer items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-50"
               >
                 {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
-                <span>{activePostId ? (language === 'zh' ? '更新' : 'Save') : (language === 'zh' ? '发布' : 'Publish')}</span>
+                <span>{activePostId && !activePostId.startsWith('local_') ? (zh ? '更新' : 'Save') : (language === 'zh' ? '发布' : 'Publish')}</span>
               </button>
             </div>
           </div>
 
           {/* Form Fields container */}
-          <div className="flex-1 p-4 space-y-4 overflow-y-auto scrollbar-thin">
+          <fieldset disabled={saving} className="min-w-0 flex-1 p-4 space-y-4 lg:overflow-y-auto scrollbar-thin">
             {/* Title */}
             <div className="space-y-1.5">
-              <label className="text-[10px] font-bold text-ts-muted uppercase tracking-wider font-display">{language === 'zh' ? '文章标题' : 'Post Title'}</label>
+              <label htmlFor="admin-title" className="block text-xs font-medium text-ts-body">{language === 'zh' ? '文章标题' : 'Post Title'}</label>
               <input
                 type="text"
                 required
+                id="admin-title"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => setEditor(current => ({ ...current, title: e.target.value }))}
                 placeholder="Title..."
-                className="w-full h-10 px-3.5 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-xs font-semibold text-ts-ink focus:border-ts-primary outline-none transition-all placeholder:text-ts-muted"
+                className="liquid-input h-10 w-full rounded-xl px-3.5 text-base text-ts-ink placeholder:text-ts-muted lg:text-sm"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {/* Tags */}
               <div className="space-y-1.5 col-span-1">
-                <label className="text-[10px] font-bold text-ts-muted uppercase tracking-wider font-display">{language === 'zh' ? '标签 (逗号隔开)' : 'Tags (comma separated)'}</label>
+                <label htmlFor="admin-tags" className="block text-xs font-medium text-ts-body">{language === 'zh' ? '标签 (逗号隔开)' : 'Tags (comma separated)'}</label>
                 <input
                   type="text"
+                  id="admin-tags"
                   value={tags}
-                  onChange={(e) => setTags(e.target.value)}
+                  onChange={(e) => setEditor(current => ({ ...current, tags: e.target.value }))}
                   placeholder="e.g. Apple, Wallpapers, Guide"
-                  className="w-full h-10 px-3.5 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-xs font-semibold text-ts-ink focus:border-ts-primary outline-none transition-all placeholder:text-ts-muted"
+                  className="liquid-input h-10 w-full rounded-xl px-3.5 text-base text-ts-ink placeholder:text-ts-muted lg:text-sm"
                 />
               </div>
 
               {/* Summary */}
               <div className="space-y-1.5 col-span-1">
-                <label className="text-[10px] font-bold text-ts-muted uppercase tracking-wider font-display">{language === 'zh' ? '博客摘要 (一行)' : 'Summary Description'}</label>
+                <label htmlFor="admin-summary" className="block text-xs font-medium text-ts-body">{language === 'zh' ? '博客摘要 (一行)' : 'Summary Description'}</label>
                 <input
                   type="text"
+                  id="admin-summary"
                   value={summary}
-                  onChange={(e) => setSummary(e.target.value)}
+                  onChange={(e) => setEditor(current => ({ ...current, summary: e.target.value }))}
                   placeholder="Summary..."
-                  className="w-full h-10 px-3.5 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-xs font-semibold text-ts-ink focus:border-ts-primary outline-none transition-all placeholder:text-ts-muted"
+                  className="liquid-input h-10 w-full rounded-xl px-3.5 text-base text-ts-ink placeholder:text-ts-muted lg:text-sm"
                 />
               </div>
             </div>
 
             {/* Markdown Textarea */}
-            <div className="space-y-1.5 flex-1 flex flex-col h-[320px] sm:h-[calc(100vh-25rem)] min-h-0">
-              <label className="text-[10px] font-bold text-ts-muted uppercase tracking-wider font-display">{language === 'zh' ? '正文内容 (支持 Markdown)' : 'Content (Markdown)'}</label>
+            <div className="space-y-1.5 flex-1 flex flex-col h-72 lg:h-[calc(100vh-25rem)] min-h-48">
+              <label htmlFor="admin-content" className="block text-xs font-medium text-ts-body">{language === 'zh' ? '正文内容 (支持 Markdown)' : 'Content (Markdown)'}</label>
               <textarea
                 required
+                id="admin-content"
                 value={content}
-                onChange={(e) => setContent(e.target.value)}
+                onChange={(e) => setEditor(current => ({ ...current, content: e.target.value }))}
                 placeholder="# Header 1\nType your content here..."
-                className="flex-1 w-full p-4 rounded-lg bg-ts-surface-elevated border border-ts-hairline text-xs font-sans text-ts-ink focus:border-ts-primary outline-none transition-all resize-none leading-relaxed"
+                className="liquid-input w-full flex-1 resize-none rounded-xl p-4 font-mono text-base leading-relaxed text-ts-ink placeholder:text-ts-muted lg:text-sm"
               />
             </div>
-          </div>
+          </fieldset>
         </form>
 
         <input
@@ -569,20 +694,21 @@ export const AdminPage = () => {
       </div>
 
       {/* 3. RIGHT PANEL: Live Preview */}
-      <div className="flex-1 hidden lg:flex flex-col border border-ts-hairline bg-ts-surface rounded-2xl overflow-hidden shadow-lg h-full min-h-0">
+      <div className={cn('liquid-glass-thick min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl',
+        mobileTab === 'preview' ? 'flex' : 'hidden lg:flex')}>
         {/* Preview Header */}
-        <div className="p-4 border-b border-ts-hairline flex items-center justify-between bg-ts-surface-elevated/40 h-14">
-          <h2 className="text-xs font-bold text-ts-muted font-display uppercase tracking-wider flex items-center gap-1.5">
+        <div className="liquid-glass-thin flex min-h-16 shrink-0 items-center justify-between gap-2 border-b border-ts-hairline px-4 py-3">
+          <h2 className="flex items-center gap-1.5 text-sm font-semibold text-ts-ink">
             <Eye size={12} />
             <span>{language === 'zh' ? '实时效果预览' : 'Live Preview'}</span>
           </h2>
-          <span className="text-[9px] font-barlow text-ts-muted uppercase bg-ts-surface-elevated px-2 py-0.5 rounded">
-            {getReadTime(content, language === 'zh')} {language === 'zh' ? '阅读' : 'read'}
+          <span className="text-xs text-ts-muted">
+            {readTime}
           </span>
         </div>
 
         {/* Preview Body */}
-        <div className="flex-1 p-6 overflow-y-auto bg-ts-canvas select-text">
+        <div className="flex-1 overflow-x-auto p-4 select-text break-words sm:p-6 lg:overflow-y-auto">
           <div className="max-w-2xl mx-auto space-y-6">
             
             {/* Title Render */}
@@ -590,12 +716,12 @@ export const AdminPage = () => {
               <h1 className="text-2xl font-bold tracking-tight text-ts-ink">
                 {title || (language === 'zh' ? '文章标题预览' : 'Post Title Preview')}
               </h1>
-              {tags.trim() && (
+              {parsedTags.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
-                  {tags.split(',').map(tag => tag.trim()).filter(Boolean).map(tag => (
+                  {parsedTags.map(tag => (
                     <span 
                       key={tag}
-                      className="px-2 py-0.5 rounded text-[8px] font-barlow uppercase bg-ts-surface-elevated text-ts-primary border border-ts-hairline"
+                      className="liquid-glass-thin rounded-full px-2.5 py-0.5 text-xs text-ts-body"
                     >
                       {tag}
                     </span>
@@ -605,22 +731,22 @@ export const AdminPage = () => {
             </div>
 
             <div 
-              className="blog-content prose dark:prose-invert max-w-none text-ts-ink/90 leading-relaxed text-xs space-y-4 text-left
+              className="blog-content max-w-none space-y-4 text-left text-sm leading-relaxed text-ts-ink [&_a]:text-ts-ink [&_a]:underline [&_a]:decoration-ts-primary-ink [&_a]:underline-offset-2
                 [&_h1]:text-lg [&_h1]:font-bold [&_h1]:text-ts-ink [&_h1]:mt-6 [&_h1]:mb-2 [&_h1]:border-b [&_h1]:border-ts-hairline [&_h1]:pb-1.5
                 [&_h2]:text-base [&_h2]:font-bold [&_h2]:text-ts-ink [&_h2]:mt-5 [&_h2]:mb-2
                 [&_h3]:text-sm [&_h3]:font-bold [&_h3]:text-ts-ink [&_h3]:mt-3 [&_h3]:mb-1
                 [&_p]:mb-3
                 [&_ul]:list-disc [&_ul]:pl-4 [&_ul]:mb-3 [&_ul]:space-y-1
                 [&_ol]:list-decimal [&_ol]:pl-4 [&_ol]:mb-3 [&_ol]:space-y-1
-                [&_blockquote]:border-l-4 [&_blockquote]:border-ts-primary [&_blockquote]:pl-3 [&_blockquote]:italic [&_blockquote]:text-ts-muted [&_blockquote]:my-3
-                [&_pre]:bg-ts-surface-elevated [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:overflow-x-auto [&_pre]:my-3 [&_pre]:font-sans [&_pre]:text-[10px] [&_pre]:border [&_pre]:border-ts-hairline
-                [&_code]:font-sans [&_code]:bg-ts-surface-elevated [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-ts-primary"
-              dangerouslySetInnerHTML={renderMarkdown(content)}
+                [&_blockquote]:border-l-4 [&_blockquote]:border-ts-primary [&_blockquote]:pl-3 [&_blockquote]:italic [&_blockquote]:text-ts-body [&_blockquote]:my-3
+                [&_pre]:bg-ts-surface-elevated [&_pre]:p-3 [&_pre]:rounded-lg [&_pre]:overflow-x-auto [&_pre]:my-3 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:border [&_pre]:border-ts-hairline
+                [&_code]:font-mono [&_code]:bg-ts-surface-elevated [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-ts-ink"
+              dangerouslySetInnerHTML={{ __html: previewHtml }}
             />
           </div>
         </div>
       </div>
-
+      </div>
     </div>
   );
 };

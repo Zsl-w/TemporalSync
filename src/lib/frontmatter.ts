@@ -1,3 +1,5 @@
+import { markdownToPlainText } from './markdown';
+
 export type FrontmatterValue = string | number | boolean | string[];
 
 function unquote(value: string): string {
@@ -34,22 +36,36 @@ export function parseFrontmatter(rawText: string): {
   data: Record<string, FrontmatterValue>;
   content: string;
 } {
-  const normalized = rawText.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return { data: {}, content: rawText };
+  const withoutBom = rawText.replace(/^\uFEFF/, '');
+  const normalized = withoutBom.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) return { data: {}, content: withoutBom };
 
-  const closingFence = normalized.indexOf('\n---\n', 4);
-  if (closingFence === -1) return { data: {}, content: rawText };
+  const closingFence = /^---[ \t]*(?:\n|$)/m.exec(normalized.slice(4));
+  if (!closingFence) return { data: {}, content: withoutBom };
+  const closingIndex = closingFence.index + 4;
 
   const data: Record<string, FrontmatterValue> = {};
-  for (const line of normalized.slice(4, closingFence).split('\n')) {
+  let listKey: string | null = null;
+  for (const line of normalized.slice(4, closingIndex).split('\n')) {
+    if (!line.trim() || line.trimStart().startsWith('#')) continue;
+    const listItem = line.match(/^\s*-\s+(.+?)\s*$/);
+    if (listKey && listItem) {
+      const list = data[listKey];
+      if (Array.isArray(list)) list.push(unquote(listItem[1]));
+      else data[listKey] = [unquote(listItem[1])];
+      continue;
+    }
+    listKey = null;
     const separator = line.indexOf(':');
     if (separator <= 0) continue;
     const key = line.slice(0, separator).trim();
     if (!key) continue;
-    data[key] = parseValue(line.slice(separator + 1));
+    const value = line.slice(separator + 1).trim();
+    data[key] = parseValue(value);
+    if (!value) listKey = key;
   }
 
-  return { data, content: normalized.slice(closingFence + 5) };
+  return { data, content: normalized.slice(closingIndex + closingFence[0].length) };
 }
 
 export function parseMarkdownFile(fileName: string, rawText: string) {
@@ -79,8 +95,8 @@ export function parseMarkdownFile(fileName: string, rawText: string) {
   }
 
   if (!summary) {
-    const plainText = content
-      .replace(/[#*`_\[\]()\-+]/g, '')
+    const plainText = markdownToPlainText(content)
+      .replace(/^\s*(?:•|\d+\.)\s+/gm, '')
       .replace(/\s+/g, ' ')
       .trim();
     summary = `${plainText.slice(0, 120)}${plainText.length > 120 ? '...' : ''}`;

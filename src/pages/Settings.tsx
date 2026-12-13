@@ -1,178 +1,129 @@
-import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { Type, Palette, CheckCircle2, RotateCcw, Globe } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
+import { Type, Palette, Check, CheckCircle2, RotateCcw, Sun, Moon, Monitor } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { UI_CLASSES } from '../constants/ui';
 import { useSettings } from '../context/SettingsContext';
 
-export const SettingsPage = () => {
-  const { theme, setTheme, accentColor, setAccentColor, fontSize, setFontSize, language, setLanguage, resetSettings } = useSettings();
-  const [saved, setSaved] = useState(false);
+const appearances = [
+  { id: 'light', label: 'Light', icon: Sun },
+  { id: 'dark', label: 'Dark', icon: Moon },
+  { id: 'system', label: 'System', icon: Monitor },
+] as const;
 
-  const handleSave = () => {
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
-  };
+const accents = [
+  { color: '#6FA4FF', label: 'Cobalt' },
+  { color: '#8B85FF', label: 'Indigo' },
+  { color: '#3FD0B2', label: 'Teal' },
+  { color: '#E5A952', label: 'Amber' },
+  { color: '#E87B95', label: 'Rose' },
+];
+
+const option = 'liquid-pill flex min-h-11 items-center justify-center gap-1.5 px-2 text-sm font-medium';
+const iconBadge = 'liquid-glass-thin grid size-11 shrink-0 place-items-center rounded-2xl text-ts-primary-ink';
+
+export const SettingsPage = () => {
+  const { theme, setTheme, accentColor, setAccentColor, fontSize, setFontSize, resetSettings } = useSettings();
+  const reducedMotion = useReducedMotion();
+  const scaleLabel = 'Text scaling';
 
   return (
-    <motion.div 
-      initial={{ opacity: 0, y: 20 }}
+    <m.div
+      initial={reducedMotion ? false : { opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
-      className="max-w-[700px] mx-auto space-y-12 pb-20 mt-10 px-6 text-left"
+      className="mx-auto w-full max-w-[740px] space-y-6 px-4 pb-14 pt-8 text-left sm:px-6 sm:pt-10"
     >
-      <div className="space-y-2">
-        <h1 className="text-[28px] font-black text-ts-ink tracking-tight">
-          {language === 'zh' ? '偏好设置' : 'Preferences'}
+      <div className="space-y-1.5">
+        <h1 className="text-3xl font-semibold tracking-tight text-ts-ink sm:text-4xl">
+          Preferences
         </h1>
-        <p className="text-ts-muted text-[13px] font-bold uppercase tracking-widest">
-          {language === 'zh' ? '个性化您的同步空间' : 'Personalize Your Space'}
+        <p className="text-sm text-ts-body sm:text-base">
+          Customize how TemporalSync looks and reads.
         </p>
       </div>
 
-      {/* Language */}
-      <section className="space-y-6">
-        <div className="flex items-center gap-2 px-1">
-          <Globe size={14} className="text-ts-primary" />
-          <h2 className="text-[11px] font-black text-ts-muted uppercase tracking-widest">
-            {language === 'zh' ? '语言 / Language' : 'Language / 语言'}
-          </h2>
-        </div>
-        <div className="grid grid-cols-2 gap-4">
-          {[
-            { id: 'zh', label: '中文', sub: 'Chinese' },
-            { id: 'en', label: 'English', sub: '英文' },
-          ].map((lang) => (
-            <button
-              key={lang.id}
-              onClick={() => setLanguage(lang.id as any)}
-              className={cn(
-                "bg-ts-surface border rounded-[12px] flex items-center justify-center gap-3 h-16 px-4 transition-all cursor-pointer",
-                language === lang.id ? "border-ts-primary shadow-lg shadow-ts-primary/5" : "border-ts-hairline hover:border-ts-muted-soft"
-              )}
-            >
-              <span className={cn(
-                "text-[14px] font-semibold",
-                language === lang.id ? "text-ts-primary" : "text-ts-muted"
-              )}>
-                {lang.label}
-              </span>
-              <span className={cn(
-                "text-[11px]",
-                language === lang.id ? "text-ts-primary/75" : "text-ts-muted-soft"
-              )}>
-                {lang.sub}
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {/* Visual Tuning */}
-      <section className={cn("p-5 sm:p-10 space-y-8 sm:space-y-10 rounded-[16px] sm:rounded-[12px] border border-ts-hairline bg-ts-surface")}>
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6 sm:gap-8">
-          <div className="flex items-center gap-4 sm:gap-5">
-            <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-[16px] sm:rounded-[20px] bg-ts-primary/10 text-ts-primary flex items-center justify-center shadow-inner shrink-0">
-              <Palette size={20} className="sm:w-6 sm:h-6" />
-            </div>
-            <div>
-              <h3 className="text-[15px] sm:text-[16px] font-bold text-ts-ink uppercase tracking-tight">
-                {language === 'zh' ? '主题基调' : 'Accent Theme'}
-              </h3>
-              <p className="text-ts-muted text-[11px] font-bold mt-0.5">
-                {language === 'zh' ? '选取全站核心感知色' : 'Select core accents'}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5 sm:gap-4 flex-wrap">
-            {['#F9B9A6', '#ff9aa5', '#f7d070', '#85e3b2', '#70a5f7'].map(color => (
-              <button 
-                key={color} 
-                onClick={() => setAccentColor(color)}
-                className={cn(
-                  "w-10 h-10 sm:w-12 sm:h-12 rounded-[14px] sm:rounded-[18px] transition-all hover:scale-110 flex items-center justify-center border-2 sm:border-4 border-transparent shadow-md sm:shadow-lg cursor-pointer",
-                  color === accentColor ? "border-white ring-2 ring-ts-primary" : "opacity-40 hover:opacity-100"
-                )}
-                style={{ backgroundColor: color }}
+      <div className="liquid-glass rounded-3xl p-5 sm:p-6">
+        <section aria-labelledby="settings-appearance" className="space-y-2.5">
+          <h2 id="settings-appearance" className="px-1 text-sm font-semibold text-ts-ink">Appearance</h2>
+          <div className="liquid-segment grid grid-cols-3 gap-1.5 p-1.5">
+            {appearances.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={theme === id}
+                onClick={() => setTheme(id)}
+                className={cn(option, theme === id && 'liquid-pill-active')}
               >
-                {color === accentColor && <div className="w-2 h-2 rounded-full bg-white shadow-sm" />}
+                <Icon aria-hidden="true" size={15} className="hidden shrink-0 min-[375px]:block" />
+                {label}
               </button>
             ))}
+          </div>
+        </section>
+      </div>
+
+      <section className="liquid-glass-thick space-y-7 rounded-3xl p-6 sm:p-7" aria-label="Visual tuning">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-3">
+            <span className={iconBadge}><Palette aria-hidden="true" size={20} /></span>
+            <h2 className="font-semibold text-ts-ink">Accent color</h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            {accents.map(({ color, label }) => {
+              const active = color.toLowerCase() === accentColor.toLowerCase();
+              return (
+                <button
+                  key={color}
+                  type="button"
+                  aria-label={`${label} accent color`}
+                  aria-pressed={active}
+                  onClick={() => setAccentColor(color)}
+                  className={cn(
+                    'grid min-h-11 min-w-11 cursor-pointer place-items-center rounded-2xl border border-black/15 text-[#16171D] shadow-[inset_0_1px_1px_#ffffffa6,0_2px_5px_#141c381a] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ts-ink',
+                    active && 'outline-2 outline-offset-2 outline-ts-ink'
+                  )}
+                  style={{ backgroundColor: color }}
+                >
+                  {active && <Check aria-hidden="true" size={20} strokeWidth={2.5} />}
+                </button>
+              );
+            })}
           </div>
         </div>
 
         <div className="h-px bg-ts-hairline" />
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-6 sm:gap-8">
-          <div className="flex items-center gap-4 sm:gap-5">
-            <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-[16px] sm:rounded-[20px] bg-ts-primary/10 text-ts-primary flex items-center justify-center shadow-inner shrink-0">
-              <Type size={20} className="sm:w-6 sm:h-6" />
-            </div>
-            <div>
-              <h3 className="text-[15px] sm:text-[16px] font-bold text-ts-ink uppercase tracking-tight">
-                {language === 'zh' ? '文字缩放' : 'Text Scaling'}
-              </h3>
-              <p className="text-ts-muted text-[11px] font-bold mt-0.5">
-                {language === 'zh' ? `调优阅读辅助体验 (${fontSize}%)` : `Tune layout scaling (${fontSize}%)`}
-              </p>
-            </div>
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-3">
+            <span className={iconBadge}><Type aria-hidden="true" size={20} /></span>
+            <label htmlFor="ts-font-scale" className="font-semibold text-ts-ink">{scaleLabel}</label>
           </div>
-          <div className="flex items-center gap-4 sm:gap-6 w-full sm:w-72 bg-ts-surface-elevated px-4 py-4 sm:px-6 sm:py-5 rounded-2xl border border-ts-hairline">
-            <span className="text-[10px] text-ts-muted font-black italic">MIN</span>
-            <input 
-              type="range" 
-              min="90" 
-              max="110" 
+          <div className="liquid-glass-thin flex min-w-0 items-center gap-3 rounded-2xl px-4 py-3.5 sm:w-64">
+            <input
+              type="range"
+              id="ts-font-scale"
+              aria-label={scaleLabel}
+              aria-valuetext={`${fontSize}%`}
+              min="90"
+              max="110"
               step="5"
               value={fontSize}
-              onChange={(e) => setFontSize(parseInt(e.target.value))}
-              className="flex-1 accent-ts-primary h-2 rounded-full cursor-pointer appearance-none bg-ts-hairline" 
+              onChange={(event) => setFontSize(Number(event.target.value))}
+              className="min-w-0 flex-1 cursor-pointer accent-ts-primary-ink focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ts-primary-ink"
             />
-            <span className="text-[10px] text-ts-muted font-black italic">MAX</span>
+            <span aria-hidden="true" className="min-w-[4ch] text-right text-sm tabular-nums text-ts-body">{fontSize}%</span>
           </div>
         </div>
       </section>
 
-      {/* Actions */}
-      <section className="flex flex-col sm:flex-row justify-end gap-3 sm:gap-4">
-        <button 
-          onClick={resetSettings}
-          className="h-12 sm:h-16 px-6 sm:px-10 rounded-[8px] border border-ts-hairline text-ts-muted hover:text-ts-ink flex items-center justify-center gap-3 bg-transparent cursor-pointer transition-colors w-full sm:w-auto"
-        >
-          <RotateCcw size={18} className="sm:w-5 sm:h-5" />
-          <span className="font-black text-[13px] sm:text-[14px] uppercase tracking-widest leading-none">
-            {language === 'zh' ? '重置为默认' : 'Reset defaults'}
-          </span>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button type="button" onClick={resetSettings} className="liquid-btn inline-flex min-h-11 items-center gap-2 px-4 text-sm font-semibold">
+          <RotateCcw aria-hidden="true" size={16} />
+          Reset defaults
         </button>
-        <button 
-          onClick={handleSave}
-          disabled={saved}
-          className="h-12 sm:h-16 px-8 sm:px-14 rounded-[8px] shadow-xl sm:shadow-2xl relative w-full sm:w-auto min-w-0 sm:min-w-[240px] bg-ts-primary text-white hover:bg-ts-primary-hover transition-colors font-bold uppercase tracking-widest cursor-pointer disabled:opacity-80 flex items-center justify-center"
-        >
-          <AnimatePresence mode="wait">
-            {saved ? (
-              <motion.div 
-                key="saved"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="flex items-center justify-center gap-3 text-[13px] sm:text-[14px]"
-              >
-                {language === 'zh' ? '已同步全局偏好' : 'Preferences Synced'} <CheckCircle2 size={20} className="sm:w-6 sm:h-6" />
-              </motion.div>
-            ) : (
-              <motion.span
-                key="save"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="font-black text-[13px] sm:text-[15px] uppercase tracking-[0.2em]"
-              >
-                {language === 'zh' ? '同步设置' : 'Sync Preferences'}
-              </motion.span>
-            )}
-          </AnimatePresence>
-        </button>
-      </section>
-    </motion.div>
+        <p className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-sm text-ts-body">
+          <CheckCircle2 aria-hidden="true" size={16} className="shrink-0 text-ts-primary-ink" />
+          Changes auto-save locally
+        </p>
+      </div>
+    </m.div>
   );
 };

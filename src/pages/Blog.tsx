@@ -1,39 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
-import DOMPurify from 'dompurify';
-import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, Loader2, Mail } from 'lucide-react';
-import { marked } from 'marked';
-import { motion, useReducedMotion } from 'motion/react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useSettings } from '../context/SettingsContext';
-import { BlogPost, usePosts } from '../hooks/usePosts';
+import { useEffect, useMemo, useRef } from 'react';
+import { ArrowLeft, ArrowRight, BookOpen, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { SiteFooter } from '../components/SiteFooter';
+import { usePosts } from '../hooks/usePosts';
+import { extractSafeCoverUrl, formatDate as formatMetaDate, getReadTime, renderSafeMarkdown } from '../lib/markdown';
 
 const POSTS_PER_PAGE = 10;
 
-const getReadTime = (content: string, isZh: boolean) => {
-  if (!content) return isZh ? '1 分钟阅读' : '1 min read';
-  const words = content.trim().split(/\s+/).length;
-  const chineseChars = (content.match(/[\u4e00-\u9fa5]/g) || []).length;
-  const minutes = Math.max(1, Math.ceil(words / 200 + chineseChars / 400));
-  return isZh ? `${minutes} 分钟阅读` : `${minutes} min read`;
-};
-
-const getFirstImageUrl = (content: string): string | null => {
-  if (!content) return null;
-  const markdownMatch = content.match(/!\[.*?\]\((.*?)\)/);
-  if (markdownMatch?.[1]) return markdownMatch[1];
-  const htmlMatch = content.match(/<img\s+[^>]*src=["']([^"']+)["']/);
-  return htmlMatch?.[1] ?? null;
-};
-
 const CoverPlaceholder = () => (
-  <div className="absolute inset-0 flex select-none flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-ts-canvas to-ts-surface-elevated p-6">
-    <div className="absolute inset-0 bg-[radial-gradient(rgba(120,119,198,0.08)_1px,transparent_1px)] [background-size:20px_20px]" />
-    <div className="absolute h-28 w-28 rounded-full bg-ts-primary/15 blur-2xl" />
-    <div className="relative z-10 flex flex-col items-center gap-3">
-      <div className="rounded-2xl bg-ts-surface/60 p-3.5 shadow-sm backdrop-blur-md transition-transform duration-500 group-hover:scale-105 motion-reduce:transition-none">
-        <img src="/logo-mark.png" alt="" className="h-11 w-11 object-contain" />
-      </div>
-      <span className="font-display text-[10px] font-black uppercase tracking-[0.25em] text-ts-ink/35">TemporalSync</span>
+  <div className="absolute inset-0 grid place-items-center overflow-hidden bg-[radial-gradient(ellipse_at_30%_20%,color-mix(in_srgb,var(--color-ts-primary)_20%,transparent),transparent_72%)] p-6">
+    <div className="liquid-glass-thin rounded-2xl p-3.5">
+      <img src="/logo-mark.png" alt="" className="h-11 w-11 object-contain" />
     </div>
   </div>
 );
@@ -44,56 +22,26 @@ const formatDate = (dateStr: string) => {
   return `${date.getMonth() + 1}/${date.getDate()}/${date.getFullYear().toString().slice(-2)}`;
 };
 
-const formatMetaDate = (dateStr: string, isZh: boolean) => {
-  const date = new Date(dateStr);
-  if (Number.isNaN(date.getTime())) return dateStr;
-  if (isZh) return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
-  const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-  return `${months[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
-};
-
-const renderMarkdown = (markdown: string) => {
-  if (!markdown) return { __html: '' };
-  try {
-    const withoutCover = markdown
-      .replace(/!\[.*?\]\((.*?)\)/, '')
-      .replace(/<img\s+[^>]*src=["']([^"']+)["'][^>]*>/, '');
-
-    const cleanedMarkdown = withoutCover.replace(/```([\s\S]*?)```/g, (fullMatch, codeContent) => {
-      const firstNewlineIdx = codeContent.indexOf('\n');
-      if (firstNewlineIdx === -1) return fullMatch;
-      const lang = codeContent.slice(0, firstNewlineIdx);
-      const rest = codeContent.slice(firstNewlineIdx + 1);
-      const cleanRest = rest.replace(/^[\r\n]+/, '');
-      return `\`\`\`${lang}\n${cleanRest}\`\`\``;
-    });
-
-    return { __html: DOMPurify.sanitize(marked.parse(cleanedMarkdown) as string) };
-  } catch {
-    return { __html: DOMPurify.sanitize(markdown) };
-  }
-};
-
 export const Blog = () => {
-  const { language } = useSettings();
   const { id } = useParams<{ id?: string }>();
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
-  const isZh = language === 'zh';
-  const { posts, loading } = usePosts();
-  const [selectedPost, setSelectedPost] = useState<BlogPost | null>(null);
-  const [currentPage, setCurrentPage] = useState(1);
+  const { posts, loading, error, refetch } = usePosts();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const pageParam = searchParams.get('page') ?? '';
+  const previousPageParam = useRef(pageParam);
+  const selectedPost = id ? posts.find((post) => post.id === id) : undefined;
+  const selectedContent = selectedPost?.content;
+  const articleHtml = useMemo(
+    () => ({ __html: renderSafeMarkdown(selectedContent ?? '', { stripFirstImage: true, cleanCodeFences: true }) }),
+    [selectedContent],
+  );
+  const articleCover = useMemo(() => extractSafeCoverUrl(selectedContent ?? ''), [selectedContent]);
+  const articleReadTime = useMemo(() => getReadTime(selectedContent ?? '', false), [selectedContent]);
 
   useEffect(() => {
-    if (loading) return;
-    if (!id) {
-      setSelectedPost(null);
-      return;
-    }
-    const post = posts.find((item) => item.id === id);
-    if (post) setSelectedPost(post);
-    else navigate('/blog', { replace: true });
-  }, [id, loading, navigate, posts]);
+    if (id && !loading && !error && !selectedPost) navigate('/blog', { replace: true });
+  }, [id, loading, error, navigate, selectedPost]);
 
   useEffect(() => {
     if (selectedPost) document.title = `${selectedPost.title} · TemporalSync`;
@@ -103,12 +51,52 @@ export const Blog = () => {
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, [id]);
 
-  const totalPages = Math.ceil(posts.length / POSTS_PER_PAGE);
+  useEffect(() => {
+    const pageChanged = previousPageParam.current !== pageParam;
+    previousPageParam.current = pageParam;
+    if (!id && pageChanged) {
+      window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
+    }
+  }, [id, pageParam, reduceMotion]);
+
+  const selectedTag = searchParams.get('tag') || null;
+  const availableTags = useMemo(
+    () => [...new Set(posts.flatMap((post) => post.tags))].sort((a, b) => a.localeCompare(b, 'en')),
+    [posts],
+  );
+  const filteredPosts = useMemo(
+    () => selectedTag ? posts.filter((post) => post.tags.includes(selectedTag)) : posts,
+    [posts, selectedTag],
+  );
+  const changeTag = (tag: string | null) => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (tag) nextParams.set('tag', tag);
+    else nextParams.delete('tag');
+    nextParams.delete('page');
+    setSearchParams(nextParams);
+  };
+
+  const totalPages = Math.max(1, Math.ceil(filteredPosts.length / POSTS_PER_PAGE));
+  const requestedPage = /^\d+$/.test(pageParam) ? Number(pageParam) : 1;
+  const currentPage = Math.min(totalPages, Math.max(1, requestedPage));
+  const changePage = (page: number) => {
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('page', String(page));
+    setSearchParams(nextParams);
+  };
 
   const displayedPosts = useMemo(() => {
     const start = (currentPage - 1) * POSTS_PER_PAGE;
-    return posts.slice(start, start + POSTS_PER_PAGE);
-  }, [posts, currentPage]);
+    return filteredPosts.slice(start, start + POSTS_PER_PAGE);
+  }, [filteredPosts, currentPage]);
+
+  const displayedPostMeta = useMemo(
+    () => displayedPosts.map((post) => ({
+      coverUrl: extractSafeCoverUrl(post.content),
+      readTime: getReadTime(post.content, false),
+    })),
+    [displayedPosts],
+  );
 
   const { prevPost, nextPost } = useMemo(() => {
     if (!selectedPost) return { prevPost: null, nextPost: null };
@@ -120,259 +108,269 @@ export const Blog = () => {
     };
   }, [posts, selectedPost]);
 
-  const copy = isZh
-    ? {
-        eyebrow: 'NOTES & FIELDWORK',
-        title: '想法流',
-        subtitle: '记录 AI、设计、独立开发与个人工作流中的判断和实践。',
-        featured: '最新文章',
-        readArticle: '阅读全文',
-        back: '返回文章列表',
-        empty: '暂无博客内容',
-        newerPosts: '较新的文章',
-        olderPosts: '较旧的文章',
-      }
-    : {
-        eyebrow: 'NOTES & FIELDWORK',
-        title: 'BLOG',
-        subtitle: 'Working notes on AI, design, independent development, and personal systems.',
-        featured: 'Latest story',
-        readArticle: 'Read article',
-        back: 'Back to all posts',
-        empty: 'No posts available',
-        newerPosts: 'NEWER POSTS',
-        olderPosts: 'OLDER POSTS',
-      };
+  const copy = {
+    title: 'Blog',
+    subtitle: 'Notes on AI, design, and engineering.',
+    readArticle: 'Read',
+    back: 'Back to blog',
+    empty: 'No posts yet',
+    newerPosts: 'Newer',
+    olderPosts: 'Older',
+  };
 
-  if (loading && posts.length === 0) {
-    return (
-      <div className="flex min-h-[70vh] flex-1 flex-col items-center justify-center p-12 text-ts-ink/55">
-        <Loader2 size={32} className="animate-spin" aria-hidden="true" />
-        <span className="mt-4 font-barlow text-[10px] font-bold uppercase tracking-[0.4em]">Loading</span>
-      </div>
-    );
-  }
+  const retryButton = (primary = false) => (
+    <button
+      type="button"
+      disabled={loading}
+      onClick={() => void refetch()}
+      className={`${primary ? 'liquid-btn-primary' : 'liquid-btn'} min-h-11 rounded-full px-5 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary disabled:opacity-60`}
+    >
+      Retry
+    </button>
+  );
+  const errorMessage = 'Posts unavailable';
+  const loadingIndicator = (
+    <div role="status" className="liquid-glass flex min-h-72 flex-col rounded-[24px] items-center justify-center gap-3 text-ts-muted">
+      <Loader2 size={28} className="motion-safe:animate-spin" aria-hidden="true" />
+      <span className="text-sm">Loading…</span>
+    </div>
+  );
 
   return (
-    <div className="w-full min-h-screen bg-ts-canvas pb-24">
+    <div className="flex min-h-screen w-full flex-col bg-transparent pb-12">
       <div className="immersive-section text-left">
         {!id ? (
           <>
-            {posts.length === 0 ? (
-              <section className="my-16 flex min-h-72 flex-col items-center justify-center rounded-[28px] bg-ts-surface-elevated/60 px-6 text-center shadow-sm">
-                <BookOpen size={42} className="mb-4 text-ts-ink/35" aria-hidden="true" />
-                <p className="font-display text-lg font-bold text-ts-ink">{copy.empty}</p>
-              </section>
-            ) : (
-              <>
-                <section className="pb-16 pt-0 sm:pb-24" aria-label={isZh ? '文章列表' : 'Post list'}>
-                  <div className="grid grid-cols-1 gap-x-10 gap-y-14 md:grid-cols-2">
-                    {displayedPosts.map((post, index) => {
-                      const coverUrl = getFirstImageUrl(post.content);
-                      return (
-                        <motion.article
-                          key={post.id}
-                          initial={reduceMotion ? false : { opacity: 0, y: 22 }}
-                          whileInView={reduceMotion ? undefined : { opacity: 1, y: 0 }}
-                          viewport={{ once: true, amount: 0.15 }}
-                          transition={{ duration: 0.5, delay: index * 0.06, ease: 'easeOut' }}
-                        >
-                          <Link
-                            to={`/blog/${post.id}`}
-                            className="group block rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary focus-visible:ring-offset-4 focus-visible:ring-offset-ts-canvas"
-                          >
-                            <div className="relative aspect-[3/2] overflow-hidden rounded-2xl bg-ts-surface-elevated shadow-md transition duration-300 group-hover:-translate-y-1 group-hover:shadow-xl motion-reduce:transition-none">
-                              {coverUrl ? (
-                                <img src={coverUrl} alt="" loading="lazy" className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.02] motion-reduce:transition-none" />
-                              ) : (
-                                <CoverPlaceholder />
-                              )}
-                            </div>
-                            <div className="mt-5 font-barlow text-xs font-bold tracking-[0.12em] text-ts-ink/45">
-                              {formatDate(post.createdAt)} · {getReadTime(post.content, isZh)}
-                              {post.tags.length > 0 && (
-                                <span className="text-ts-primary">
-                                  {' · '}
-                                  {post.tags.join(' · ')}
-                                </span>
-                              )}
-                            </div>
-                            <h2 className="mt-3 line-clamp-1 h-[30px] font-display text-2xl font-bold leading-tight tracking-tight text-ts-ink">{post.title}</h2>
-                            <p className="mt-3 line-clamp-2 h-12 leading-6 text-sm text-ts-ink/62 sm:text-base">{post.summary}</p>
-                            <span className="mt-5 inline-flex min-h-11 items-center gap-2 font-display text-xs font-bold uppercase tracking-[0.12em] text-ts-ink">
-                              <span className="underline decoration-ts-ink/30 underline-offset-4">{copy.readArticle}</span>
-                              <ArrowRight size={14} className="transition-transform group-hover:translate-x-1 motion-reduce:transition-none" aria-hidden="true" />
-                            </span>
-                          </Link>
-                        </motion.article>
-                      );
-                    })}
-                  </div>
+            <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
+              <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
+                <BookOpen size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
+                <span>{copy.title}</span>
+              </h1>
+              <p className="mt-1.5 text-sm text-ts-muted sm:text-base">{copy.subtitle}</p>
+              {availableTags.length > 0 && (
+                <div role="group" aria-label="Post tags" className="liquid-segment mt-4 inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
+                  {[null, ...availableTags].map((tag) => {
+                    const active = selectedTag === tag;
+                    return (
+                      <button
+                        key={tag === null ? 'all' : `tag:${tag}`}
+                        type="button"
+                        onClick={() => changeTag(tag)}
+                        aria-pressed={active}
+                        className={`liquid-pill ${active ? 'liquid-pill-active text-ts-ink' : ''} min-h-10 shrink-0 whitespace-nowrap rounded-full px-4 text-xs font-medium sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary`}
+                      >
+                        {tag ?? 'All'}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </header>
+            <div className="mt-5 space-y-5 sm:mt-6">
+              {error && posts.length === 0 ? (
+                <section role="alert" className="liquid-glass flex min-h-56 flex-col items-center justify-center gap-4 rounded-[24px] px-6 text-center">
+                  <p className="text-sm font-medium text-ts-ink sm:text-base">{errorMessage}</p>
+                  {retryButton(true)}
                 </section>
+              ) : loading && posts.length === 0 ? loadingIndicator : (
+                <>
+                  {error && (
+                    <div role="status" className="liquid-glass-thin flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm text-ts-ink">
+                      <p>Offline · Local posts</p>
+                      {retryButton()}
+                    </div>
+                  )}
+                  {displayedPosts.length === 0 ? (
+                    <section className="liquid-glass flex min-h-64 flex-col items-center justify-center gap-4 rounded-[24px] px-6 py-8 text-center">
+                      <BookOpen size={32} className="text-ts-muted" aria-hidden="true" />
+                      <p className="font-display text-lg font-semibold text-ts-ink">
+                        {selectedTag ? 'No posts for this tag' : copy.empty}
+                      </p>
+                      {selectedTag && (
+                        <button type="button" onClick={() => changeTag(null)} className="liquid-btn min-h-11 rounded-full px-4 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">
+                          View all
+                        </button>
+                      )}
+                    </section>
+                  ) : (
+                    <section className="grid grid-cols-1 gap-5 md:grid-cols-2" aria-label="Post list">
+                      {displayedPosts.map((post, index) => {
+                        const { coverUrl, readTime } = displayedPostMeta[index];
+                        const featured = currentPage === 1 && index === 0;
+                        return (
+                          <m.article
+                            key={post.id}
+                            className={featured ? 'md:col-span-2' : undefined}
+                            initial={reduceMotion ? false : { opacity: 0, y: 22 }}
+                            whileInView={reduceMotion ? undefined : { opacity: 1, y: 0 }}
+                            viewport={{ once: true, amount: 0.15 }}
+                            transition={{ duration: 0.5, delay: index * 0.06, ease: 'easeOut' }}
+                          >
+                            <Link
+                              to={`/blog/${post.id}`}
+                              className={`liquid-card group min-h-11 rounded-[24px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary motion-reduce:transition-none motion-reduce:hover:transform-none ${featured
+                                ? 'grid grid-cols-1 gap-6 p-4 sm:p-5 lg:grid-cols-12 lg:gap-7 lg:p-6'
+                                : 'flex h-full flex-col p-4 sm:p-5'}`}
+                            >
+                              <div className={`relative overflow-hidden rounded-[18px] border border-ts-hairline/60 bg-ts-surface-elevated/40 ${featured
+                                ? 'aspect-[16/10] sm:aspect-[3/2] lg:col-span-7'
+                                : 'aspect-[3/2]'}`}>
+                                {coverUrl ? (
+                                  <img src={coverUrl} alt="" loading={featured ? 'eager' : 'lazy'} fetchPriority={featured ? 'high' : undefined} decoding="async" className="h-full w-full object-cover transition-transform duration-500 motion-safe:group-hover:scale-[1.02]" />
+                                ) : <CoverPlaceholder />}
+                              </div>
+                              <div className={`flex flex-1 flex-col ${featured ? 'justify-between lg:col-span-5 lg:py-2' : 'pt-4'}`}>
+                                <div>
+                                  <p className="text-xs font-medium text-ts-muted">
+                                    {formatDate(post.createdAt)} · {readTime}
+                                  </p>
+                                  {post.tags.length > 0 && (
+                                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                      {post.tags.slice(0, 2).map((tag) => (
+                                        <span key={tag} className="liquid-glass-thin max-w-full break-words rounded-full px-2.5 py-0.5 text-[11px] font-medium text-ts-muted">
+                                          {tag}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <h2 className={`mt-3 line-clamp-2 font-display font-semibold leading-tight tracking-tight text-ts-ink ${featured ? 'text-2xl sm:text-3xl' : 'text-xl'}`}>{post.title}</h2>
+                                  <p className="mt-2 line-clamp-2 text-sm leading-6 text-ts-body">{post.summary}</p>
+                                </div>
+                                {featured && (
+                                  <div className="mt-auto pt-4">
+                                    <span className="liquid-btn-primary inline-flex min-h-11 items-center gap-2 rounded-full px-5 text-sm font-semibold">
+                                      {copy.readArticle}
+                                      <ArrowRight size={14} aria-hidden="true" />
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </Link>
+                          </m.article>
+                        );
+                      })}
+                    </section>
+                  )}
 
-                {/* PAGINATION BAR */}
-                {totalPages > 1 && (
-                  <nav className="mt-12 flex items-center justify-between border-t border-ts-ink/10 pt-8" aria-label={isZh ? '文章分页' : 'Blog Pagination'}>
-                    <div>
-                      {currentPage > 1 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCurrentPage((prev) => Math.max(prev - 1, 1));
-                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                          }}
-                          className="group inline-flex items-center gap-1.5 font-display text-sm font-medium uppercase tracking-[0.14em] text-ts-ink/75 transition hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary cursor-pointer"
-                        >
-                          <ChevronLeft size={18} className="transition-transform group-hover:-translate-x-1" aria-hidden="true" />
-                          <span>{copy.newerPosts}</span>
-                        </button>
-                      ) : <div />}
-                    </div>
-                    <div>
-                      {currentPage < totalPages ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCurrentPage((prev) => Math.min(prev + 1, totalPages));
-                            window.scrollTo({ top: 0, behavior: 'smooth' });
-                          }}
-                          className="group inline-flex items-center gap-1.5 font-display text-sm font-medium uppercase tracking-[0.14em] text-ts-ink/75 transition hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary cursor-pointer"
-                        >
-                          <span>{copy.olderPosts}</span>
-                          <ChevronRight size={18} className="transition-transform group-hover:translate-x-1" aria-hidden="true" />
-                        </button>
-                      ) : <div />}
-                    </div>
-                  </nav>
-                )}
-              </>
-            )}
+                  {/* PAGINATION BAR */}
+                  {totalPages > 1 && (
+                    <nav className="liquid-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl px-4 py-3 sm:px-5" aria-label="Blog Pagination">
+                      <div>
+                        {currentPage > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => changePage(currentPage - 1)}
+                            className="liquid-glass-thin liquid-pill inline-flex min-h-11 items-center gap-1 rounded-full px-4 font-display text-xs font-bold text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary cursor-pointer"
+                          >
+                            <ChevronLeft size={18} className="shrink-0" aria-hidden="true" />
+                            <span>{copy.newerPosts}</span>
+                          </button>
+                        ) : <div />}
+                      </div>
+                      <span className="liquid-glass-thin shrink-0 rounded-full px-3 py-1 text-sm tabular-nums text-ts-muted" aria-live="polite">{currentPage} / {totalPages}</span>
+                      <div className="text-right">
+                        {currentPage < totalPages ? (
+                          <button
+                            type="button"
+                            onClick={() => changePage(currentPage + 1)}
+                            className="liquid-glass-thin liquid-pill inline-flex min-h-11 items-center gap-1 rounded-full px-4 font-display text-xs font-bold text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary cursor-pointer"
+                          >
+                            <span>{copy.olderPosts}</span>
+                            <ChevronRight size={18} className="shrink-0" aria-hidden="true" />
+                          </button>
+                        ) : <div />}
+                      </div>
+                    </nav>
+                  )}
+                </>
+              )}
+            </div>
           </>
         ) : (
-          <div className="mx-auto max-w-5xl pt-10 sm:pt-14">
+          <div className="mx-auto max-w-5xl space-y-5">
             <Link
               to="/blog"
-              className="inline-flex min-h-11 items-center gap-2 rounded-full px-2 font-display text-xs font-bold text-ts-ink/55 transition hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+              className="liquid-btn inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-xs font-display font-bold text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
             >
               <ArrowLeft size={16} aria-hidden="true" />
               {copy.back}
             </Link>
 
             {!selectedPost ? (
-              <div className="flex min-h-72 items-center justify-center">
-                <Loader2 size={32} className="animate-spin text-ts-ink/45" aria-hidden="true" />
-              </div>
+              error ? (
+                <div role="alert" className="liquid-glass my-8 flex flex-wrap items-center justify-between gap-4 rounded-[28px] p-5 text-ts-ink">
+                  <p>{errorMessage}</p>
+                  {retryButton(true)}
+                </div>
+              ) : loadingIndicator
             ) : (
-              <motion.article
+              <m.article
                 initial={reduceMotion ? false : { opacity: 0, y: 22 }}
                 animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
                 transition={{ duration: 0.55, ease: 'easeOut' }}
-                className="space-y-10 pb-12"
+                className="liquid-glass-thick space-y-10 rounded-[28px] px-5 py-8 sm:rounded-[32px] sm:px-10 sm:py-12 lg:px-14 lg:py-14"
               >
-                <header className="mx-auto max-w-4xl pt-8 text-center">
-                  <p className="font-barlow text-[11px] font-bold tracking-[0.2em] text-ts-ink/45">
-                    {selectedPost.tags.length > 0 && `${selectedPost.tags.join(' · ')} · `}
-                    {formatMetaDate(selectedPost.createdAt, isZh)}
-                  </p>
-                  <h1 className="mt-5 font-display text-3xl font-bold leading-[1.16] tracking-tight text-ts-ink sm:text-5xl lg:text-[3.5rem]">{selectedPost.title}</h1>
-                  {selectedPost.summary && <p className="mx-auto mt-5 max-w-2xl text-base leading-7 text-ts-ink/58">{selectedPost.summary}</p>}
+                <header className="mx-auto max-w-4xl text-center">
+                  <div className="flex flex-wrap justify-center gap-2 font-barlow text-xs font-bold">
+                    {selectedPost.tags.map((tag) => (
+                      <span key={tag} className="liquid-glass-thin max-w-full break-words rounded-full px-3 py-1 text-ts-primary-ink">{tag}</span>
+                    ))}
+                    <span className="liquid-glass-thin rounded-full px-3 py-1 text-ts-muted">
+                      {formatMetaDate(selectedPost.createdAt, 'en')} · {articleReadTime}
+                    </span>
+                  </div>
+                  <h1 className="mt-5 font-editorial text-3xl font-medium leading-[1.16] tracking-tight text-ts-ink sm:text-5xl lg:text-[3.5rem]">{selectedPost.title}</h1>
+                  {selectedPost.summary && <p className="mx-auto mt-5 max-w-2xl text-base leading-7 text-ts-body">{selectedPost.summary}</p>}
                 </header>
 
-                {getFirstImageUrl(selectedPost.content) && (
-                  <div className="overflow-hidden rounded-[24px] border border-ts-ink/10 bg-ts-surface-elevated shadow-sm">
-                    <img src={getFirstImageUrl(selectedPost.content)!} alt="" className="max-h-[760px] w-full object-cover" />
+                {articleCover && (
+                  <div className="overflow-hidden rounded-[22px] border border-ts-hairline/70 shadow-md">
+                    <img src={articleCover} alt="" decoding="async" className="max-h-[760px] w-full object-cover" />
                   </div>
                 )}
 
                 <div
-                  className="blog-content prose mx-auto max-w-3xl text-[15px] leading-8 text-ts-ink/82 dark:prose-invert sm:text-base
+                  className="blog-content prose mx-auto max-w-3xl text-[15px] leading-8 text-ts-body dark:prose-invert sm:text-base
                     [&_h1]:mb-4 [&_h1]:mt-10 [&_h1]:text-3xl [&_h1]:font-bold [&_h1]:text-ts-ink
                     [&_h2]:mb-4 [&_h2]:mt-10 [&_h2]:text-2xl [&_h2]:font-bold [&_h2]:text-ts-ink
                     [&_h3]:mb-3 [&_h3]:mt-8 [&_h3]:text-xl [&_h3]:font-bold [&_h3]:text-ts-ink
                     [&_p]:mb-6 [&_ul]:mb-6 [&_ul]:list-disc [&_ul]:space-y-2 [&_ul]:pl-6
                     [&_ol]:mb-6 [&_ol]:list-decimal [&_ol]:space-y-2 [&_ol]:pl-6
-                    [&_blockquote]:my-7 [&_blockquote]:border-l-4 [&_blockquote]:border-ts-primary/55 [&_blockquote]:pl-5 [&_blockquote]:italic [&_blockquote]:text-ts-ink/60
-                    [&_pre]:my-7 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-neutral-100 [&_pre]:p-5 [&_pre]:font-sans [&_pre]:text-xs [&_pre]:text-neutral-800 dark:[&_pre]:bg-[#1C1C24] dark:[&_pre]:text-[#E3E3E6]
-                    [&_code]:rounded [&_code]:bg-neutral-100 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-sans [&_code]:text-[#c13838] dark:[&_code]:bg-[#1C1C24] dark:[&_code]:text-[#F9B6B6]
-                    [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit dark:[&_pre_code]:bg-transparent dark:[&_pre_code]:text-inherit"
-                  dangerouslySetInnerHTML={renderMarkdown(selectedPost.content)}
+                    [&_blockquote]:my-7 [&_blockquote]:border-l-4 [&_blockquote]:border-ts-primary/55 [&_blockquote]:pl-5 [&_blockquote]:italic [&_blockquote]:text-ts-body
+                    [&_pre]:my-7 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-neutral-100 [&_pre]:p-5 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:text-neutral-800 dark:[&_pre]:bg-[#1C1C24] dark:[&_pre]:text-[#E3E3E6]
+                    [&_code]:rounded [&_code]:bg-neutral-100 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[var(--ts-accent)] dark:[&_code]:bg-[#1C1C24] dark:[&_code]:text-[var(--ts-accent)]
+                    [&_a]:text-ts-primary-ink [&_a]:underline [&_a]:underline-offset-4 [&_a]:focus-visible:outline-none [&_a]:focus-visible:ring-2 [&_a]:focus-visible:ring-ts-primary [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit dark:[&_pre_code]:bg-transparent dark:[&_pre_code]:text-inherit"
+                  dangerouslySetInnerHTML={articleHtml}
                 />
 
-                {/* PREVIOUS / NEXT ARTICLE NAVIGATION */}
                 {(prevPost || nextPost) && (
-                  <div className="mx-auto max-w-3xl mt-16 border-t border-ts-ink/10 pt-10 flex items-center justify-between gap-6">
-                    <div className="flex-1 text-left">
-                      {prevPost ? (
-                        <Link
-                          to={`/blog/${prevPost.id}`}
-                          className="group inline-flex items-center gap-2 font-display text-sm font-medium uppercase tracking-[0.08em] text-ts-ink/75 transition hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-                          title={prevPost.title}
-                        >
-                          <ChevronLeft size={20} className="shrink-0 transition-transform group-hover:-translate-x-1" aria-hidden="true" />
-                          <span className="line-clamp-1">{prevPost.title}</span>
-                        </Link>
-                      ) : null}
-                    </div>
-                    <div className="flex-1 text-right">
-                      {nextPost ? (
-                        <Link
-                          to={`/blog/${nextPost.id}`}
-                          className="group inline-flex items-center justify-end gap-2 font-display text-sm font-medium uppercase tracking-[0.08em] text-ts-ink/75 transition hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-                          title={nextPost.title}
-                        >
-                          <span className="line-clamp-1">{nextPost.title}</span>
-                          <ChevronRight size={20} className="shrink-0 transition-transform group-hover:translate-x-1" aria-hidden="true" />
-                        </Link>
-                      ) : null}
-                    </div>
-                  </div>
+                  <nav aria-label="Adjacent articles" className="mx-auto grid max-w-3xl gap-3 sm:grid-cols-2">
+                    {[
+                      { post: prevPost, label: 'Previous', Icon: ChevronLeft },
+                      { post: nextPost, label: 'Next', Icon: ChevronRight },
+                    ].map(({ post, label, Icon }) => post && (
+                      <Link
+                        key={post.id}
+                        to={`/blog/${post.id}`}
+                        className={`liquid-card flex min-h-11 min-w-0 items-center gap-2 rounded-2xl p-4 text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary ${post === nextPost ? 'sm:col-start-2' : ''}`}
+                      >
+                        <Icon size={18} className="shrink-0" aria-hidden="true" />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-semibold text-ts-muted">{label}</span>
+                          <span className="line-clamp-2 text-sm font-bold">{post.title}</span>
+                        </span>
+                      </Link>
+                    ))}
+                  </nav>
                 )}
-              </motion.article>
+              </m.article>
             )}
           </div>
         )}
       </div>
 
       {/* FOOTER SECTION */}
-      <footer className="relative z-10 px-6 py-6 border-t border-ts-hairline/25 mt-auto">
-        <div className="mx-auto flex max-w-5xl flex-col items-center justify-between gap-4 sm:flex-row">
-          <div className="flex flex-col items-center gap-2 text-[12px] text-ts-muted sm:flex-row sm:gap-4">
-            <span>&copy; {new Date().getFullYear()} TemporalSync</span>
-            <span className="hidden opacity-30 sm:inline">|</span>
-            <a
-              href="https://beian.miit.gov.cn/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="transition-colors hover:text-ts-ink"
-            >
-              渝ICP备2026010591号-1
-            </a>
-            <span className="hidden opacity-30 sm:inline">|</span>
-            <a
-              href="https://beian.mps.gov.cn/#/query/webSearch?code=50010602505214"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 transition-colors hover:text-ts-ink"
-            >
-              <img
-                src="/assets/备案图标.png"
-                alt="公安备案图标"
-                className="h-4 w-4 object-contain"
-              />
-              <span>渝公网安备50010602505214号</span>
-            </a>
-          </div>
-          <div className="flex items-center gap-4">
-            <a
-              href="mailto:contact@temporalsync.online"
-              aria-label="Email"
-              className="text-ts-muted transition-colors hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-            >
-              <Mail size={16} />
-            </a>
-          </div>
-        </div>
-      </footer>
+      <SiteFooter />
     </div>
   );
 };

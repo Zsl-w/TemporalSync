@@ -68,7 +68,29 @@ export const MOCK_CONCEPTS: Concept[] = [
         chinese: '反向传播'
       }
     ]
-  }
+  },
+  {
+    id: 'transformer',
+    domain: 'AI · MACHINE LEARNING',
+    english: 'Transformer',
+    chinese: 'Transformer模型',
+    pronunciation: '/trænsˈfɔːrmər/',
+    conciseDefinition: 'Transformer 是一种以注意力机制为核心的神经网络架构。自注意力让每个词元根据上下文聚合其他可见词元的信息，形成与语境相关的表示。',
+    deepExplanation: [
+      '在自注意力层中，每个位置的表示被映射为查询（Q）、键（K）和值（V）。查询与各个键的点积经过缩放和 softmax，得到用于聚合各个值的权重。多头注意力在不同的投影空间中并行执行这一过程，再合并各头的输出。',
+      '原始 Transformer 使用位置编码提供词序信息，并将注意力层与逐位置前馈网络堆叠。它采用编码器—解码器结构：编码器处理输入序列，解码器通过交叉注意力读取编码器的输出，并通过因果掩码屏蔽未来词元。',
+      'BERT 使用编码器堆叠来学习双向上下文表示，GPT 类模型则使用带因果掩码的解码器式堆叠来预测下一个词元。训练时，可以在一次前向计算中并行处理已知目标序列中的多个位置；自回归生成时，仍需逐步生成新词元。',
+      '标准的全注意力需要计算词元对之间的分数，相关计算量随序列长度呈二次增长。这也是处理长文档时需要考虑的成本。',
+    ],
+    learningState: 'new',
+    relations: [
+      { id: 'self-attention', type: 'prerequisite', english: 'Self-Attention', chinese: '自注意力' },
+      { id: 'positional-encoding', type: 'prerequisite', english: 'Positional Encoding', chinese: '位置编码' },
+      { id: 'transformer', type: 'current', english: 'Transformer', chinese: 'Transformer模型' },
+      { id: 'bert', type: 'derived', english: 'BERT', chinese: '双向 Transformer 编码器表示' },
+      { id: 'gpt', type: 'derived', english: 'GPT', chinese: '生成式预训练 Transformer' },
+    ],
+  },
 ];
 
 export const RECENT_SEARCHES = [

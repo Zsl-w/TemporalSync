@@ -80,10 +80,10 @@ export function getAvatarUrl(source: string, link: string): string | undefined {
     const url = new URL(link);
     const pathOwner = url.pathname.split("/").filter(Boolean)[0];
     if ((url.hostname === "x.com" || url.hostname === "twitter.com") && pathOwner) {
-      return `https://unavatar.io/x/${pathOwner}?fallback=false`;
+      return `https://unavatar.io/x/${encodeURIComponent(pathOwner)}?fallback=false`;
     }
     if (url.hostname === "github.com" && pathOwner) {
-      return `https://unavatar.io/github/${pathOwner}?fallback=false`;
+      return `https://unavatar.io/github/${encodeURIComponent(pathOwner)}?fallback=false`;
     }
 
     const domain = url.hostname.replace(/^www\./, "");
