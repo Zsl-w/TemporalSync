@@ -18,6 +18,7 @@ const WeChatConverter = lazy(() => import('./pages/WeChatConverter').then(m => (
 const Md2Red = lazy(() => import('./pages/Md2Red').then(m => ({ default: m.Md2Red })));
 const Lexora = lazy(() => import('./pages/Lexora').then(m => ({ default: m.Lexora })));
 const LexoraExperience = lazy(() => import('./pages/Lexora/AppExperience').then(m => ({ default: m.LexoraExperience })));
+const PaperReader = lazy(() => import('./pages/PaperReader').then(m => ({ default: m.PaperReader })));
 const NotFound = lazy(() => import('./pages/NotFound').then(m => ({ default: m.NotFound })));
 
 const LoadingFallback = () => (
@@ -43,6 +44,7 @@ const routeMetadata: Record<string, readonly [string, string]> = {
   '/md2red': ['Xiaohongshu Card Formatter · TemporalSync', 'Turn Markdown into cards for Xiaohongshu.'],
   '/lexora': ['Lexora · Contextual Term Explanations', 'Understand professional terms in context.'],
   '/lexora/app': ['Lexora Concept Hub · TemporalSync', 'Look up concepts, explore their relationships, and ask an AI tutor.'],
+  '/reader': ['Paper Reader · TemporalSync', 'Read academic PDFs with bilingual translation, AI guide, mind map, highlights, and BibTeX export.'],
   '*': ['Page Not Found · TemporalSync', 'The requested TemporalSync page could not be found.'],
 };
 
@@ -100,6 +102,7 @@ const AppContent = () => {
               <Route path="/md2red" element={<Md2Red />} />
               <Route path="/lexora" element={<Lexora />} />
               <Route path="/lexora/app" element={<LexoraExperience />} />
+              <Route path="/reader" element={<PaperReader />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>

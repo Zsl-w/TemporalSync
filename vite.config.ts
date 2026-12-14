@@ -23,6 +23,9 @@ export default defineConfig({
           if (/\/node_modules\/(?:marked|dompurify)\//.test(id) || /\/src\/lib\/markdown\.ts$/.test(id)) {
             return 'vendor-markdown';
           }
+          if (/\/node_modules\/pdfjs-dist\//.test(id)) {
+            return 'vendor-pdf';
+          }
         },
       },
     },

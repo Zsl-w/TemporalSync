@@ -1,0 +1,444 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createApiHandler } from '../shared/api-handler';
+import {
+  formatBibTeX,
+  formatCitation,
+  isAllowedPdfUrl,
+  parseGlossaryJson,
+  parseGuideJson,
+  parseMindMapJson,
+  parsePaperIdentifier,
+  parseReaderAiInput,
+  stitchSelectedText,
+} from '../shared/reader-validation';
+import {
+  clusterViewportSpansToBlocks,
+  findReferencesStart,
+  getTranslatableBlocksForPage,
+  type ViewportSpan,
+} from '../src/lib/pdfLayout';
+import { buildBlockBatches, runConcurrentTranslationQueue } from '../src/lib/translationQueue';
+
+test('parsePaperIdentifier accepts arXiv IDs, DOIs, and canonical URLs while rejecting unsafe inputs', () => {
+  assert.deepEqual(parsePaperIdentifier('1706.03762'), { kind: 'arxiv', id: '1706.03762' });
+  assert.deepEqual(parsePaperIdentifier('https://arxiv.org/pdf/1706.03762v7.pdf'), { kind: 'arxiv', id: '1706.03762v7' });
+  assert.deepEqual(parsePaperIdentifier('doi:10.1371/journal.pone.0271845'), { kind: 'doi', id: '10.1371/journal.pone.0271845' });
+  assert.deepEqual(parsePaperIdentifier('https://doi.org/10.1371/journal.pone.0271845'), { kind: 'doi', id: '10.1371/journal.pone.0271845' });
+
+  assert.throws(() => parsePaperIdentifier('http://127.0.0.1:8080/secret.pdf'));
+  assert.throws(() => parsePaperIdentifier('not a valid id'));
+});
+
+test('isAllowedPdfUrl enforces HTTPS and strict open-access academic host allowlist', () => {
+  assert.equal(isAllowedPdfUrl('https://arxiv.org/pdf/1706.03762.pdf'), true);
+  assert.equal(isAllowedPdfUrl('https://journals.plos.org/plosone/article/file?id=10.1371/journal.pone.0271845&type=printable'), true);
+  assert.equal(isAllowedPdfUrl('http://arxiv.org/pdf/1706.03762.pdf'), false);
+  assert.equal(isAllowedPdfUrl('https://169.254.169.254/latest/meta-data'), false);
+  assert.equal(isAllowedPdfUrl('https://user:pass@arxiv.org/pdf/1706.03762.pdf'), false);
+  assert.equal(isAllowedPdfUrl('https://evil.example.com/paper.pdf'), false);
+});
+
+test('stitchSelectedText merges hyphenated PDF line wraps and preserves paragraphs', () => {
+  const raw = 'Self-attention mech-\nanisms compute representations\nacross tokens.\n\nSecond paragraph\nstarts here.';
+  assert.equal(
+    stitchSelectedText(raw),
+    'Self-attention mechanisms compute representations across tokens.\n\nSecond paragraph starts here.',
+  );
+});
+
+test('parseReaderAiInput, parseGuideJson, parseMindMapJson, and citation formatters validate outputs', () => {
+  const input = parseReaderAiInput({
+    mode: 'chat',
+    paperTitle: 'Attention Is All You Need',
+    question: 'What is scaled dot-product attention?',
+    excerpt: '[Page 1]\nAttention...',
+  });
+  assert.equal(input.mode, 'chat');
+  assert.throws(() => parseReaderAiInput({ mode: 'unknown' }));
+
+  const longPara = 'A'.repeat(2_500);
+  const translateInput = parseReaderAiInput({
+    mode: 'translate',
+    paperTitle: 'Long Paper',
+    paragraphs: [longPara],
+  });
+  assert.equal(translateInput.paragraphs[0].length, 2_500);
+
+  const guide = parseGuideJson('```json\n{"title":"Transformer","oneLiner":"Introduces self-attention.","sections":[{"key":"m","title":"Method","summary":"Uses multi-head attention.","bullets":["Scaled dot product"],"pages":[3,4]}],"keyConcepts":[{"term":"Attention","explanation":"Weighted sum","page":3}]}\n```');
+  assert.equal(guide.sections[0].pages[0], 3);
+
+  const tree = parseMindMapJson('{"id":"root","label":"Attention","page":1,"children":[{"id":"c1","label":"Encoder","page":2}]}');
+  assert.equal(tree.children?.[0].label, 'Encoder');
+
+  const bib = formatBibTeX({ title: 'Attention Is All You Need', authors: ['Ashish Vaswani'], year: 2017, arxivId: '1706.03762' });
+  assert.match(bib, /@misc\{vaswani2017attention,/);
+  assert.match(formatCitation({ title: 'Attention Is All You Need', authors: ['Ashish Vaswani'], year: 2017, arxivId: '1706.03762' }, 'apa'), /Ashish Vaswani \(2017\)/);
+});
+
+test('reader API routes enforce validation, PDF allowlist, origin checks, rate limits, and upstream error handling', async () => {
+  const handler = createApiHandler({
+    lexoraRateLimit: { maxRequests: 1, windowMs: 60_000 },
+    fetcher: async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://export.arxiv.org/api/query')) {
+        return new Response(
+          '<feed><entry><title>Attention Is All You Need</title><published>2017-06-12T00:00:00Z</published><author><name>Ashish Vaswani</name></author><summary>We propose the Transformer.</summary></entry></feed>',
+          { status: 200, headers: { 'Content-Type': 'application/xml' } },
+        );
+      }
+      if (url === 'https://arxiv.org/pdf/1706.03762.pdf') {
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x35]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf' },
+        });
+      }
+      if (url === 'https://api.deepseek.com/chat/completions') {
+        return Response.json({
+          choices: [{ message: { content: 'Self-attention links all positions [p.3].' } }],
+        });
+      }
+      return new Response('unexpected', { status: 502 });
+    },
+  });
+
+  const resolveOk = await handler(new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762'));
+  assert.equal(resolveOk.status, 200);
+  const resolved = (await resolveOk.json()) as { title: string; pdfUrl: string };
+  assert.equal(resolved.title, 'Attention Is All You Need');
+  assert.equal(resolved.pdfUrl, 'https://arxiv.org/pdf/1706.03762.pdf');
+
+  const resolveBad = await handler(new Request('https://temporalsync.online/api/reader/resolve?q=bad'));
+  assert.equal(resolveBad.status, 400);
+
+  const pdfBlocked = await handler(new Request('https://temporalsync.online/api/reader/pdf?url=https://127.0.0.1/test.pdf'));
+  assert.equal(pdfBlocked.status, 400);
+
+  const pdfOk = await handler(new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`));
+  assert.equal(pdfOk.status, 200);
+  assert.equal(pdfOk.headers.get('Content-Type'), 'application/pdf');
+
+  const forbiddenOrigin = await handler(new Request('https://temporalsync.online/api/reader/ai', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'chat', paperTitle: 'Test', question: 'Hi' }),
+  }));
+  assert.equal(forbiddenOrigin.status, 403);
+
+  const aiOk = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat', paperTitle: 'Attention', question: 'Summarize' }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+    { clientIp: '10.0.0.1' },
+  );
+  assert.equal(aiOk.status, 200);
+  assert.deepEqual(await aiOk.json(), { answer: 'Self-attention links all positions [p.3].' });
+
+  const aiRateLimited = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat', paperTitle: 'Attention', question: 'Again' }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+    { clientIp: '10.0.0.1' },
+  );
+  assert.equal(aiRateLimited.status, 429);
+});
+
+test('clusterViewportSpansToBlocks separates narrow-gutter 2-column academic pages without cross-column merging', () => {
+  const spans: ViewportSpan[] = [];
+  // Header above columns
+  spans.push({ str: 'A.D. Corlatescu et al.', left: 40, right: 150, top: 30, bottom: 40, fontHeight: 8 });
+  // Simulate 14 rows in a 2-column layout with only a 12px gutter (x: 280..292) on a 595x842 page
+  for (let row = 0; row < 14; row++) {
+    const top = 110 + row * 12;
+    const bottom = top + 9;
+    spans.push({
+      str: `Left column prose sentence line ${row + 1} discussing choroid plexus.`,
+      left: 40,
+      right: 280,
+      top,
+      bottom,
+      fontHeight: 8,
+    });
+    spans.push({
+      str: `Right column prose sentence line ${row + 1} describing MRI biomarkers.`,
+      left: 292,
+      right: 540,
+      top,
+      bottom,
+      fontHeight: 8,
+    });
+  }
+
+  const blocks = clusterViewportSpansToBlocks(spans, 595, 842, 4);
+  const leftBlocks = blocks.filter((b) => b.text.includes('Left column'));
+  const rightBlocks = blocks.filter((b) => b.text.includes('Right column'));
+
+  assert.equal(leftBlocks.length >= 1, true);
+  assert.equal(rightBlocks.length >= 1, true);
+  assert.equal(blocks.some((b) => b.text.includes('Left column') && b.text.includes('Right column')), false);
+
+  for (const b of leftBlocks) assert.equal(b.rect.x + b.rect.w <= 0.5, true);
+  for (const b of rightBlocks) assert.equal(b.rect.x >= 0.48, true);
+
+  // Reading order visits left column before right column
+  assert.equal(leftBlocks[leftBlocks.length - 1].index < rightBlocks[0].index, true);
+});
+
+test('findReferencesStart and getTranslatableBlocksForPage skip References and subsequent pages', () => {
+  const mkBlock = (pageNumber: number, index: number, text: string) => ({
+    id: `p${pageNumber}-b${index}`,
+    pageNumber,
+    index,
+    text,
+    rect: { x: 0.1, y: 0.1 * (index + 1), w: 0.8, h: 0.08 },
+    fontSize: 0.012,
+  });
+
+  const pages = [
+    { pageNumber: 1, text: 'Intro', paragraphs: ['Intro'], blocks: [mkBlock(1, 0, '1. Introduction')] },
+    { pageNumber: 2, text: 'Discussion', paragraphs: ['Discussion'], blocks: [mkBlock(2, 0, '5. Discussion')] },
+    {
+      pageNumber: 3,
+      text: 'Data availability\nReferences\n[1] Doe 2024',
+      paragraphs: ['Data availability', 'References', '[1] Doe 2024'],
+      blocks: [
+        mkBlock(3, 0, 'Data availability statement.'),
+        mkBlock(3, 1, 'References'),
+        mkBlock(3, 2, '[1] Doe et al. 2024.'),
+      ],
+    },
+    { pageNumber: 4, text: '[2] Smith 2025', paragraphs: ['[2] Smith 2025'], blocks: [mkBlock(4, 0, '[2] Smith et al. 2025.')] },
+  ];
+
+  const refStart = findReferencesStart(pages, []);
+  assert.deepEqual(refStart, { pageNumber: 3, blockIndex: 1 });
+  assert.equal(getTranslatableBlocksForPage(pages, [], 2).length, 1);
+  assert.deepEqual(
+    getTranslatableBlocksForPage(pages, [], 3).map((b) => b.text),
+    ['Data availability statement.'],
+  );
+  assert.equal(getTranslatableBlocksForPage(pages, [], 4).length, 0);
+
+  // Also matches inline "References [1] ..." when merged with the first citation
+  const inlinePages = [
+    { pageNumber: 1, text: 'Intro', paragraphs: ['Intro'], blocks: [mkBlock(1, 0, '1. Introduction')] },
+    {
+      pageNumber: 2,
+      text: 'Conclusion',
+      paragraphs: ['Conclusion', 'References [1] Ba et al.'],
+      blocks: [mkBlock(2, 0, 'Conclusion paragraph.'), mkBlock(2, 1, 'References [1] Jimmy Lei Ba et al.')],
+    },
+    { pageNumber: 3, text: '[2] Vaswani', paragraphs: ['[2] Vaswani'], blocks: [mkBlock(3, 0, '[2] Vaswani et al.')] },
+  ];
+  assert.deepEqual(findReferencesStart(inlinePages, []), { pageNumber: 2, blockIndex: 1 });
+  assert.equal(getTranslatableBlocksForPage(inlinePages, [], 3).length, 0);
+
+  // Keeps standalone 1-word "References" heading in clusterViewportSpansToBlocks
+  const headingBlocks = clusterViewportSpansToBlocks([
+    { str: 'This is a normal conclusion paragraph with enough characters to keep.', left: 40, right: 400, top: 80, bottom: 92, fontHeight: 9 },
+    { str: 'References', left: 40, right: 95, top: 120, bottom: 132, fontHeight: 11 },
+    { str: '[1] Vaswani et al. Attention Is All You Need. 2017.', left: 40, right: 360, top: 148, bottom: 160, fontHeight: 9 },
+  ], 595, 842, 10);
+  assert.equal(headingBlocks.some((b) => b.text === 'References'), true);
+});
+
+test('clusterViewportSpansToBlocks merges short last line into full-width block and keeps top-to-bottom order above 2-col body', () => {
+  const spans: ViewportSpan[] = [
+    { str: 'Glossary', left: 40, right: 95, top: 40, bottom: 52, fontHeight: 11 },
+    { str: 'BPF = brain parenchymal fraction; CDP = confirmed disability progression; CONT = control network;', left: 40, right: 540, top: 62, bottom: 72, fontHeight: 8.5 },
+    { str: 'EDSS = Expanded Disability Status Scale; FLAIR = fluid-attenuated inversion recovery; GM = gray matter;', left: 40, right: 540, top: 74, bottom: 84, fontHeight: 8.5 },
+    { str: 'WM = white matter.', left: 40, right: 130, top: 86, bottom: 96, fontHeight: 8.5 },
+    { str: 'Discussion', left: 40, right: 110, top: 120, bottom: 132, fontHeight: 11 },
+    { str: 'Structural disconnection and morphometric similarity networks are sensitive to MS-related brain damage.', left: 40, right: 540, top: 142, bottom: 152, fontHeight: 8.5 },
+    { str: 'They explain disease-related clinical disability and predict long-term evolution independently.', left: 40, right: 490, top: 154, bottom: 164, fontHeight: 8.5 },
+  ];
+  // 2-column body below y=220
+  for (let row = 0; row < 12; row++) {
+    const top = 220 + row * 12;
+    spans.push({ str: `Left intro line ${row + 1} describing multiple sclerosis.`, left: 40, right: 280, top, bottom: top + 9, fontHeight: 8.5 });
+    spans.push({ str: `Right col line ${row + 1} describing disconnection metrics.`, left: 300, right: 540, top, bottom: top + 9, fontHeight: 8.5 });
+  }
+
+  const blocks = clusterViewportSpansToBlocks(spans, 595, 842, 2);
+  const glossaryBody = blocks.find((b) => b.text.includes('BPF ='));
+  assert.ok(glossaryBody);
+  assert.equal(glossaryBody.text.includes('WM = white matter.'), true);
+  assert.equal(blocks.some((b) => b.text.trim() === 'WM = white matter.'), false);
+
+  const discIdx = blocks.findIndex((b) => b.text.includes('Structural disconnection'));
+  const introIdx = blocks.findIndex((b) => b.text.includes('Left intro line'));
+  assert.equal(discIdx >= 0 && introIdx > discIdx, true);
+});
+
+test('keyed /api/reader/ai translate retries missing block IDs once and returns exact ID mapping', async () => {
+  let calls = 0;
+  const handler = createApiHandler({
+    fetcher: async (input) => {
+      if (String(input) === 'https://api.deepseek.com/chat/completions') {
+        calls++;
+        if (calls === 1) {
+          return Response.json({
+            choices: [{ message: { content: JSON.stringify({ translations: { 'p2-b0': '术语表' } }) } }],
+          });
+        }
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ translations: { 'p2-b1': '讨论' } }) } }],
+        });
+      }
+      return new Response('unexpected', { status: 502 });
+    },
+  });
+
+  const res = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'translate',
+        paperTitle: 'Test Paper',
+        items: [
+          { id: 'p2-b0', text: 'Glossary' },
+          { id: 'p2-b1', text: 'Discussion' },
+        ],
+      }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+    { clientIp: '10.0.0.2' },
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+  const data = (await res.json()) as { translationsById: Record<string, string>; translations: string[] };
+  assert.deepEqual(data.translationsById, { 'p2-b0': '术语表', 'p2-b1': '讨论' });
+  assert.deepEqual(data.translations, ['术语表', '讨论']);
+});
+
+test('assigns semantic block roles and filters skip strips from translatable blocks', () => {
+  const spans: ViewportSpan[] = [
+    { str: 'Autoimmunity Reviews 25 (2026) 104001', left: 180, right: 380, top: 20, bottom: 28, fontHeight: 7 },
+    { str: 'Imaging the hidden player: Choroid plexus enlargement', left: 40, right: 480, top: 120, bottom: 138, fontHeight: 16 },
+    { str: 'Abstract', left: 40, right: 95, top: 170, bottom: 182, fontHeight: 11 },
+    { str: 'The choroid plexus is a key regulator of cerebrospinal fluid production in multiple sclerosis.', left: 40, right: 520, top: 190, bottom: 202, fontHeight: 9 },
+    { str: 'Fig. 1. Representative MRI segmentation of the choroid plexus.', left: 40, right: 420, top: 420, bottom: 432, fontHeight: 8.5 },
+    { str: 'https://doi.org/10.1016/j.autrev.2026.104001', left: 40, right: 260, top: 805, bottom: 814, fontHeight: 7 },
+  ];
+  const blocks = clusterViewportSpansToBlocks(spans, 595, 842, 1);
+  assert.equal(blocks.find((b) => b.text.includes('Autoimmunity Reviews'))?.role, 'skip');
+  assert.equal(blocks.find((b) => b.text.includes('doi.org'))?.role, 'skip');
+  assert.equal(blocks.find((b) => b.text.includes('Imaging the hidden player'))?.role, 'title');
+  assert.equal(blocks.find((b) => b.text.includes('key regulator'))?.role, 'abstract');
+  assert.equal(blocks.find((b) => b.text.startsWith('Fig. 1.'))?.role, 'caption');
+
+  const translatable = getTranslatableBlocksForPage([{ pageNumber: 1, text: '', paragraphs: [], blocks }], [], 1);
+  assert.equal(translatable.some((b) => b.role === 'skip'), false);
+  assert.equal(translatable.some((b) => b.role === 'title'), true);
+});
+
+test('parseGlossaryJson and glossary API mode extract and inject domain terminology', async () => {
+  const glossary = parseGlossaryJson('```json\n{"domain":"Neuroimaging","terms":[{"en":"choroid plexus","zh":"脉络丛","acronym":"CP"}]}\n```');
+  assert.equal(glossary.domain, 'Neuroimaging');
+  assert.equal(glossary.terms[0].zh, '脉络丛');
+
+  let capturedSystem = '';
+  let capturedUser = '';
+  const handler = createApiHandler({
+    fetcher: async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] };
+      capturedSystem = parsed.messages[0].content;
+      capturedUser = parsed.messages[1].content;
+      if (capturedSystem.includes('terminology specialist')) {
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify(glossary) } }],
+        });
+      }
+      return Response.json({
+        choices: [{ message: { content: JSON.stringify({ translations: { 'p1-b0': '脉络丛在神经炎症中起关键作用。' } }) } }],
+      });
+    },
+  });
+
+  const glossRes = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'glossary', paperTitle: 'CP in MS', excerpt: 'Choroid plexus (CP) regulates CSF.' }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+    { clientIp: '10.0.0.3' },
+  );
+  assert.equal(glossRes.status, 200);
+
+  const transRes = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'translate',
+        paperTitle: 'CP in MS',
+        domain: glossary.domain,
+        glossary: glossary.terms,
+        items: [{ id: 'p1-b0', text: 'Choroid plexus plays a key role.' }],
+      }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+    { clientIp: '10.0.0.3' },
+  );
+  assert.equal(transRes.status, 200);
+  assert.match(capturedUser, /<terminology domain="Neuroimaging">/);
+});
+
+test('runConcurrentTranslationQueue prioritizes viewport page first and runs batches concurrently', async () => {
+  const blocks = [1, 2, 3].map((p) => ({
+    id: `p${p}-b0`,
+    pageNumber: p,
+    index: 0,
+    text: `Page ${p} body paragraph.`,
+    rect: { x: 0.1, y: 0.1, w: 0.8, h: 0.1 },
+    fontSize: 0.012,
+  }));
+  const tasks = blocks.flatMap((b) => buildBlockBatches([b], 5, 5_500).map((items) => ({ pageNumber: b.pageNumber, items })));
+  const order: number[] = [];
+
+  await runConcurrentTranslationQueue({
+    tasks,
+    concurrency: 1,
+    getPriorityPage: () => 2,
+    isCancelled: () => false,
+    translateBatch: async (task) => {
+      order.push(task.pageNumber);
+      return { [task.items[0].id]: `第${task.pageNumber}页` };
+    },
+    onBatchDone: () => {},
+  });
+
+  // With priority page = 2, page 2 runs first, then page 3 (focus + 1), then page 1
+  assert.deepEqual(order, [2, 3, 1]);
+});
+
+test('fallbackGutterRatio separates 2-column prose below a full-width table and skips numeric table cells', () => {
+  const spans: ViewportSpan[] = [
+    { str: 'Table 1. Baseline demographic and MRI characteristics of participants.', left: 40, right: 420, top: 60, bottom: 72, fontHeight: 8.5 },
+    // Wide table rows crossing x=297 (midpoint) so single-page gutter detection returns null
+    { str: 'Characteristic      pwMS (n = 461)        HC (n = 55)         p-value', left: 45, right: 540, top: 90, bottom: 100, fontHeight: 7.5 },
+    { str: '461 (37.2 ± 10.6)   55 (35.1 ± 9.8)       p < 0.001', left: 180, right: 530, top: 110, bottom: 120, fontHeight: 7.5 },
+    { str: '12.4 ± 2.8          1.9 ± 2.0             0.004', left: 180, right: 530, top: 125, bottom: 135, fontHeight: 7.5 },
+  ];
+  // Only 4 rows of 2-column prose at bottom (< 16 body spans)
+  for (let row = 0; row < 4; row++) {
+    const top = 620 + row * 12;
+    spans.push({ str: `Bottom left column prose line ${row + 1} after table.`, left: 40, right: 280, top, bottom: top + 9, fontHeight: 8.5 });
+    spans.push({ str: `Bottom right column prose line ${row + 1} after table.`, left: 310, right: 540, top, bottom: top + 9, fontHeight: 8.5 });
+  }
+
+  const blocks = clusterViewportSpansToBlocks(spans, 595, 842, 5, 0.5);
+  assert.equal(blocks.some((b) => b.text.includes('Bottom left column') && b.text.includes('Bottom right column')), false);
+  assert.equal(blocks.some((b) => b.text.includes('Bottom left column')), true);
+  assert.equal(blocks.some((b) => b.text.includes('Bottom right column')), true);
+  assert.equal(blocks.find((b) => b.text.includes('37.2 ± 10.6'))?.role, 'skip');
+  assert.equal(blocks.find((b) => b.text.startsWith('Table 1.'))?.role, 'caption');
+});

@@ -82,6 +82,7 @@ export const Navbar = () => {
     { to: '/', label: 'Home' },
     { to: '/blog', label: 'Blog', sectionActive: blogActive },
     { to: '/hot', label: 'Feed' },
+    { to: '/reader', label: 'Reader' },
   ];
   const toolLinks = [
     { to: '/lexora', label: 'Lexora Term Explanations' },
