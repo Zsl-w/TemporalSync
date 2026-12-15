@@ -73,6 +73,18 @@ const AppContent = () => {
       document.head.appendChild(meta);
     }
     meta.content = description;
+
+    let robots = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
+    if (route === '/reader') {
+      if (!robots) {
+        robots = document.createElement('meta');
+        robots.name = 'robots';
+        document.head.appendChild(robots);
+      }
+      robots.content = 'noindex, nofollow';
+    } else if (robots) {
+      robots.remove();
+    }
   }, [location.pathname]);
 
   return (

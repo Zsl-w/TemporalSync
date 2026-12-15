@@ -1,3 +1,4 @@
+import { ReaderUnauthorizedError, setReaderUnlockHint } from '../lib/readerAuth';
 import type {
   GlossaryTerm,
   MindMapNode,
@@ -16,11 +17,16 @@ async function readJsonError(response: Response, fallback: string): Promise<neve
   } catch {
     // Keep fallback error message.
   }
+  if (response.status === 401) {
+    setReaderUnlockHint(false);
+    throw new ReaderUnauthorizedError(message);
+  }
   throw new Error(message);
 }
 
 export async function resolvePaper(query: string): Promise<ResolvedPaperMetadata> {
   const response = await fetch(`/api/reader/resolve?q=${encodeURIComponent(query)}`, {
+    credentials: 'same-origin',
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) return readJsonError(response, 'Failed to resolve paper identifier');
@@ -29,6 +35,7 @@ export async function resolvePaper(query: string): Promise<ResolvedPaperMetadata
 
 export async function fetchRemotePdf(pdfUrl: string): Promise<Blob> {
   const response = await fetch(`/api/reader/pdf?url=${encodeURIComponent(pdfUrl)}`, {
+    credentials: 'same-origin',
     signal: AbortSignal.timeout(25_000),
   });
   if (!response.ok) return readJsonError(response, 'Unable to download open-access PDF');
@@ -49,6 +56,7 @@ async function callReaderAi<T>(body: {
 }): Promise<T> {
   const response = await fetch('/api/reader/ai', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(40_000),

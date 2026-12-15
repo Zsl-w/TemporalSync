@@ -35,12 +35,19 @@ import {
   requestSingleTranslation,
   resolvePaper,
 } from '../../services/readerService';
+import {
+  fetchReaderAuthStatus,
+  hasReaderUnlockHint,
+  lockReader,
+  subscribeReaderAuthChange,
+} from '../../lib/readerAuth';
 import { BilingualView } from './components/BilingualView';
 import { CitationModal } from './components/CitationModal';
 import { GlossaryModal } from './components/GlossaryModal';
 import { LeftDrawer } from './components/LeftDrawer';
 import { PaperLibrary } from './components/PaperLibrary';
 import { PdfViewport } from './components/PdfViewport';
+import { ReaderLockScreen } from './components/ReaderLockScreen';
 import { ReaderToolbar } from './components/ReaderToolbar';
 import { RightAssistantPanel } from './components/RightAssistantPanel';
 import type {
@@ -60,7 +67,7 @@ import type {
 
 const MAX_LOCAL_PDF_BYTES = 50 * 1024 * 1024;
 
-export const PaperReader: React.FC = () => {
+const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const workbenchRef = useRef<HTMLDivElement>(null);
 
@@ -727,6 +734,7 @@ export const PaperReader: React.FC = () => {
           onOpenPaper={openStoredPaper}
           onCitePaper={(paper) => setCitationTarget(paper)}
           onDeletePaper={handleDeletePaper}
+          onLock={onLock}
         />
       ) : (
         <div
@@ -898,4 +906,61 @@ export const PaperReader: React.FC = () => {
       />
     </>
   );
+};
+
+export const PaperReader: React.FC = () => {
+  const [authStatus, setAuthStatus] = useState<'checking' | 'locked' | 'authenticated'>('checking');
+  const [configured, setConfigured] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    const verify = async () => {
+      try {
+        const status = await fetchReaderAuthStatus();
+        if (cancelled) return;
+        setConfigured(status.configured);
+        setAuthStatus(status.authenticated ? 'authenticated' : 'locked');
+      } catch {
+        if (!cancelled) setAuthStatus('locked');
+      }
+    };
+    void verify();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeReaderAuthChange(() => {
+      if (!hasReaderUnlockHint()) {
+        setAuthStatus((prev) => (prev === 'authenticated' ? 'locked' : prev));
+      }
+    });
+  }, []);
+
+  const handleLock = useCallback(() => {
+    void lockReader().finally(() => setAuthStatus('locked'));
+  }, []);
+
+  if (authStatus === 'checking') {
+    return (
+      <div className="flex flex-1 items-center justify-center p-12">
+        <div role="status" className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm text-ts-body">
+          <Loader2 aria-hidden="true" size={17} className="animate-spin text-ts-primary-ink" />
+          Checking access…
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === 'locked') {
+    return (
+      <ReaderLockScreen
+        configured={configured}
+        onUnlocked={() => setAuthStatus('authenticated')}
+      />
+    );
+  }
+
+  return <PaperReaderWorkspace onLock={handleLock} />;
 };

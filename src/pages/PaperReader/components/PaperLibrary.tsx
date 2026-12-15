@@ -6,6 +6,7 @@ import {
   FileUp,
   Globe2,
   Loader2,
+  Lock,
   Quote,
   Sparkles,
   Trash2,
@@ -21,6 +22,7 @@ interface PaperLibraryProps {
   onOpenPaper: (paper: StoredPaper) => void;
   onCitePaper: (paper: StoredPaper) => void;
   onDeletePaper: (id: string) => void;
+  onLock?: () => void;
 }
 
 function formatRelativeDate(iso: string): string {
@@ -38,6 +40,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
   onOpenPaper,
   onCitePaper,
   onDeletePaper,
+  onLock,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [identifier, setIdentifier] = useState('');
@@ -62,13 +65,28 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
   return (
     <div className="immersive-section pb-14 text-left">
       <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
-        <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
-          <BookOpen size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
-          <span>Paper Reader</span>
-        </h1>
-        <p className="mt-1.5 text-sm text-ts-muted sm:text-base">
-          Read academic PDFs with bilingual translation, AI guide, mind map, highlights, and offline IndexedDB storage.
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
+              <BookOpen size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
+              <span>Paper Reader</span>
+            </h1>
+            <p className="mt-1.5 text-sm text-ts-muted sm:text-base">
+              Read academic PDFs with bilingual translation, AI guide, mind map, highlights, and offline IndexedDB storage.
+            </p>
+          </div>
+          {onLock && (
+            <button
+              type="button"
+              onClick={onLock}
+              className="liquid-btn inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-ts-body hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+              title="Lock Paper Reader"
+            >
+              <Lock size={14} aria-hidden="true" />
+              <span>Lock</span>
+            </button>
+          )}
+        </div>
       </header>
 
       <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12" aria-label="Import literature">

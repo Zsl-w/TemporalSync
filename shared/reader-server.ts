@@ -208,7 +208,7 @@ export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Pr
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
-      'Cache-Control': 'public, s-maxage=3600, max-age=600',
+      'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff',
     },
   });

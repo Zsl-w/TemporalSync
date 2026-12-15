@@ -76,6 +76,27 @@ test('parseReaderAiInput, parseGuideJson, parseMindMapJson, and citation formatt
   assert.match(formatCitation({ title: 'Attention Is All You Need', authors: ['Ashish Vaswani'], year: 2017, arxivId: '1706.03762' }, 'apa'), /Ashish Vaswani \(2017\)/);
 });
 
+const TEST_PASSCODE = 'test-reader-passcode-2026';
+
+async function unlockCookie(
+  handler: ReturnType<typeof createApiHandler>,
+  passcode = TEST_PASSCODE,
+  clientIp = '10.0.0.99',
+): Promise<string> {
+  const res = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode }),
+    }),
+    { READER_ACCESS_PASSCODE: passcode },
+    { clientIp },
+  );
+  assert.equal(res.status, 200);
+  const setCookie = res.headers.get('Set-Cookie') || '';
+  return setCookie.split(';')[0];
+}
+
 test('reader API routes enforce validation, PDF allowlist, origin checks, rate limits, and upstream error handling', async () => {
   const handler = createApiHandler({
     lexoraRateLimit: { maxRequests: 1, windowMs: 60_000 },
@@ -102,36 +123,58 @@ test('reader API routes enforce validation, PDF allowlist, origin checks, rate l
     },
   });
 
-  const resolveOk = await handler(new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762'));
+  const cookie = await unlockCookie(handler);
+  const readerEnv = { DEEPSEEK_API_KEY: 'test-key', READER_ACCESS_PASSCODE: TEST_PASSCODE };
+
+  const resolveOk = await handler(
+    new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762', { headers: { Cookie: cookie } }),
+    readerEnv,
+  );
   assert.equal(resolveOk.status, 200);
+  assert.equal(resolveOk.headers.get('Cache-Control'), 'private, no-store');
   const resolved = (await resolveOk.json()) as { title: string; pdfUrl: string };
   assert.equal(resolved.title, 'Attention Is All You Need');
   assert.equal(resolved.pdfUrl, 'https://arxiv.org/pdf/1706.03762.pdf');
 
-  const resolveBad = await handler(new Request('https://temporalsync.online/api/reader/resolve?q=bad'));
+  const resolveBad = await handler(
+    new Request('https://temporalsync.online/api/reader/resolve?q=bad', { headers: { Cookie: cookie } }),
+    readerEnv,
+  );
   assert.equal(resolveBad.status, 400);
 
-  const pdfBlocked = await handler(new Request('https://temporalsync.online/api/reader/pdf?url=https://127.0.0.1/test.pdf'));
+  const pdfBlocked = await handler(
+    new Request('https://temporalsync.online/api/reader/pdf?url=https://127.0.0.1/test.pdf', { headers: { Cookie: cookie } }),
+    readerEnv,
+  );
   assert.equal(pdfBlocked.status, 400);
 
-  const pdfOk = await handler(new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`));
+  const pdfOk = await handler(
+    new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`, {
+      headers: { Cookie: cookie },
+    }),
+    readerEnv,
+  );
   assert.equal(pdfOk.status, 200);
   assert.equal(pdfOk.headers.get('Content-Type'), 'application/pdf');
+  assert.equal(pdfOk.headers.get('Cache-Control'), 'private, no-store');
 
-  const forbiddenOrigin = await handler(new Request('https://temporalsync.online/api/reader/ai', {
-    method: 'POST',
-    headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'chat', paperTitle: 'Test', question: 'Hi' }),
-  }));
+  const forbiddenOrigin = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ mode: 'chat', paperTitle: 'Test', question: 'Hi' }),
+    }),
+    readerEnv,
+  );
   assert.equal(forbiddenOrigin.status, 403);
 
   const aiOk = await handler(
     new Request('https://temporalsync.online/api/reader/ai', {
       method: 'POST',
-      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ mode: 'chat', paperTitle: 'Attention', question: 'Summarize' }),
     }),
-    { DEEPSEEK_API_KEY: 'test-key' },
+    readerEnv,
     { clientIp: '10.0.0.1' },
   );
   assert.equal(aiOk.status, 200);
@@ -140,10 +183,10 @@ test('reader API routes enforce validation, PDF allowlist, origin checks, rate l
   const aiRateLimited = await handler(
     new Request('https://temporalsync.online/api/reader/ai', {
       method: 'POST',
-      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ mode: 'chat', paperTitle: 'Attention', question: 'Again' }),
     }),
-    { DEEPSEEK_API_KEY: 'test-key' },
+    readerEnv,
     { clientIp: '10.0.0.1' },
   );
   assert.equal(aiRateLimited.status, 429);
@@ -295,10 +338,11 @@ test('keyed /api/reader/ai translate retries missing block IDs once and returns 
     },
   });
 
+  const cookie = await unlockCookie(handler);
   const res = await handler(
     new Request('https://temporalsync.online/api/reader/ai', {
       method: 'POST',
-      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({
         mode: 'translate',
         paperTitle: 'Test Paper',
@@ -308,7 +352,7 @@ test('keyed /api/reader/ai translate retries missing block IDs once and returns 
         ],
       }),
     }),
-    { DEEPSEEK_API_KEY: 'test-key' },
+    { DEEPSEEK_API_KEY: 'test-key', READER_ACCESS_PASSCODE: TEST_PASSCODE },
     { clientIp: '10.0.0.2' },
   );
   assert.equal(res.status, 200);
@@ -362,13 +406,16 @@ test('parseGlossaryJson and glossary API mode extract and inject domain terminol
     },
   });
 
+  const cookie = await unlockCookie(handler);
+  const readerEnv = { DEEPSEEK_API_KEY: 'test-key', READER_ACCESS_PASSCODE: TEST_PASSCODE };
+
   const glossRes = await handler(
     new Request('https://temporalsync.online/api/reader/ai', {
       method: 'POST',
-      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ mode: 'glossary', paperTitle: 'CP in MS', excerpt: 'Choroid plexus (CP) regulates CSF.' }),
     }),
-    { DEEPSEEK_API_KEY: 'test-key' },
+    readerEnv,
     { clientIp: '10.0.0.3' },
   );
   assert.equal(glossRes.status, 200);
@@ -376,7 +423,7 @@ test('parseGlossaryJson and glossary API mode extract and inject domain terminol
   const transRes = await handler(
     new Request('https://temporalsync.online/api/reader/ai', {
       method: 'POST',
-      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({
         mode: 'translate',
         paperTitle: 'CP in MS',
@@ -385,7 +432,7 @@ test('parseGlossaryJson and glossary API mode extract and inject domain terminol
         items: [{ id: 'p1-b0', text: 'Choroid plexus plays a key role.' }],
       }),
     }),
-    { DEEPSEEK_API_KEY: 'test-key' },
+    readerEnv,
     { clientIp: '10.0.0.3' },
   );
   assert.equal(transRes.status, 200);
@@ -441,4 +488,128 @@ test('fallbackGutterRatio separates 2-column prose below a full-width table and 
   assert.equal(blocks.some((b) => b.text.includes('Bottom right column')), true);
   assert.equal(blocks.find((b) => b.text.includes('37.2 ± 10.6'))?.role, 'skip');
   assert.equal(blocks.find((b) => b.text.startsWith('Table 1.'))?.role, 'caption');
+});
+
+test('reader endpoints fail closed when READER_ACCESS_PASSCODE is unset and reject unauthenticated/forged cookies', async () => {
+  const handler = createApiHandler({
+    readerAuthRateLimit: { maxRequests: 2, windowMs: 60_000 },
+    fetcher: async () => new Response('unexpected', { status: 502 }),
+  });
+
+  // 1. Unconfigured -> fail closed
+  const statusUnconfigured = await handler(new Request('https://temporalsync.online/api/reader/auth'));
+  assert.equal(statusUnconfigured.status, 200);
+  assert.deepEqual(await statusUnconfigured.json(), { authenticated: false, configured: false });
+
+  const unlockUnconfigured = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'anything' }),
+    }),
+    {},
+    { clientIp: '10.0.0.10' },
+  );
+  assert.equal(unlockUnconfigured.status, 503);
+
+  const resolveUnconfigured = await handler(new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762'));
+  assert.equal(resolveUnconfigured.status, 401);
+
+  const pdfUnconfigured = await handler(
+    new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`),
+  );
+  assert.equal(pdfUnconfigured.status, 401);
+
+  const aiUnconfigured = await handler(
+    new Request('https://temporalsync.online/api/reader/ai', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'chat', paperTitle: 'Test', question: 'Hi' }),
+    }),
+    { DEEPSEEK_API_KEY: 'test-key' },
+  );
+  assert.equal(aiUnconfigured.status, 401);
+
+  // 2. Configured -> unauthenticated & forged cookies rejected; wrong passcode rate-limited
+  const env = { READER_ACCESS_PASSCODE: TEST_PASSCODE, DEEPSEEK_API_KEY: 'test-key' };
+  const forgedHeaders = { Cookie: 'ts_reader_session=1700000000000.9999999999999.forgedsig' };
+  const resolveForged = await handler(
+    new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762', { headers: forgedHeaders }),
+    env,
+  );
+  assert.equal(resolveForged.status, 401);
+
+  const wrong1 = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'wrong-1' }),
+    }),
+    env,
+    { clientIp: '10.0.0.11' },
+  );
+  assert.equal(wrong1.status, 401);
+
+  const wrong2 = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: 'wrong-2' }),
+    }),
+    env,
+    { clientIp: '10.0.0.11' },
+  );
+  assert.equal(wrong2.status, 401);
+
+  const throttled = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: TEST_PASSCODE }),
+    }),
+    env,
+    { clientIp: '10.0.0.11' },
+  );
+  assert.equal(throttled.status, 429);
+  assert.ok(throttled.headers.get('Retry-After'));
+
+  // 3. Successful unlock issues HttpOnly cookie, rotation invalidates old cookie, DELETE clears cookie
+  const unlockOk = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'POST',
+      headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: TEST_PASSCODE }),
+    }),
+    env,
+    { clientIp: '10.0.0.12' },
+  );
+  assert.equal(unlockOk.status, 200);
+  const setCookie = unlockOk.headers.get('Set-Cookie') || '';
+  assert.match(setCookie, /^ts_reader_session=/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /Secure/);
+  const cookiePair = setCookie.split(';')[0];
+
+  const statusAuthed = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', { headers: { Cookie: cookiePair } }),
+    env,
+  );
+  assert.deepEqual(await statusAuthed.json(), { authenticated: true, configured: true });
+
+  const afterRotate = await handler(
+    new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762', { headers: { Cookie: cookiePair } }),
+    { READER_ACCESS_PASSCODE: 'rotated-new-passcode' },
+  );
+  assert.equal(afterRotate.status, 401);
+
+  const lockRes = await handler(
+    new Request('https://temporalsync.online/api/reader/auth', {
+      method: 'DELETE',
+      headers: { Origin: 'https://temporalsync.online', Cookie: cookiePair },
+    }),
+    env,
+  );
+  assert.equal(lockRes.status, 200);
+  assert.match(lockRes.headers.get('Set-Cookie') || '', /Max-Age=0/);
 });
