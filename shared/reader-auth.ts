@@ -119,10 +119,11 @@ export function isSecureRequest(request: Request): boolean {
   try {
     if (new URL(request.url).protocol === 'https:') return true;
   } catch {
-    // Fallback to forwarded header check.
+    // Fallback to forwarded/origin header check.
   }
   const forwardedProto = request.headers.get('X-Forwarded-Proto')?.split(',')[0].trim().toLowerCase();
-  return forwardedProto === 'https';
+  if (forwardedProto === 'https') return true;
+  return request.headers.get('Origin')?.startsWith('https://') ?? false;
 }
 
 export function buildReaderSessionCookie(token: string, secure: boolean): string {

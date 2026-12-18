@@ -613,3 +613,46 @@ test('reader endpoints fail closed when READER_ACCESS_PASSCODE is unset and reje
   assert.equal(lockRes.status, 200);
   assert.match(lockRes.headers.get('Set-Cookie') || '', /Max-Age=0/);
 });
+
+test('reader auth allows EdgeOne internal proxy requests with Sec-Fetch-Site: same-origin and rejects cross-site', async () => {
+  const handler = createApiHandler({
+    fetcher: async () => new Response('unexpected', { status: 502 }),
+  });
+  const env = { READER_ACCESS_PASSCODE: TEST_PASSCODE };
+
+  const sameOriginProxied = await handler(
+    new Request('http://127.0.0.1:8088/api/reader/auth', {
+      method: 'POST',
+      headers: {
+        Host: '127.0.0.1:8088',
+        Origin: 'https://temporalsync.online',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ passcode: TEST_PASSCODE }),
+    }),
+    env,
+    { clientIp: '10.0.0.20' },
+  );
+  assert.equal(sameOriginProxied.status, 200);
+  const setCookie = sameOriginProxied.headers.get('Set-Cookie') || '';
+  assert.match(setCookie, /Secure/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+
+  const crossSite = await handler(
+    new Request('http://127.0.0.1:8088/api/reader/auth', {
+      method: 'POST',
+      headers: {
+        Host: '127.0.0.1:8088',
+        Origin: 'https://evil.example',
+        'Sec-Fetch-Site': 'cross-site',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ passcode: TEST_PASSCODE }),
+    }),
+    env,
+    { clientIp: '10.0.0.21' },
+  );
+  assert.equal(crossSite.status, 403);
+});

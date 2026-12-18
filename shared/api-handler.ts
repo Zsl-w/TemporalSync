@@ -51,11 +51,17 @@ function originAllowed(request: Request, env: Environment): boolean {
     const target = new URL(request.url);
     if (!['http:', 'https:'].includes(source.protocol) || source.origin !== origin) return false;
     if (source.origin === target.origin) return true;
-    const hosts = [request.headers.get('Host'), request.headers.get('X-Forwarded-Host')?.split(',')[0].trim()];
-    const proto = request.headers.get('X-Forwarded-Proto')?.split(',')[0].trim();
-    if (hosts.includes(source.host) && (source.protocol === target.protocol ||
+    if (request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase() === 'same-origin') return true;
+    const stripDefaultPort = (host: string) => host.replace(/:(?:80|443)$/, '').toLowerCase();
+    const sourceHost = stripDefaultPort(source.host);
+    const hosts = ['Host', 'X-Forwarded-Host', 'X-Original-Host', 'EO-Host']
+      .map((name) => request.headers.get(name)?.split(',')[0].trim())
+      .filter((host): host is string => Boolean(host))
+      .map(stripDefaultPort);
+    const proto = request.headers.get('X-Forwarded-Proto')?.split(',')[0].trim().toLowerCase();
+    if (hosts.includes(sourceHost) && (source.protocol === target.protocol ||
       source.protocol === `${proto}:` || (target.protocol === 'http:' && source.protocol === 'https:'))) return true;
-    return (env.ALLOWED_ORIGINS || '').split(',').some((allowed) => allowed.trim() === source.origin);
+    return (env.ALLOWED_ORIGINS || '').split(',').some((allowed) => allowed.trim().replace(/\/+$/, '') === source.origin);
   } catch { return false; }
 }
 
