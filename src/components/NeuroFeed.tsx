@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { m, useReducedMotion } from "motion/react";
 import { Clock, ExternalLink, RefreshCw, Search, X } from "lucide-react";
-import { fetchNeuroFeed } from "../services/neuroFeedService";
+import { fetchNeuroFeed, getCachedNeuroFeed, getStaleCachedNeuroFeed } from "../services/neuroFeedService";
+import { cardRiseProps } from "../lib/motion";
 import type { NeuroFeedResponse } from "../../shared/neuro-feed";
 
 export function NeuroFeed() {
   const reduceMotion = useReducedMotion();
   const searchRef = useRef<HTMLInputElement>(null);
-  const [feed, setFeed] = useState<NeuroFeedResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialFeed = useMemo(() => getCachedNeuroFeed() ?? getStaleCachedNeuroFeed(), []);
+  const [feed, setFeed] = useState<NeuroFeedResponse | null>(() => initialFeed);
+  const [loading, setLoading] = useState(() => !initialFeed);
   const [error, setError] = useState(false);
   const [query, setQuery] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -25,17 +27,28 @@ export function NeuroFeed() {
 
   useEffect(() => {
     let active = true;
+    const isForced = forceRefresh.current;
+    forceRefresh.current = false;
+    if (!isForced) {
+      const fresh = getCachedNeuroFeed();
+      if (fresh) {
+        setFeed(fresh);
+        setLoading(false);
+        setError(false);
+        return;
+      }
+    }
     setLoading(true);
     setError(false);
-    void fetchNeuroFeed(forceRefresh.current).then((data) => {
+    void fetchNeuroFeed(isForced).then((data) => {
       if (active) setFeed(data);
     }).catch(() => {
-      if (active) setError(true);
+      if (active && !initialFeed) setError(true);
     }).finally(() => {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [attempt]);
+  }, [attempt, initialFeed]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -81,7 +94,10 @@ export function NeuroFeed() {
 
   return (
     <section className="space-y-5" aria-label="Neuroimaging and AI feed">
-      <div className="liquid-glass-thin flex flex-col gap-3 rounded-[22px] p-4 sm:px-5 md:flex-row md:items-center md:justify-between">
+      <m.div
+        {...cardRiseProps(reduceMotion, 0, { distance: 14, duration: 0.38 })}
+        className="liquid-glass-thin flex flex-col gap-3 rounded-[22px] p-4 sm:px-5 md:flex-row md:items-center md:justify-between"
+      >
         <p className="text-sm leading-6 text-ts-muted">
           Depression · Alzheimer's · Parkinson's · Bipolar
         </p>
@@ -108,7 +124,7 @@ export function NeuroFeed() {
             <RefreshCw size={17} className={loading ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
           </button>
         </div>
-      </div>
+      </m.div>
 
       {!loading && feed && <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ts-muted" aria-live="polite">
         <span>{filtered.length} papers</span>
@@ -138,10 +154,8 @@ export function NeuroFeed() {
           <div className="grid gap-5 md:grid-cols-2">
             {items.map((item, index) => <m.article
               key={item.id}
-              initial={reduceMotion ? false : { opacity: 0, y: 20 }}
-              animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
-              transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-              className="liquid-card group flex min-w-0 flex-col gap-3 rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
+              {...cardRiseProps(reduceMotion, index, { inView: index >= 4, step: 0.04, maxDelay: 0.2 })}
+              className="feed-card-opt liquid-card group flex min-w-0 flex-col gap-3 rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
             >
               <div className="flex items-start justify-between gap-3">
                 <span className="min-w-0 break-words text-xs font-medium leading-5 text-ts-muted">{item.source}</span>

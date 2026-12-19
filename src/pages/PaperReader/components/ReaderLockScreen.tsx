@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { BookOpen, Eye, EyeOff, Loader2, Lock } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
+import { cardRiseProps } from '../../../lib/motion';
 import { unlockReader } from '../../../lib/readerAuth';
 
 interface ReaderLockScreenProps {
@@ -8,6 +10,7 @@ interface ReaderLockScreenProps {
 }
 
 export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, onUnlocked }) => {
+  const reduceMotion = useReducedMotion();
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -31,7 +34,7 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
 
   return (
     <div className="mx-auto flex w-full max-w-[460px] flex-1 items-center justify-center px-5 py-12">
-      <div className="liquid-glass w-full rounded-3xl p-6 sm:p-8 text-left">
+      <m.div {...cardRiseProps(reduceMotion, 0)} className="liquid-glass w-full rounded-3xl p-6 sm:p-8 text-left">
         <div className="mb-5 flex items-center gap-3">
           <div className="grid size-12 shrink-0 place-items-center rounded-2xl border border-ts-hairline/70 bg-ts-surface-elevated/60 text-[var(--ts-accent)]">
             <Lock size={22} aria-hidden="true" />
@@ -99,7 +102,7 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
             </button>
           </form>
         )}
-      </div>
+      </m.div>
     </div>
   );
 };

@@ -4,6 +4,7 @@ import { onRequest } from '../node-functions/api/[[default]]';
 import { parseAINews, parseAIHotTopics, parseNewsCards, getAvatarUrl } from '../shared/ai-news';
 import { parseExplainInput, parseTutorInput, parseConcept, parseConceptJson, stripMarkdownCodeFences } from '../shared/lexora-validation';
 import { createApiHandler, handleApiRequest } from '../shared/api-handler';
+import { createInMemoryBlogStore } from '../shared/blog-store';
 import { fetchNews, getCachedNews } from '../src/services/newsService';
 
 const item = { id: '1', title: 'Title', summary: 'Summary', source: { name: 'Lab' }, links: { original: 'https://example.com/article', aihot: 'https://example.com/1' }, discoveredAt: '2026-10-01T00:00:00Z' };
@@ -105,8 +106,8 @@ test('health, method dispatch, OPTIONS, retirement and unknown routes are consis
   noStore(health, 200);
   assert.deepEqual(await health.json(), { ok: true, runtime: 'test', timestamp: '1970-01-01T00:00:00.000Z' });
   assert.equal((await (await handleApiRequest(request('health'), {}, { runtime: 'edgeone' })).json()).runtime, 'edgeone');
-  for (const [route, method] of [['health', 'GET'], ['neuro-feed', 'GET'], ['ai-news', 'GET'], ['ai-hot-topics', 'GET'], ['blogs', 'GET'], ['lexora/explain', 'POST'], ['lexora/tutor', 'POST'], ['content-studio/generate', 'POST']]) {
-    const wrong = await handler(new Request(`https://example.com/api/${route}`, { method: 'PUT' }));
+  for (const [route, method] of [['health', 'GET'], ['neuro-feed', 'GET'], ['ai-news', 'GET'], ['ai-hot-topics', 'GET'], ['blogs', 'GET, POST'], ['blogs/admin/auth', 'GET, POST, DELETE'], ['blogs/media', 'POST'], ['blogs/media/1234-abcd.png', 'GET'], ['blogs/sample-post', 'GET, PUT, DELETE'], ['lexora/explain', 'POST'], ['lexora/tutor', 'POST'], ['content-studio/generate', 'POST']]) {
+    const wrong = await handler(new Request(`https://example.com/api/${route}`, { method: 'PATCH' }));
     noStore(wrong, 405);
     assert.equal(wrong.headers.get('Allow'), `${method}, OPTIONS`);
     const options = await handler(new Request(`https://example.com/api/${route}`, { method: 'OPTIONS', headers: { Origin: 'https://example.com' } }));
@@ -277,26 +278,142 @@ for (const route of ['ai-news', 'ai-hot-topics']) {
   });
 }
 
-test('blogs proxy uses explicit query columns, timeout and normalized rows', async () => {
-  const handler = createApiHandler({ fetcher: async (url, init) => {
-    assert.equal(String(url), 'https://db.example/rest/v1/blogs?select=id,title,summary,tags,content,userId,userName,createdAt,updatedAt&order=createdAt.desc&limit=100');
-    assert.ok(init?.signal);
-    assert.equal(new Headers(init?.headers).get('apikey'), 'test-only');
-    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-only');
-    return Response.json([null, {}, { id: 'valid', title: 'Title', tags: ['ok', 2], extra: 'discard', content: 42 }]);
-  } });
-  const env = { SUPABASE_URL: 'https://db.example/', SUPABASE_ANON_KEY: 'test-only' };
-  const result = await handler(request('blogs'), env);
-  assert.equal(result.status, 200);
-  assert.equal(result.headers.get('Cache-Control'), 'public, s-maxage=300, max-age=60, stale-while-revalidate=600');
-  const rows = await result.json();
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].content, '');
-  assert.deepEqual(rows[0].tags, ['ok']);
-  assert.ok(!('extra' in rows[0]));
-  for (const payload of [{}, null]) {
-    noStore(await createApiHandler({ fetcher: async () => Response.json(payload) })(request('blogs'), env), 502);
-  }
+test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte checks', async () => {
+  let now = Date.parse('2026-10-01T12:00:00.000Z');
+  const store = createInMemoryBlogStore();
+  const handler = createApiHandler({ clock: () => now, blogStore: store });
+  const env = { BLOG_ADMIN_PASSCODE: 'super-secret-blog-pass' };
+
+  // Unconfigured passcode returns 503 on POST and configured: false on GET
+  const unconfGet = await handler(request('blogs/admin/auth'), {});
+  noStore(unconfGet, 200);
+  assert.deepEqual(await unconfGet.json(), { authenticated: false, configured: false });
+  noStore(await handler(request('blogs/admin/auth', { passcode: 'anything' }), {}), 503);
+
+  // Wrong passcode returns 401; valid passcode sets isolated HttpOnly cookie
+  noStore(await handler(request('blogs/admin/auth', { passcode: 'wrong' }), env), 401);
+  const authRes = await handler(request('blogs/admin/auth', { passcode: env.BLOG_ADMIN_PASSCODE }, { Origin: 'https://example.com' }), env);
+  noStore(authRes, 200);
+  const setCookie = authRes.headers.get('Set-Cookie') || '';
+  assert.match(setCookie, /^ts_blog_admin_session=/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /Secure/);
+  const cookie = setCookie.split(';')[0];
+
+  const statusRes = await handler(request('blogs/admin/auth', undefined, { Cookie: cookie }), env);
+  assert.deepEqual(await statusRes.json(), { authenticated: true, configured: true });
+
+  // Unauthenticated / bad origin mutations are rejected
+  noStore(await handler(request('blogs', { title: 'T', content: 'C' }), env), 401);
+  noStore(await handler(request('blogs', { title: 'T', content: 'C' }, { Cookie: cookie, Origin: 'https://evil.example' }), env), 403);
+
+  // Reserved / invalid IDs return 400
+  noStore(await handler(request('blogs/admin'), env), 400);
+  noStore(await handler(request('blogs/bad%20id'), env), 400);
+
+  // Create post computes coverUrl, readTime, fallback summary, deduped tags
+  const createRes = await handler(request('blogs', {
+    id: 'hello-world',
+    title: '  Hello World  ',
+    content: '![cover](/api/blogs/media/1234-abcd.png)\n\nHello **markdown** world!',
+    tags: ['AI', ' AI ', 'Neuro'],
+    createdAt: '2026-09-01T00:00:00Z',
+  }, { Cookie: cookie, Origin: 'https://example.com' }), env);
+  noStore(createRes, 201);
+  const created = await createRes.json();
+  assert.equal(created.id, 'hello-world');
+  assert.equal(created.title, 'Hello World');
+  assert.equal(created.coverUrl, '/api/blogs/media/1234-abcd.png');
+  assert.equal(created.readTime, '1 min read');
+  assert.equal(created.summary, 'Hello markdown world!');
+  assert.deepEqual(created.tags, ['AI', 'Neuro']);
+  assert.equal(created.createdAt, '2026-09-01T00:00:00.000Z');
+
+  // Oversized JSON body returns 413
+  noStore(await handler(request('blogs', { title: 'Big', content: 'a'.repeat(520 * 1024) }, { Cookie: cookie }), env), 413);
+
+  // Public list returns slim summaries (no content) with public caching
+  const listRes = await handler(request('blogs'), env);
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.headers.get('Cache-Control'), 'public, s-maxage=60, max-age=30, stale-while-revalidate=300');
+  const summaries = await listRes.json();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].id, 'hello-world');
+  assert.ok(!('content' in summaries[0]));
+
+  // ?fresh=1 and admin cookie bypass cache
+  assert.equal((await handler(request('blogs?fresh=1'), env)).headers.get('Cache-Control'), 'private, no-store');
+  assert.equal((await handler(request('blogs', undefined, { Cookie: cookie }), env)).headers.get('Cache-Control'), 'private, no-store');
+
+  // Public GET /:id returns full post with cache header
+  const getRes = await handler(request('blogs/hello-world'), env);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get('Cache-Control'), 'public, s-maxage=300, max-age=60, stale-while-revalidate=600');
+  assert.match((await getRes.json()).content, /Hello \*\*markdown\*\* world!/);
+
+  // PUT updates fields and preserves createdAt
+  now += 60_000;
+  const putRes = await handler(new Request('https://example.com/api/blogs/hello-world', {
+    method: 'PUT',
+    headers: { Cookie: cookie, Origin: 'https://example.com', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Updated Title', content: 'Updated body text' }),
+  }), env);
+  noStore(putRes, 200);
+  const updated = await putRes.json();
+  assert.equal(updated.title, 'Updated Title');
+  assert.equal(updated.coverUrl, null);
+  assert.equal(updated.createdAt, '2026-09-01T00:00:00.000Z');
+  assert.equal(updated.updatedAt, new Date(now).toISOString());
+
+  // Media upload rejects unauthenticated, SVG, spoofed MIME, and oversized bytes
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  noStore(await handler(new Request('https://example.com/api/blogs/media', {
+    method: 'POST', headers: { 'Content-Type': 'image/png' }, body: pngBytes,
+  }), env), 401);
+  noStore(await handler(new Request('https://example.com/api/blogs/media', {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'image/svg+xml' }, body: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+  }), env), 400);
+  noStore(await handler(new Request('https://example.com/api/blogs/media', {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'image/jpeg' }, body: pngBytes,
+  }), env), 400);
+  noStore(await handler(new Request('https://example.com/api/blogs/media', {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'image/png' }, body: new Uint8Array(4 * 1024 * 1024 + 1),
+  }), env), 413);
+
+  // Valid PNG upload & serve
+  const uploadRes = await handler(new Request('https://example.com/api/blogs/media', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.com', 'Content-Type': 'image/png' }, body: pngBytes,
+  }), env);
+  noStore(uploadRes, 201);
+  const uploaded = await uploadRes.json();
+  assert.match(uploaded.url, /^\/api\/blogs\/media\/\d+-[0-9a-f]{8}\.png$/);
+  const mediaRes = await handler(new Request(`https://example.com${uploaded.url}`), env);
+  assert.equal(mediaRes.status, 200);
+  assert.equal(mediaRes.headers.get('Content-Type'), 'image/png');
+  assert.equal(mediaRes.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(mediaRes.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+  assert.deepEqual(new Uint8Array(await mediaRes.arrayBuffer()), pngBytes);
+  noStore(await handler(request('blogs/media/..%2Fsecret.png'), env), 400);
+  noStore(await handler(request('blogs/media/9999-missing.png'), env), 404);
+
+  // DELETE removes post and returns 404 on repeat
+  const delRes = await handler(new Request('https://example.com/api/blogs/hello-world', {
+    method: 'DELETE', headers: { Cookie: cookie, Origin: 'https://example.com' },
+  }), env);
+  noStore(delRes, 200);
+  assert.deepEqual(await delRes.json(), { deleted: true, id: 'hello-world' });
+  noStore(await handler(new Request('https://example.com/api/blogs/hello-world', {
+    method: 'DELETE', headers: { Cookie: cookie, Origin: 'https://example.com' },
+  }), env), 404);
+  noStore(await handler(request('blogs/hello-world'), env), 404);
+
+  // Logout clears cookie
+  const logoutRes = await handler(new Request('https://example.com/api/blogs/admin/auth', {
+    method: 'DELETE', headers: { Origin: 'https://example.com' },
+  }), env);
+  noStore(logoutRes, 200);
+  assert.match(logoutRes.headers.get('Set-Cookie') || '', /Max-Age=0/);
 });
 
 test('neuro feed caching depends on every source being healthy', async () => {

@@ -56,6 +56,22 @@
     {
       "source": "/assets/*",
       "cacheTtl": 31536000
+    },
+    {
+      "source": "/api/blogs/media/*",
+      "cacheTtl": 31536000
+    },
+    {
+      "source": "/api/ai-news",
+      "cacheTtl": 120
+    },
+    {
+      "source": "/api/ai-hot-topics",
+      "cacheTtl": 300
+    },
+    {
+      "source": "/api/neuro-feed",
+      "cacheTtl": 1800
     }
   ],
   "installCommand": "npm ci",

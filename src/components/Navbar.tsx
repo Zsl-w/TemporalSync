@@ -4,8 +4,8 @@ import { Mail, Settings, Menu, X, Moon, Sun, ChevronDown } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useSettings } from '../context/SettingsContext';
 
-const navPill = 'liquid-pill flex min-h-11 items-center justify-center whitespace-nowrap px-2.5 text-sm font-medium lg:px-4';
-const iconPill = 'liquid-pill inline-flex h-11 w-11 shrink-0 items-center justify-center';
+const navPill = 'nav-ghost-pill flex min-h-11 items-center justify-center whitespace-nowrap px-3.5 text-sm font-medium';
+const iconPill = 'nav-ghost-pill inline-flex h-11 w-11 shrink-0 items-center justify-center';
 const menuItem = 'liquid-pill flex min-h-11 items-center rounded-xl px-3 text-sm font-medium';
 const contactEmail = 'wjunli1007@qq.com';
 
@@ -14,7 +14,15 @@ export const Navbar = () => {
   const { pathname } = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [workDropdownOpen, setWorkDropdownOpen] = useState(false);
+  const [scrolled, setScrolled] = useState(() => (typeof window !== 'undefined' ? window.scrollY > 12 : false));
   const toolsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 12);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
   const toolsTriggerRef = useRef<HTMLButtonElement>(null);
   const toolsMenuRef = useRef<HTMLDivElement>(null);
   const mobileTriggerRef = useRef<HTMLButtonElement>(null);
@@ -69,7 +77,6 @@ export const Navbar = () => {
     else items[(current + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length].focus();
   };
 
-  const isHome = pathname === '/';
   const dark = resolvedTheme === 'dark';
   const ThemeIcon = dark ? Sun : Moon;
   const themeLabel = dark ? 'Switch to light mode' : 'Switch to dark mode';
@@ -97,126 +104,122 @@ export const Navbar = () => {
   ];
 
   return (
-    <header className="sticky top-3 md:top-4 z-50 w-full select-none pointer-events-none">
-      <div className={cn('relative w-full mx-auto px-5 sm:px-6', isHome ? 'max-w-[920px]' : 'max-w-[1240px] md:px-10')}>
-        <div className="pointer-events-auto relative flex h-14 items-center justify-between gap-3 px-3.5 md:px-4">
-          <div aria-hidden="true" className="liquid-nav pointer-events-none absolute inset-0 -z-10 rounded-2xl md:rounded-full" />
-          <NavLink to="/" end aria-label="TemporalSync home" className="liquid-pill inline-flex min-h-11 shrink-0 items-center gap-2 px-2.5">
-            <img src="/logo-mark.png" alt="" width={28} height={28} className="size-7 object-contain" />
-            <span className="font-display text-sm font-semibold tracking-[0.06em] text-ts-ink">TSYNC</span>
-          </NavLink>
+    <header className={cn('liquid-header sticky top-0 z-50 w-full select-none', scrolled && 'liquid-header-scrolled')}>
+      <div className="relative mx-auto flex h-16 w-full max-w-[1240px] items-center justify-between gap-4 px-5 sm:px-6 md:px-10">
+        <NavLink to="/" end aria-label="TemporalSync home" className="nav-ghost-pill -ml-2.5 inline-flex min-h-11 shrink-0 items-center gap-2 px-2.5">
+          <img src="/logo-mark.png" alt="" width={28} height={28} className="size-7 object-contain" />
+          <span className="font-display text-sm font-semibold tracking-[0.06em] text-ts-ink">TSYNC</span>
+        </NavLink>
 
-          <nav aria-label="Primary navigation" className="relative hidden items-center gap-0.5 p-1 md:flex">
-            <div aria-hidden="true" className="liquid-segment pointer-events-none absolute inset-0 -z-10 rounded-full" />
-            {primaryLinks.map(({ to, label, sectionActive }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={to === '/'}
-                className={({ isActive }) => cn(navPill, (isActive || sectionActive) && 'liquid-pill-active')}
-              >
-                {label}
-              </NavLink>
-            ))}
-
-            <div
-              ref={toolsRef}
-              className="relative flex items-center"
-              onBlur={(event) => {
-                if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
-                  setWorkDropdownOpen(false);
-                }
-              }}
-            >
-              <NavLink to="/work" className={({ isActive }) => cn(navPill, (isActive || workActive) && 'liquid-pill-active')}>
-                {workLink.label}
-              </NavLink>
-              <button
-                ref={toolsTriggerRef}
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={workDropdownOpen}
-                aria-controls="tools-dropdown-menu"
-                aria-label="Toggle tools menu"
-                onClick={() => setWorkDropdownOpen(open => !open)}
-                onKeyDown={(event) => {
-                  if (event.key !== 'ArrowDown') return;
-                  event.preventDefault();
-                  setWorkDropdownOpen(true);
-                }}
-                className="liquid-pill flex min-h-11 min-w-11 items-center justify-center"
-              >
-                <ChevronDown size={16} className={cn('transition-transform', workDropdownOpen && 'rotate-180')} />
-              </button>
-              <div
-                ref={toolsMenuRef}
-                id="tools-dropdown-menu"
-                role="menu"
-                aria-label={workLink.label}
-                aria-hidden={!workDropdownOpen}
-                hidden={!workDropdownOpen}
-                onKeyDown={onToolsMenuKeyDown}
-                className="liquid-popover absolute right-0 top-[calc(100%+0.75rem)] w-60 space-y-1 rounded-2xl p-2"
-              >
-                {toolLinks.map(({ to, label }) => (
-                  <NavLink
-                    key={to}
-                    to={to}
-                    role="menuitem"
-                    tabIndex={-1}
-                    onClick={() => setWorkDropdownOpen(false)}
-                    className={({ isActive }) => cn(menuItem, isActive && 'liquid-pill-active')}
-                  >
-                    {label}
-                  </NavLink>
-                ))}
-              </div>
-            </div>
-          </nav>
-
-          <div className="hidden items-center gap-1.5 md:flex">
-            <button
-              type="button"
-              onClick={(event) => setTheme(dark ? 'light' : 'dark', event)}
-              className={iconPill}
-              title={themeLabel}
-              aria-label={themeLabel}
-            >
-              <ThemeIcon size={18} />
-            </button>
+        <nav aria-label="Primary navigation" className="hidden items-center gap-1 md:flex">
+          {primaryLinks.map(({ to, label, sectionActive }) => (
             <NavLink
-              to="/settings"
-              className={({ isActive }) => cn(iconPill, isActive && 'liquid-pill-active')}
-              title={settingsLabel}
-              aria-label={settingsLabel}
+              key={to}
+              to={to}
+              end={to === '/'}
+              className={({ isActive }) => cn(navPill, (isActive || sectionActive) && 'nav-ghost-pill-active')}
             >
-              <Settings size={18} />
+              {label}
             </NavLink>
-            <a href={`mailto:${contactEmail}`} className={iconPill} title={emailLabel} aria-label={emailLabel}>
-              <Mail size={18} />
-            </a>
-          </div>
+          ))}
 
-          <div className="flex items-center gap-1.5 md:hidden">
+          <div
+            ref={toolsRef}
+            className="relative flex items-center"
+            onBlur={(event) => {
+              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                setWorkDropdownOpen(false);
+              }
+            }}
+          >
+            <NavLink to="/work" className={({ isActive }) => cn(navPill, (isActive || workActive) && 'nav-ghost-pill-active')}>
+              {workLink.label}
+            </NavLink>
             <button
-              ref={mobileTriggerRef}
+              ref={toolsTriggerRef}
               type="button"
-              onClick={() => setMobileMenuOpen(open => !open)}
-              className={iconPill}
-              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
-              aria-expanded={mobileMenuOpen}
-              aria-controls="mobile-navigation"
+              aria-haspopup="menu"
+              aria-expanded={workDropdownOpen}
+              aria-controls="tools-dropdown-menu"
+              aria-label="Toggle tools menu"
+              onClick={() => setWorkDropdownOpen(open => !open)}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                setWorkDropdownOpen(true);
+              }}
+              className="nav-ghost-pill flex min-h-11 min-w-10 items-center justify-center"
             >
-              {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
+              <ChevronDown size={16} className={cn('transition-transform', workDropdownOpen && 'rotate-180')} />
             </button>
+            <div
+              ref={toolsMenuRef}
+              id="tools-dropdown-menu"
+              role="menu"
+              aria-label={workLink.label}
+              aria-hidden={!workDropdownOpen}
+              hidden={!workDropdownOpen}
+              onKeyDown={onToolsMenuKeyDown}
+              className="liquid-popover absolute right-0 top-[calc(100%+0.5rem)] w-60 space-y-1 rounded-2xl p-2"
+            >
+              {toolLinks.map(({ to, label }) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  role="menuitem"
+                  tabIndex={-1}
+                  onClick={() => setWorkDropdownOpen(false)}
+                  className={({ isActive }) => cn(menuItem, isActive && 'liquid-pill-active')}
+                >
+                  {label}
+                </NavLink>
+              ))}
+            </div>
           </div>
+        </nav>
+
+        <div className="-mr-2 hidden items-center gap-1 md:flex">
+          <button
+            type="button"
+            onClick={(event) => setTheme(dark ? 'light' : 'dark', event)}
+            className={iconPill}
+            title={themeLabel}
+            aria-label={themeLabel}
+          >
+            <ThemeIcon size={18} />
+          </button>
+          <NavLink
+            to="/settings"
+            className={({ isActive }) => cn(iconPill, isActive && 'nav-ghost-pill-active')}
+            title={settingsLabel}
+            aria-label={settingsLabel}
+          >
+            <Settings size={18} />
+          </NavLink>
+          <a href={`mailto:${contactEmail}`} className={iconPill} title={emailLabel} aria-label={emailLabel}>
+            <Mail size={18} />
+          </a>
+        </div>
+
+        <div className="-mr-2 flex items-center gap-1 md:hidden">
+          <button
+            ref={mobileTriggerRef}
+            type="button"
+            onClick={() => setMobileMenuOpen(open => !open)}
+            className={iconPill}
+            aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-navigation"
+          >
+            {mobileMenuOpen ? <X size={20} /> : <Menu size={20} />}
+          </button>
         </div>
 
         <div
           ref={mobileMenuRef}
           id="mobile-navigation"
           hidden={!mobileMenuOpen}
-          className="pointer-events-auto liquid-popover absolute inset-x-5 sm:inset-x-6 top-[calc(100%+0.5rem)] max-h-[calc(100dvh-5.5rem)] overflow-y-auto rounded-2xl p-2 md:hidden"
+          className="liquid-popover absolute inset-x-5 sm:inset-x-6 top-[calc(100%+0.5rem)] max-h-[calc(100dvh-5.5rem)] overflow-y-auto rounded-2xl p-2 md:hidden"
         >
           <nav aria-label="Mobile navigation">
             {mobileSections.map(({ id, label, items }, index) => (

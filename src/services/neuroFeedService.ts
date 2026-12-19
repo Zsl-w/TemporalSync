@@ -1,21 +1,88 @@
 import { parseNeuroFeedResponse, type NeuroFeedResponse } from "../../shared/neuro-feed";
 
-const CACHE_TTL = 5 * 60 * 1000;
-let cached: { data: NeuroFeedResponse; expiresAt: number } | null = null;
+const CACHE_TTL = 30 * 60 * 1000;
+const STALE_TTL = 7 * 24 * 60 * 60 * 1000;
+const STORAGE_KEY = "ts-feed-cache:neuro-feed";
+
+let cached: { data: NeuroFeedResponse; updatedAt: number } | null = null;
 let pending: Promise<NeuroFeedResponse> | null = null;
 
-export function fetchNeuroFeed(refresh = false): Promise<NeuroFeedResponse> {
-  if (!refresh && cached && Date.now() < cached.expiresAt) return Promise.resolve(cached.data);
-  if (!pending) {
-    pending = fetch("/api/neuro-feed", { cache: refresh ? "no-cache" : "default", signal: AbortSignal.timeout(20_000) })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("Neuro feed unavailable");
-        const payload: unknown = await response.json();
-        const data = parseNeuroFeedResponse(payload);
-        const healthy = data.sources.every((source) => source.status === "ready");
-        cached = healthy ? { data, expiresAt: Date.now() + CACHE_TTL } : null;
-        return data;
-      }).finally(() => { pending = null; });
+function readStorageCache(maxAgeMs: number): { data: NeuroFeedResponse; updatedAt: number } | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return null;
+    if (Date.now() - record.updatedAt >= maxAgeMs) return null;
+    return { data: parseNeuroFeedResponse(record.data), updatedAt: record.updatedAt };
+  } catch {
+    return null;
   }
-  return pending;
+}
+
+function writeStorageCache(data: NeuroFeedResponse, updatedAt: number): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ data, updatedAt }));
+  } catch {
+    // Ignore storage quota / privacy errors.
+  }
+}
+
+export function getCachedNeuroFeed(): NeuroFeedResponse | null {
+  if (cached && Date.now() - cached.updatedAt < CACHE_TTL) return cached.data;
+  const stored = readStorageCache(CACHE_TTL);
+  if (stored) {
+    cached = stored;
+    return cached.data;
+  }
+  return null;
+}
+
+export function getStaleCachedNeuroFeed(): NeuroFeedResponse | null {
+  const fresh = getCachedNeuroFeed();
+  if (fresh) return fresh;
+  if (cached && Date.now() - cached.updatedAt < STALE_TTL) return cached.data;
+  const stored = readStorageCache(STALE_TTL);
+  return stored ? stored.data : null;
+}
+
+export function fetchNeuroFeed(refresh = false): Promise<NeuroFeedResponse> {
+  if (!refresh) {
+    const fresh = getCachedNeuroFeed();
+    if (fresh) return Promise.resolve(fresh);
+  }
+  if (!refresh && pending) return pending;
+  const promise = fetch("/api/neuro-feed", {
+    cache: refresh ? "no-cache" : "default",
+    signal: AbortSignal.timeout(20_000),
+  })
+    .then(async (response) => {
+      if (!response.ok) throw new Error("Neuro feed unavailable");
+      const payload: unknown = await response.json();
+      const data = parseNeuroFeedResponse(payload);
+      const healthy = data.sources.every((source) => source.status === "ready");
+      if (healthy) {
+        const updatedAt = Date.now();
+        cached = { data, updatedAt };
+        writeStorageCache(data, updatedAt);
+      } else if (refresh) {
+        cached = null;
+      }
+      return data;
+    })
+    .finally(() => {
+      if (pending === promise) pending = null;
+    });
+  pending = promise;
+  return promise;
+}
+
+export function prefetchNeuroFeed(): void {
+  void fetchNeuroFeed(false).catch(() => {
+    // Silent best-effort tab prefetch.
+  });
 }

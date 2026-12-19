@@ -31,6 +31,7 @@ import { m, useReducedMotion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { AsciiWhales } from '../components/AsciiWhales';
 import { SiteFooter } from '../components/SiteFooter';
+import { cardRiseProps } from '../lib/motion';
 import {
   academicProfile,
   type AcademicLink,
@@ -335,7 +336,10 @@ export const AcademicHome = () => {
 
       <div className="relative z-10 mx-auto w-full max-w-[920px] px-5 pb-8 pt-8 text-left sm:px-6 sm:pt-11">
         {/* 1. Hero Profile Split */}
-        <header className="grid grid-cols-1 items-start gap-5 border-b border-ts-hairline pb-5 md:grid-cols-[224px_1fr] md:gap-7">
+        <m.header
+          {...cardRiseProps(reduceMotion, 0, { distance: 18 })}
+          className="grid grid-cols-1 items-start gap-5 border-b border-ts-hairline pb-5 md:grid-cols-[224px_1fr] md:gap-7"
+        >
           {/* Left Portrait + Glass Icon Dock + Email */}
           <div className="w-full max-w-[224px] md:max-w-none">
             <div className="liquid-glass-thick relative aspect-square w-full overflow-hidden rounded-[20px] ring-1 ring-inset ring-black/5 dark:ring-white/10">
@@ -551,11 +555,16 @@ export const AcademicHome = () => {
               </div>
             )}
           </div>
-        </header>
+        </m.header>
 
         {/* 2. News */}
         {academicProfile.news.length > 0 && (
-          <section id="news" aria-labelledby="heading-news" className="border-b border-ts-hairline py-5">
+          <m.section
+            {...cardRiseProps(reduceMotion, 0, { inView: true, distance: 16 })}
+            id="news"
+            aria-labelledby="heading-news"
+            className="border-b border-ts-hairline py-5"
+          >
             <div className="flex items-center justify-between gap-4">
               <h2 id="heading-news" className="font-editorial text-xl font-medium tracking-[-0.015em] text-ts-ink sm:text-[1.375rem]">
                 News
@@ -580,7 +589,7 @@ export const AcademicHome = () => {
                 </li>
               ))}
             </ul>
-          </section>
+          </m.section>
         )}
 
         {/* 3. Publications */}
@@ -638,10 +647,7 @@ export const AcademicHome = () => {
                 return (
                   <m.article
                     key={pub.id}
-                    initial={reduceMotion ? false : { opacity: 0, y: 10 }}
-                    whileInView={reduceMotion ? undefined : { opacity: 1, y: 0 }}
-                    viewport={{ once: true, amount: 0.15 }}
-                    transition={{ duration: 0.3, delay: index * 0.04, ease: 'easeOut' }}
+                    {...cardRiseProps(reduceMotion, index, { inView: true, distance: 16, duration: 0.4, step: 0.045 })}
                     className="grid grid-cols-1 items-start gap-5 py-4 first:pt-0 last:pb-0 md:grid-cols-[224px_1fr] md:gap-7"
                   >
                     <div
@@ -843,9 +849,9 @@ export const AcademicHome = () => {
             </div>
 
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {academicProfile.projects.map((project) => {
+              {academicProfile.projects.map((project, index) => {
                 const cardClass =
-                  'liquid-glass-thin group flex flex-col justify-between gap-2.5 rounded-2xl p-3.5 transition-all duration-200 motion-safe:hover:-translate-y-0.5 hover:border-[var(--ts-accent-border)] hover:shadow-[var(--liquid-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary';
+                  'liquid-glass-thin group flex h-full flex-col justify-between gap-2.5 rounded-2xl p-3.5 transition-all duration-200 motion-safe:hover:-translate-y-0.5 hover:border-[var(--ts-accent-border)] hover:shadow-[var(--liquid-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary';
                 const cardBody = (
                   <>
                     <div>
@@ -879,20 +885,23 @@ export const AcademicHome = () => {
                   </>
                 );
 
-                return project.external ? (
-                  <a
-                    key={project.id}
-                    href={project.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={cardClass}
-                  >
-                    {cardBody}
-                  </a>
-                ) : (
-                  <Link key={project.id} to={project.href} className={cardClass}>
-                    {cardBody}
-                  </Link>
+                return (
+                  <m.div key={project.id} {...cardRiseProps(reduceMotion, index, { inView: true })}>
+                    {project.external ? (
+                      <a
+                        href={project.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={cardClass}
+                      >
+                        {cardBody}
+                      </a>
+                    ) : (
+                      <Link to={project.href} className={cardClass}>
+                        {cardBody}
+                      </Link>
+                    )}
+                  </m.div>
                 );
               })}
             </div>
@@ -913,10 +922,14 @@ export const AcademicHome = () => {
                   <span>Education</span>
                 </h2>
                 <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {academicProfile.education.map((entry) => {
+                  {academicProfile.education.map((entry, index) => {
                     const isUndergrad = entry.accent === 'accent2' || entry.id === 'edu-bs';
                     return (
-                      <div key={entry.id} className="liquid-glass-thin flex items-start justify-between gap-3 rounded-2xl p-3.5 transition-all duration-200 motion-safe:hover:-translate-y-0.5 hover:border-[var(--ts-accent-border)] hover:shadow-[var(--liquid-shadow)]">
+                      <m.div
+                        key={entry.id}
+                        {...cardRiseProps(reduceMotion, index, { inView: true })}
+                        className="liquid-glass-thin flex items-start justify-between gap-3 rounded-2xl p-3.5 transition-all duration-200 motion-safe:hover:-translate-y-0.5 hover:border-[var(--ts-accent-border)] hover:shadow-[var(--liquid-shadow)]"
+                      >
                         <div className="flex min-w-0 items-start gap-2.5">
                           <div className="liquid-glass-thin mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg">
                             {isUndergrad ? (
@@ -939,7 +952,7 @@ export const AcademicHome = () => {
                         <span className="liquid-glass-thin shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums text-ts-body">
                           {entry.period}
                         </span>
-                      </div>
+                      </m.div>
                     );
                   })}
                 </div>

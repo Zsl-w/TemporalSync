@@ -2,16 +2,52 @@ import { parseNewsCards, parseHotTopicCards, type HotTopicItem, type NewsItem } 
 
 export type { HotTopicItem, NewsItem };
 
+const CACHE_TTL = 5 * 60 * 1000;
+const STALE_TTL = 24 * 60 * 60 * 1000;
+const NEWS_STORAGE_KEY = "ts-feed-cache:ai-news";
+const TOPICS_STORAGE_KEY = "ts-feed-cache:ai-hot-topics";
+
 let cachedNews: NewsItem[] | null = null;
 let cachedHotTopics: HotTopicItem[] | null = null;
-const CACHE_TTL = 5 * 60 * 1000;
 let newsUpdatedAt = 0;
 let topicsUpdatedAt = 0;
 let newsPromise: Promise<NewsItem[]> | null = null;
 let hotTopicsPromise: Promise<HotTopicItem[]> | null = null;
 
-async function requestItems<T>(endpoint: string, parse: (value: unknown) => T[]): Promise<T[]> {
-  const response = await fetch(endpoint, { signal: AbortSignal.timeout(15_000) });
+function readStorageCache<T>(
+  storageKey: string,
+  parse: (value: unknown) => T[],
+  maxAgeMs: number,
+): { items: T[]; updatedAt: number } | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return null;
+    if (Date.now() - record.updatedAt >= maxAgeMs) return null;
+    return { items: parse(record.items), updatedAt: record.updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageCache<T>(storageKey: string, items: T[], updatedAt: number): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify({ items, updatedAt }));
+  } catch {
+    // Ignore storage quota / privacy errors.
+  }
+}
+
+async function requestItems<T>(endpoint: string, parse: (value: unknown) => T[], force = false): Promise<T[]> {
+  const response = await fetch(endpoint, {
+    ...(force ? { cache: "no-store" as const } : {}),
+    signal: AbortSignal.timeout(15_000),
+  });
   if (!response.ok) {
     throw new Error(`News API returned ${response.status}`);
   }
@@ -20,44 +56,78 @@ async function requestItems<T>(endpoint: string, parse: (value: unknown) => T[])
   return parse(data);
 }
 
-function loadNews(): Promise<NewsItem[]> {
-  if (getCachedNews()) return Promise.resolve(cachedNews!);
-  if (!newsPromise) {
-    newsPromise = requestItems("/api/ai-news", parseNewsCards)
-      .then((items) => {
-        cachedNews = items;
-        newsUpdatedAt = Date.now();
-        return items;
-      })
-      .finally(() => {
-        newsPromise = null;
-      });
-  }
-  return newsPromise;
+function loadNews(force = false): Promise<NewsItem[]> {
+  if (!force && getCachedNews()) return Promise.resolve(cachedNews!);
+  if (!force && newsPromise) return newsPromise;
+  const promise = requestItems("/api/ai-news", parseNewsCards, force)
+    .then((items) => {
+      const updatedAt = Date.now();
+      cachedNews = items;
+      newsUpdatedAt = updatedAt;
+      writeStorageCache(NEWS_STORAGE_KEY, items, updatedAt);
+      return items;
+    })
+    .finally(() => {
+      if (newsPromise === promise) newsPromise = null;
+    });
+  newsPromise = promise;
+  return promise;
 }
 
-function loadHotTopics(): Promise<HotTopicItem[]> {
-  if (getCachedHotTopics()) return Promise.resolve(cachedHotTopics!);
-  if (!hotTopicsPromise) {
-    hotTopicsPromise = requestItems("/api/ai-hot-topics", parseHotTopicCards)
-      .then((items) => {
-        cachedHotTopics = items;
-        topicsUpdatedAt = Date.now();
-        return items;
-      })
-      .finally(() => {
-        hotTopicsPromise = null;
-      });
-  }
-  return hotTopicsPromise;
+function loadHotTopics(force = false): Promise<HotTopicItem[]> {
+  if (!force && getCachedHotTopics()) return Promise.resolve(cachedHotTopics!);
+  if (!force && hotTopicsPromise) return hotTopicsPromise;
+  const promise = requestItems("/api/ai-hot-topics", parseHotTopicCards, force)
+    .then((items) => {
+      const updatedAt = Date.now();
+      cachedHotTopics = items;
+      topicsUpdatedAt = updatedAt;
+      writeStorageCache(TOPICS_STORAGE_KEY, items, updatedAt);
+      return items;
+    })
+    .finally(() => {
+      if (hotTopicsPromise === promise) hotTopicsPromise = null;
+    });
+  hotTopicsPromise = promise;
+  return promise;
 }
 
 export function getCachedNews(): NewsItem[] | null {
-  return Date.now() - newsUpdatedAt < CACHE_TTL ? cachedNews : null;
+  if (cachedNews && Date.now() - newsUpdatedAt < CACHE_TTL) return cachedNews;
+  const stored = readStorageCache(NEWS_STORAGE_KEY, parseNewsCards, CACHE_TTL);
+  if (stored) {
+    cachedNews = stored.items;
+    newsUpdatedAt = stored.updatedAt;
+    return cachedNews;
+  }
+  return null;
+}
+
+export function getStaleCachedNews(): NewsItem[] | null {
+  const fresh = getCachedNews();
+  if (fresh) return fresh;
+  if (cachedNews && Date.now() - newsUpdatedAt < STALE_TTL) return cachedNews;
+  const stored = readStorageCache(NEWS_STORAGE_KEY, parseNewsCards, STALE_TTL);
+  return stored ? stored.items : null;
 }
 
 export function getCachedHotTopics(): HotTopicItem[] | null {
-  return Date.now() - topicsUpdatedAt < CACHE_TTL ? cachedHotTopics : null;
+  if (cachedHotTopics && Date.now() - topicsUpdatedAt < CACHE_TTL) return cachedHotTopics;
+  const stored = readStorageCache(TOPICS_STORAGE_KEY, parseHotTopicCards, CACHE_TTL);
+  if (stored) {
+    cachedHotTopics = stored.items;
+    topicsUpdatedAt = stored.updatedAt;
+    return cachedHotTopics;
+  }
+  return null;
+}
+
+export function getStaleCachedHotTopics(): HotTopicItem[] | null {
+  const fresh = getCachedHotTopics();
+  if (fresh) return fresh;
+  if (cachedHotTopics && Date.now() - topicsUpdatedAt < STALE_TTL) return cachedHotTopics;
+  const stored = readStorageCache(TOPICS_STORAGE_KEY, parseHotTopicCards, STALE_TTL);
+  return stored ? stored.items : null;
 }
 
 export function prefetchNews(): void {
@@ -66,10 +136,16 @@ export function prefetchNews(): void {
   });
 }
 
-export function fetchNews(): Promise<NewsItem[]> {
-  return loadNews();
+export function prefetchHotTopics(): void {
+  void loadHotTopics().catch((error: unknown) => {
+    console.warn("Hot topics prefetch failed:", error);
+  });
 }
 
-export function fetchHotTopics(): Promise<HotTopicItem[]> {
-  return loadHotTopics();
+export function fetchNews(force = false): Promise<NewsItem[]> {
+  return loadNews(force);
+}
+
+export function fetchHotTopics(force = false): Promise<HotTopicItem[]> {
+  return loadHotTopics(force);
 }

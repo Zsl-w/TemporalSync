@@ -32,7 +32,7 @@ export function buildPaperSearchUrl(now = new Date()): string {
     `FIRST_PDATE:[${start} TO ${end}]`,
   ].join(" AND ");
   const url = new URL("https://www.ebi.ac.uk/europepmc/webservices/rest/search");
-  url.search = new URLSearchParams({ query: `${query} sort_date:y`, format: "json", resultType: "core", pageSize: "60" }).toString();
+  url.search = new URLSearchParams({ query: `${query} sort_date:y`, format: "json", resultType: "core", pageSize: "30" }).toString();
   return url.href;
 }
 

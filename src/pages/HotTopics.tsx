@@ -2,16 +2,21 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import { Brain, Clock, ExternalLink, Radio, RefreshCw, Search, Sparkles, X, Zap } from "lucide-react";
 import { NeuroFeed } from "../components/NeuroFeed";
+import { cardRiseProps } from "../lib/motion";
 import { cn } from "../lib/utils";
 import {
   fetchHotTopics,
   fetchNews,
   getCachedHotTopics,
   getCachedNews,
+  getStaleCachedHotTopics,
+  getStaleCachedNews,
+  prefetchHotTopics,
   type HotTopicItem,
   type NewsItem,
 } from "../services/newsService";
-import { parseHotTopicCards, parseNewsCards, type AihotCategory } from "../../shared/ai-news";
+import { prefetchNeuroFeed } from "../services/neuroFeedService";
+import { type AihotCategory } from "../../shared/ai-news";
 
 type FeedView = "timeline" | "hotspots" | "neuro";
 type CategoryFilter = "all" | Exclude<AihotCategory, "other">;
@@ -52,13 +57,7 @@ const feedCopy = {
   all: "All",
 } as const;
 
-const REFRESH_CACHE_TTL = 5 * 60 * 1000;
-
-async function refreshFeed<T>(endpoint: string, parse: (data: unknown) => T[]): Promise<T[]> {
-  const response = await fetch(endpoint, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
-  if (!response.ok) throw new Error(`News API returned ${response.status}`);
-  return parse(await response.json());
-}
+const TIMELINE_PAGE_SIZE = 30;
 
 const AuthorAvatar = ({ avatarUrl }: { avatarUrl?: string }) => {
   const [failed, setFailed] = useState(false);
@@ -75,18 +74,20 @@ export const HotTopics = () => {
   const reduceMotion = useReducedMotion();
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingRefresh = useRef<FeedView | null>(null);
-  const refreshedNews = useRef<{ items: NewsItem[]; expiresAt: number } | null>(null);
-  const refreshedTopics = useRef<{ items: HotTopicItem[]; expiresAt: number } | null>(null);
+  const initialNews = useMemo(() => getCachedNews() ?? getStaleCachedNews(), []);
+  const initialTopics = useMemo(() => getCachedHotTopics() ?? getStaleCachedHotTopics(), []);
   const [view, setView] = useState<FeedView>("timeline");
-  const [news, setNews] = useState<NewsItem[]>([]);
-  const [hotTopics, setHotTopics] = useState<HotTopicItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [news, setNews] = useState<NewsItem[]>(() => initialNews ?? []);
+  const [hotTopics, setHotTopics] = useState<HotTopicItem[]>(() => initialTopics ?? []);
+  const [loading, setLoading] = useState(() => !initialNews);
+  const [isRevalidating, setIsRevalidating] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [loadingLong, setLoadingLong] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [visibleTimelineCount, setVisibleTimelineCount] = useState(TIMELINE_PAGE_SIZE);
   const t = feedCopy;
 
   useEffect(() => {
@@ -96,55 +97,62 @@ export const HotTopics = () => {
     setLoadingLong(false);
     const force = pendingRefresh.current === view;
     pendingRefresh.current = null;
-    const localNews = refreshedNews.current;
-    const localTopics = refreshedTopics.current;
-    const now = Date.now();
-    const cachedNews = !force && view === "timeline"
-      ? (localNews && localNews.expiresAt > now ? localNews.items : getCachedNews())
-      : null;
-    const cachedTopics = !force && view === "hotspots"
-      ? (localTopics && localTopics.expiresAt > now ? localTopics.items : getCachedHotTopics())
-      : null;
+    const freshNews = !force && view === "timeline" ? getCachedNews() : null;
+    const freshTopics = !force && view === "hotspots" ? getCachedHotTopics() : null;
 
-    if (cachedNews) {
-      setNews(cachedNews);
+    if (freshNews) {
+      setNews(freshNews);
       setLoading(false);
+      setIsRevalidating(false);
       setLoadError(false);
       return;
     }
 
-    if (cachedTopics) {
-      setHotTopics(cachedTopics);
+    if (freshTopics) {
+      setHotTopics(freshTopics);
       setLoading(false);
+      setIsRevalidating(false);
       setLoadError(false);
       return;
+    }
+
+    const staleNews = !force && view === "timeline" ? getStaleCachedNews() : null;
+    const staleTopics = !force && view === "hotspots" ? getStaleCachedHotTopics() : null;
+    const hasExisting = view === "timeline"
+      ? Boolean(staleNews?.length || news.length)
+      : Boolean(staleTopics?.length || hotTopics.length);
+
+    if (staleNews && !news.length) {
+      setNews(staleNews);
+    }
+    if (staleTopics && !hotTopics.length) {
+      setHotTopics(staleTopics);
     }
 
     const load = async () => {
-      hintTimer = setTimeout(() => { if (active) setLoadingLong(true); }, 5000);
-      setLoading(true);
+      if (!hasExisting) {
+        hintTimer = setTimeout(() => { if (active) setLoadingLong(true); }, 5000);
+        setLoading(true);
+      } else {
+        setIsRevalidating(true);
+      }
       setLoadError(false);
       try {
         if (view === "timeline") {
-          const items = await (force ? refreshFeed("/api/ai-news", parseNewsCards) : fetchNews());
-          if (active) {
-            if (force) refreshedNews.current = { items, expiresAt: Date.now() + REFRESH_CACHE_TTL };
-            setNews(items);
-          }
+          const items = await fetchNews(force);
+          if (active) setNews(items);
         } else {
-          const items = await (force ? refreshFeed("/api/ai-hot-topics", parseHotTopicCards) : fetchHotTopics());
-          if (active) {
-            if (force) refreshedTopics.current = { items, expiresAt: Date.now() + REFRESH_CACHE_TTL };
-            setHotTopics(items);
-          }
+          const items = await fetchHotTopics(force);
+          if (active) setHotTopics(items);
         }
       } catch (error) {
         console.error("Failed to fetch AI HOT data:", error);
-        if (active) setLoadError(true);
+        if (active && !hasExisting) setLoadError(true);
       } finally {
         clearTimeout(hintTimer);
         if (active) {
           setLoading(false);
+          setIsRevalidating(false);
           setLoadingLong(false);
         }
       }
@@ -152,7 +160,15 @@ export const HotTopics = () => {
 
     void load();
     return () => { active = false; clearTimeout(hintTimer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadAttempt, view]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      prefetchHotTopics();
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (view === 'neuro') return;
@@ -184,15 +200,22 @@ export const HotTopics = () => {
     [],
   );
 
+  const isFilteringNews = Boolean(searchQuery.trim()) || selectedCategory !== "all";
+  const displayedNews = useMemo(
+    () => (isFilteringNews ? filteredNews : filteredNews.slice(0, visibleTimelineCount)),
+    [filteredNews, isFilteringNews, visibleTimelineCount],
+  );
+  const remainingTimelineCount = Math.max(0, filteredNews.length - displayedNews.length);
+
   const groupedNews = useMemo(() => {
     const groups: Record<string, NewsItem[]> = {};
-    filteredNews.forEach((item) => {
+    displayedNews.forEach((item) => {
       const date = new Date(item.time);
       const label = Number.isNaN(date.getTime()) ? "Earlier" : dateFormatter.format(date);
       (groups[label] ??= []).push(item);
     });
     return Object.entries(groups).map(([dateLabel, items]) => ({ dateLabel, items }));
-  }, [filteredNews, dateFormatter]);
+  }, [displayedNews, dateFormatter]);
 
   const handleRefresh = () => {
     pendingRefresh.current = view;
@@ -225,6 +248,14 @@ export const HotTopics = () => {
                   key={candidate}
                   type="button"
                   onClick={() => { setView(candidate); setSearchQuery(""); }}
+                  onPointerEnter={() => {
+                    if (candidate === "hotspots") prefetchHotTopics();
+                    else if (candidate === "neuro") prefetchNeuroFeed();
+                  }}
+                  onFocus={() => {
+                    if (candidate === "hotspots") prefetchHotTopics();
+                    else if (candidate === "neuro") prefetchNeuroFeed();
+                  }}
                   className={cn(
                     "liquid-pill inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 text-xs font-medium sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary",
                     active && "liquid-pill-active text-ts-ink",
@@ -288,11 +319,11 @@ export const HotTopics = () => {
               type="button"
               aria-label={t.refresh}
               title={t.refresh}
-              disabled={loading}
+              disabled={loading || isRevalidating}
               onClick={handleRefresh}
               className="liquid-btn grid h-11 min-h-11 w-11 shrink-0 place-items-center rounded-full text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary disabled:opacity-60"
             >
-              <RefreshCw size={17} className={loading ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
+              <RefreshCw size={17} className={loading || isRevalidating ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
             </button>
           </div>
         </div>}
@@ -341,10 +372,8 @@ export const HotTopics = () => {
                           {group.items.map((item, index) => (
                             <m.article
                               key={item.id}
-                              initial={reduceMotion ? false : { opacity: 0, y: 20 }}
-                              animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
-                              transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-                              className="liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
+                              {...cardRiseProps(reduceMotion, index, { inView: index >= 4, step: 0.04, maxDelay: 0.2 })}
+                              className="feed-card-opt liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
                             >
                               <div className="flex items-center justify-between gap-3">
                                 <div className="flex min-w-0 items-center gap-2.5">
@@ -370,6 +399,17 @@ export const HotTopics = () => {
                     </AnimatePresence>
                   </div>
                 ))}
+                {remainingTimelineCount > 0 && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleTimelineCount((count) => count + TIMELINE_PAGE_SIZE)}
+                      className="liquid-btn inline-flex min-h-11 items-center rounded-full px-6 text-sm font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                    >
+                      Show more ({remainingTimelineCount} remaining)
+                    </button>
+                  </div>
+                )}
               </div>
             ) : <EmptyState title={t.emptyNewsTitle} description={t.emptyNewsDesc} actionLabel={t.reset} onAction={() => { setSearchQuery(""); setSelectedCategory("all"); }} />
           ) : filteredHotTopics.length > 0 ? (
@@ -377,10 +417,8 @@ export const HotTopics = () => {
               {filteredHotTopics.map((item, index) => (
                 <m.article
                   key={item.id}
-                  initial={reduceMotion ? false : { opacity: 0, y: 20 }}
-                  animate={reduceMotion ? undefined : { opacity: 1, y: 0 }}
-                  transition={{ duration: 0.4, delay: index * 0.04, ease: "easeOut" }}
-                  className="liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
+                  {...cardRiseProps(reduceMotion, index, { inView: index >= 4, step: 0.04, maxDelay: 0.2 })}
+                  className="feed-card-opt liquid-card group flex min-w-0 flex-col rounded-[24px] p-5 motion-reduce:transition-none motion-reduce:hover:transform-none"
                 >
                   <div className="flex items-center justify-between gap-4">
                     <div className="flex min-w-0 items-center gap-2.5">

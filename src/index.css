@@ -222,7 +222,8 @@
   html.theme-swapping .card,
   html.theme-swapping .glass-card,
   html.theme-swapping :is(.liquid-background, .liquid-glass, .liquid-glass-thin, .liquid-glass-thick,
-    .liquid-card, .liquid-nav, .liquid-popover, .liquid-segment, .liquid-pill, .liquid-btn),
+    .liquid-card, .liquid-nav, .liquid-header-scrolled, .liquid-popover, .liquid-segment, .liquid-pill,
+    .nav-ghost-pill, .nav-ghost-pill-active, .blog-tag-chip, .blog-tag-chip-active, .liquid-btn),
   html.theme-swapping .bg-ts-surface,
   html.theme-swapping .bg-ts-surface-elevated,
   html.theme-swapping .bg-ts-canvas {
@@ -413,6 +414,47 @@
     background-image: linear-gradient(160deg var(--in-oklab), var(--liquid-sheen), transparent 64%);
   }
 
+  .liquid-header {
+    background-color: transparent;
+    border-bottom: 1px solid transparent;
+    transition: background-color 240ms ease, border-color 240ms ease, box-shadow 240ms ease, backdrop-filter 240ms ease;
+  }
+
+  .liquid-header-scrolled {
+    background-color: var(--liquid-fill);
+    background-color: color-mix(in oklab, var(--ts-canvas) 76%, transparent);
+    border-bottom-color: var(--ts-hairline);
+    box-shadow: 0 1px 0 var(--liquid-sheen-soft), 0 8px 24px -16px var(--liquid-outline);
+    -webkit-backdrop-filter: blur(22px) saturate(185%);
+    backdrop-filter: blur(22px) saturate(185%);
+  }
+
+  .nav-ghost-pill {
+    border-radius: 9999px;
+    border: 1px solid transparent;
+    color: var(--ts-muted);
+    cursor: pointer;
+    transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+  }
+
+  .nav-ghost-pill:hover {
+    background-color: color-mix(in oklab, var(--ts-ink) 5%, transparent);
+    color: var(--ts-ink);
+  }
+
+  .nav-ghost-pill-active,
+  .nav-ghost-pill-active:hover {
+    background-color: var(--liquid-active-bg);
+    border-color: var(--ts-hairline);
+    color: var(--ts-ink);
+    box-shadow: var(--liquid-specular), 0 1px 6px -2px var(--liquid-outline);
+  }
+
+  .nav-ghost-pill:focus-visible {
+    outline: 2px solid var(--ts-primary-ink);
+    outline-offset: 2px;
+  }
+
   .liquid-popover {
     background-color: var(--liquid-popover-bg);
     --liquid-optics: blur(40px) saturate(210%);
@@ -448,6 +490,39 @@
     background-color: var(--liquid-active-bg);
     color: var(--ts-ink);
     box-shadow: var(--liquid-specular), 0 2px 10px -2px var(--liquid-outline);
+  }
+
+  .blog-tag-list {
+    display: flex;
+    gap: 0.5rem;
+  }
+
+  .feed-card-opt {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 190px;
+  }
+
+  .blog-tag-chip {
+    background-color: var(--liquid-thin);
+    color: var(--ts-muted);
+    border: 1px solid var(--ts-hairline);
+    box-shadow: inset 0 1px 0 var(--liquid-sheen);
+    -webkit-backdrop-filter: blur(16px) saturate(170%);
+    backdrop-filter: blur(16px) saturate(170%);
+  }
+
+  .blog-tag-chip:hover {
+    background-color: var(--liquid-hover-bg);
+    border-color: var(--liquid-rim-hover);
+    color: var(--ts-ink);
+  }
+
+  .blog-tag-chip-active,
+  .blog-tag-chip-active:hover {
+    background-color: var(--liquid-cta);
+    border-color: transparent;
+    color: var(--liquid-cta-ink);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), var(--liquid-shadow);
   }
 
   .liquid-input {
@@ -568,9 +643,16 @@
   }
 }
 
+@media (min-width: 640px) {
+  .blog-tag-list {
+    flex-wrap: wrap;
+    flex-wrap: balance;
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   :is(.liquid-glass, .liquid-glass-thin, .liquid-glass-thick, .liquid-card, .liquid-nav,
-    .liquid-popover, .liquid-segment, .liquid-pill, .liquid-pill-active, .liquid-input,
+    .liquid-popover, .liquid-segment, .liquid-pill, .liquid-pill-active, .blog-tag-chip, .blog-tag-chip-active, .liquid-input,
     .liquid-btn, .liquid-btn-primary, .glass-card, .glass-panel) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -579,15 +661,22 @@
     border: 1px solid var(--liquid-input-edge);
   }
 
-  :is(.liquid-segment, .liquid-pill-active, .liquid-pill:hover, .liquid-input) {
+  :is(.liquid-segment, .liquid-pill-active, .liquid-pill:hover, .nav-ghost-pill:hover, .nav-ghost-pill-active, .blog-tag-chip:hover, .liquid-input) {
     background-color: var(--ts-surface-elevated);
   }
 
-  .liquid-pill-active {
+  .liquid-header-scrolled {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: var(--ts-surface);
+    border-bottom-color: var(--liquid-input-edge);
+  }
+
+  :is(.liquid-pill-active, .nav-ghost-pill-active) {
     border-color: var(--ts-primary-ink);
   }
 
-  .liquid-btn-primary {
+  :is(.liquid-btn-primary, .blog-tag-chip-active, .blog-tag-chip-active:hover) {
     background-color: var(--ts-ink);
     color: var(--ts-canvas);
   }
@@ -599,7 +688,7 @@
 
 @media (forced-colors: active) {
   :is(.liquid-glass, .liquid-glass-thin, .liquid-glass-thick, .liquid-card, .liquid-nav,
-    .liquid-popover, .liquid-segment, .liquid-pill, .liquid-pill-active, .liquid-input, .liquid-btn,
+    .liquid-popover, .liquid-segment, .liquid-pill, .liquid-pill-active, .blog-tag-chip, .blog-tag-chip-active, .liquid-input, .liquid-btn,
     .liquid-btn-primary, .glass-card, .glass-panel) {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -608,7 +697,15 @@
     border: 1px solid CanvasText;
   }
 
-  :is(.liquid-pill-active, .liquid-btn-primary) {
+  .liquid-header-scrolled {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: Canvas;
+    border-bottom-color: CanvasText;
+    box-shadow: none;
+  }
+
+  :is(.liquid-pill-active, .nav-ghost-pill-active, .blog-tag-chip-active, .blog-tag-chip-active:hover, .liquid-btn-primary) {
     forced-color-adjust: auto;
     background-color: Highlight;
     color: HighlightText;

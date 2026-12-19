@@ -1,4 +1,4 @@
-import { parseAINews, parseAIHotTopics } from './ai-news';
+import { parseAINews, parseAIHotTopics, parseHotTopicCards, parseNewsCards } from './ai-news';
 import { completionText, parseConceptJson, parseExplainInput, parseTutorInput } from './lexora-validation';
 import { loadNeuroFeed } from './neuro-feed-server';
 import type { NeuroFeedResponse } from './neuro-feed';
@@ -12,7 +12,23 @@ import {
   verifyReaderSessionCookie,
 } from './reader-auth';
 import type { Concept } from '../src/pages/Lexora/types';
-import { normalizePost } from '../src/lib/blogPosts';
+import { isSafeCoverUrl, isValidBlogId, type BlogPost } from '../src/lib/blogPosts';
+import { extractSafeCoverUrl, getReadTime, markdownToPlainText } from '../src/lib/markdown';
+import {
+  buildBlogAdminSessionCookie,
+  buildClearBlogAdminSessionCookie,
+  createBlogAdminSessionToken,
+  verifyBlogAdminPasscode,
+  verifyBlogAdminSessionCookie,
+} from './blog-auth';
+import {
+  detectImageTypeFromMagicBytes,
+  isValidMediaKey,
+  resolveBlogStore,
+  type BlogStore,
+} from './blog-store';
+import { resolveFeedCacheStore, type FeedCacheStore } from './feed-cache';
+import { parseNeuroFeedResponse } from './neuro-feed';
 
 export interface ApiHandlerOptions {
   fetcher?: typeof fetch;
@@ -20,13 +36,28 @@ export interface ApiHandlerOptions {
   neuroFeedLoader?: () => Promise<NeuroFeedResponse>;
   lexoraRateLimit?: { maxRequests: number; windowMs: number };
   readerAuthRateLimit?: { maxRequests: number; windowMs: number };
+  blogAdminAuthRateLimit?: { maxRequests: number; windowMs: number };
+  blogStore?: BlogStore;
+  feedCacheStore?: FeedCacheStore | null;
   runtime?: string;
 }
 type Environment = Record<string, string | undefined>;
 type RequestContext = { clientIp?: string; runtime?: string };
+const MAX_BLOG_JSON_BYTES = 512 * 1024;
+const MAX_BLOG_MEDIA_BYTES = 4 * 1024 * 1024;
+const MAX_BLOG_TITLE_LEN = 200;
+const MAX_BLOG_SUMMARY_LEN = 600;
+const MAX_BLOG_CONTENT_LEN = 400_000;
+const MAX_BLOG_TAGS = 20;
+const MAX_BLOG_TAG_LEN = 40;
+const MAX_BLOG_USERNAME_LEN = 80;
 const METHODS: Record<string, readonly string[]> = {
   '/api/health': ['GET'], '/api/neuro-feed': ['GET'], '/api/ai-news': ['GET'],
-  '/api/ai-hot-topics': ['GET'], '/api/blogs': ['GET'], '/api/lexora/explain': ['POST'],
+  '/api/ai-hot-topics': ['GET'],
+  '/api/blogs': ['GET', 'POST'],
+  '/api/blogs/admin/auth': ['GET', 'POST', 'DELETE'],
+  '/api/blogs/media': ['POST'],
+  '/api/lexora/explain': ['POST'],
   '/api/lexora/tutor': ['POST'], '/api/content-studio/generate': ['POST'],
   '/api/reader/auth': ['GET', 'POST', 'DELETE'],
   '/api/reader/resolve': ['GET'], '/api/reader/pdf': ['GET'], '/api/reader/ai': ['POST'],
@@ -71,35 +102,78 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   const limits = options.lexoraRateLimit ?? { maxRequests: 20, windowMs: 10 * 60 * 1000 };
   const readerLimits = options.lexoraRateLimit ?? { maxRequests: 120, windowMs: 10 * 60 * 1000 };
   const readerAuthLimits = options.readerAuthRateLimit ?? { maxRequests: 10, windowMs: 15 * 60 * 1000 };
+  const blogWriteLimits = { maxRequests: 60, windowMs: 10 * 60 * 1000 };
+  const blogAdminAuthLimits = options.blogAdminAuthRateLimit ?? { maxRequests: 10, windowMs: 15 * 60 * 1000 };
   const clients = new Map<string, number[]>();
   const readerClients = new Map<string, number[]>();
   const readerAuthClients = new Map<string, number[]>();
+  const blogClients = new Map<string, number[]>();
+  const blogAdminAuthClients = new Map<string, number[]>();
+  let resolvedBlogStore: BlogStore | undefined = options.blogStore;
   const concepts = new Map<string, { value: Concept; time: number }>();
   const ttl = 5 * 60 * 1000;
-  function cachedLoader<T>(url: string, parse: (data: unknown) => T) {
+  const neuroTtl = 60 * 60 * 1000;
+  const neuroStaleWindow = 7 * 24 * 60 * 60 * 1000;
+  const shanghaiDay = (ms: number) => new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  let resolvedFeedCache: FeedCacheStore | null | undefined = options.feedCacheStore;
+  const getFeedCache = (env: Environment, runtime?: string): FeedCacheStore | null => {
+    if (resolvedFeedCache !== undefined) return resolvedFeedCache;
+    resolvedFeedCache = resolveFeedCacheStore(env, runtime);
+    return resolvedFeedCache;
+  };
+  let neuroCached: { value: NeuroFeedResponse; time: number } | undefined;
+  let neuroPending: Promise<NeuroFeedResponse> | undefined;
+
+  function cachedLoader<T>(cacheKey: string, url: string, parse: (data: unknown) => T, parseCached: (data: unknown) => T) {
     let cached: { value: T; time: number } | undefined;
     let pending: Promise<T> | undefined;
-    return async (): Promise<{ value: T; stale: boolean }> => {
-      if (cached && clock() - cached.time < ttl) return { value: cached.value, stale: false };
-      try {
-        if (!pending) {
-          pending = (async () => {
-            const response = await fetcher(url, { signal: AbortSignal.timeout(10_000) });
-            if (!response.ok) throw new Error('UpstreamError');
-            const value = parse(await response.json());
-            cached = { value, time: clock() };
-            return value;
-          })().finally(() => { pending = undefined; });
+    const refreshUpstream = (l2: FeedCacheStore | null): Promise<T> => {
+      if (!pending) {
+        pending = (async () => {
+          const response = await fetcher(url, { signal: AbortSignal.timeout(10_000) });
+          if (!response.ok) throw new Error('UpstreamError');
+          const value = parse(await response.json());
+          const updatedAt = clock();
+          cached = { value, time: updatedAt };
+          if (l2) void l2.set(cacheKey, value, updatedAt).catch(() => {});
+          return value;
+        })().finally(() => { pending = undefined; });
+      }
+      return pending;
+    };
+
+    return async (l2: FeedCacheStore | null): Promise<{ value: T; stale: boolean; cacheSource?: 'L2-HIT' }> => {
+      const now = clock();
+      if (cached && now - cached.time < ttl) return { value: cached.value, stale: false };
+      if (!cached && l2) {
+        try {
+          const entry = await l2.get<unknown>(cacheKey);
+          if (entry) {
+            const parsed = parseCached(entry.value);
+            const age = now - entry.updatedAt;
+            cached = { value: parsed, time: entry.updatedAt };
+            if (age < ttl) {
+              return { value: parsed, stale: false, cacheSource: 'L2-HIT' };
+            }
+            if (age <= ttl + 24 * 60 * 60 * 1000) {
+              void refreshUpstream(l2).catch(() => {});
+              return { value: parsed, stale: true };
+            }
+          }
+        } catch {
+          // Ignore malformed or unreachable L2 entries and fall through to live fetch.
         }
-        return { value: await pending, stale: false };
+      }
+      try {
+        return { value: await refreshUpstream(l2), stale: false };
       } catch (error) {
         if (cached && clock() - cached.time <= ttl + 24 * 60 * 60 * 1000) return { value: cached.value, stale: true };
         throw error;
       }
     };
   }
-  const news = cachedLoader('https://aihot.virxact.com/api/v1/items?mode=selected&window=7d&limit=100&by=timeline', parseAINews);
-  const topics = cachedLoader('https://aihot.virxact.com/api/v1/hot-topics', parseAIHotTopics);
+  const news = cachedLoader('ai-news', 'https://aihot.virxact.com/api/v1/items?mode=selected&window=7d&limit=100&by=timeline', parseAINews, parseNewsCards);
+  const topics = cachedLoader('ai-hot-topics', 'https://aihot.virxact.com/api/v1/hot-topics', parseAIHotTopics, parseHotTopicCards);
 
   return async (request: Request, env: Environment = {}, requestContext: RequestContext = {}): Promise<Response> => {
     const start = clock();
@@ -113,13 +187,16 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       console.error(JSON.stringify({ level: 'error', route, status: 502, elapsedMs: clock() - start, errorType }));
       return json({ error: message }, 502);
     };
-    const allowedMethods = Object.hasOwn(METHODS, route) ? METHODS[route] : undefined;
+    const staticMethods = Object.hasOwn(METHODS, route) ? METHODS[route] : undefined;
+    const mediaKeyMatch = !staticMethods ? route.match(/^\/api\/blogs\/media\/([^/]+)$/) : null;
+    const blogIdMatch = !staticMethods && !mediaKeyMatch ? route.match(/^\/api\/blogs\/([^/]+)$/) : null;
+    const allowedMethods = staticMethods ?? (mediaKeyMatch ? ['GET'] : blogIdMatch ? ['GET', 'PUT', 'DELETE'] : undefined);
     if (!allowedMethods) return json({ error: 'API route not found' }, 404);
     const allowHeader = `${allowedMethods.join(', ')}, OPTIONS`;
     if (request.method === 'OPTIONS') {
       const origin = request.headers.get('Origin');
       const permitted = originAllowed(request, environment);
-      if ((route.startsWith('/api/lexora/') || route === '/api/reader/ai' || route === '/api/reader/auth') && !permitted) {
+      if ((route.startsWith('/api/lexora/') || route === '/api/reader/ai' || route === '/api/reader/auth' || route.startsWith('/api/blogs')) && !permitted) {
         return json({ error: 'Forbidden origin' }, 403);
       }
       return new Response(null, { status: 204, headers: {
@@ -132,44 +209,84 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
     if (route === '/api/health') return json({ ok: true, runtime: requestContext.runtime || options.runtime || 'web', timestamp: new Date(clock()).toISOString() });
     if (route === '/api/content-studio/generate') return json({ error: 'Content Studio 已迁移至独立服务。' }, 410);
     if (route === '/api/neuro-feed') {
+      const runtime = requestContext.runtime || options.runtime;
+      const l2 = options.neuroFeedLoader ? (options.feedCacheStore ?? null) : getFeedCache(env, runtime);
+      const runNeuroRefresh = (store: FeedCacheStore | null): Promise<NeuroFeedResponse> => {
+        if (!neuroPending) {
+          neuroPending = (options.neuroFeedLoader ?? loadNeuroFeed)()
+            .then((feed) => {
+              const healthy = feed.sources.every((s) => s.status === 'ready');
+              if (healthy) {
+                const updatedAt = clock();
+                neuroCached = { value: feed, time: updatedAt };
+                if (store) void store.set('neuro-feed', feed, updatedAt).catch(() => {});
+              }
+              return feed;
+            })
+            .finally(() => { neuroPending = undefined; });
+        }
+        return neuroPending;
+      };
       try {
-        const feed = await (options.neuroFeedLoader ?? loadNeuroFeed)();
-        return json(feed, 200, { 'Cache-Control': feed.sources.every((s) => s.status === 'ready') ?
-          `public, s-maxage=300, max-age=60, ${REVALIDATE}` : 'no-store' });
+        if (l2) {
+          const now = clock();
+          if (neuroCached && now - neuroCached.time < neuroTtl && shanghaiDay(neuroCached.time) === shanghaiDay(now)) {
+            return json(neuroCached.value, 200, {
+              'Cache-Control': `public, s-maxage=300, max-age=60, ${REVALIDATE}`,
+              'X-Response-Time': String(clock() - start),
+            });
+          }
+          if (!neuroCached) {
+            try {
+              const entry = await l2.get<unknown>('neuro-feed');
+              if (entry) {
+                const parsed = parseNeuroFeedResponse(entry.value);
+                const age = now - entry.updatedAt;
+                neuroCached = { value: parsed, time: entry.updatedAt };
+                if (age < neuroTtl && shanghaiDay(entry.updatedAt) === shanghaiDay(now)) {
+                  return json(parsed, 200, {
+                    'Cache-Control': `public, s-maxage=300, max-age=60, ${REVALIDATE}`,
+                    'X-Cache': 'L2-HIT',
+                    'X-Response-Time': String(clock() - start),
+                  });
+                }
+                if (age <= neuroStaleWindow) {
+                  void runNeuroRefresh(l2).catch(() => {});
+                  return json(parsed, 200, {
+                    'Cache-Control': `public, max-age=30, ${REVALIDATE}`,
+                    'X-Cache': 'STALE',
+                    'X-Response-Time': String(clock() - start),
+                  });
+                }
+              }
+            } catch {
+              // Ignore malformed/unreachable L2 entry and fetch live.
+            }
+          }
+        }
+        const feed = await runNeuroRefresh(l2);
+        return json(feed, 200, {
+          'Cache-Control': feed.sources.every((s) => s.status === 'ready')
+            ? `public, s-maxage=300, max-age=60, ${REVALIDATE}`
+            : 'no-store',
+          'X-Response-Time': String(clock() - start),
+        });
       } catch (error) { return fail(error, 'Failed to fetch neuro feed'); }
     }
     if (route === '/api/ai-news' || route === '/api/ai-hot-topics') {
       const isNews = route === '/api/ai-news';
+      const runtime = requestContext.runtime || options.runtime;
+      const l2 = getFeedCache(env, runtime);
       try {
-        const result = await (isNews ? news() : topics());
+        const result = await (isNews ? news(l2) : topics(l2));
+        const cacheHeader = result.stale ? 'STALE' : result.cacheSource;
         return json(result.value, 200, {
           'Cache-Control': result.stale ? `public, max-age=30, ${REVALIDATE}` :
             `public, s-maxage=${isNews ? 60 : 300}, max-age=${isNews ? 60 : 300}, ${REVALIDATE}`,
-          'X-Response-Time': String(clock() - start), ...(result.stale ? { 'X-Cache': 'STALE' } : {}),
+          'X-Response-Time': String(clock() - start), ...(cacheHeader ? { 'X-Cache': cacheHeader } : {}),
         });
       } catch (error) { return fail(error, isNews ? 'Failed to fetch news' : 'Failed to fetch hot topics'); }
     }
-    if (route === '/api/blogs') {
-      const url = env.VITE_SUPABASE_URL || env.SUPABASE_URL || setting('VITE_SUPABASE_URL') || setting('SUPABASE_URL');
-      const key = env.VITE_SUPABASE_ANON_KEY || env.SUPABASE_ANON_KEY || setting('VITE_SUPABASE_ANON_KEY') || setting('SUPABASE_ANON_KEY');
-      if (!url || !key) return json({ error: 'Supabase credentials are not configured on server.' }, 500);
-      try {
-        const response = await fetcher(`${url.replace(/\/$/, '')}/rest/v1/blogs?select=id,title,summary,tags,content,userId,userName,createdAt,updatedAt&order=createdAt.desc&limit=100`, {
-          signal: AbortSignal.timeout(10_000), headers: { apikey: key, Authorization: `Bearer ${key}`, Accept: 'application/json' },
-        });
-        if (!response.ok) throw new Error('UpstreamError');
-        const rows: unknown = await response.json();
-        if (!Array.isArray(rows)) throw new TypeError('Invalid blogs');
-        return json(rows.map(normalizePost).filter((row) => row !== null), 200, {
-          'Cache-Control': 'public, s-maxage=300, max-age=60, stale-while-revalidate=600',
-        });
-      } catch (error) { return fail(error, 'Failed to fetch blogs from Supabase'); }
-    }
-    const readerPasscode = (setting('READER_ACCESS_PASSCODE') || '').trim();
-    const isReaderAuthorized = async (): Promise<boolean> => {
-      if (!readerPasscode) return false;
-      return verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock());
-    };
     const clientIp = ['eo-connecting-ip', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']
       .map((header) => request.headers.get(header)?.split(',')[0].trim()).find(Boolean) || requestContext.clientIp || 'unknown';
     const checkRateLimit = (bucket: Map<string, number[]>, limit: { maxRequests: number; windowMs: number }): Response | null => {
@@ -192,6 +309,372 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       return null;
     };
 
+    if (route === '/api/blogs' || route.startsWith('/api/blogs/')) {
+      const blogAdminPasscode = (setting('BLOG_ADMIN_PASSCODE') || '').trim();
+      const isBlogAdmin = async (): Promise<boolean> => {
+        if (!blogAdminPasscode) return false;
+        return verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock());
+      };
+      const getBlogStore = (): BlogStore => {
+        if (!resolvedBlogStore) {
+          resolvedBlogStore = resolveBlogStore({
+            BLOG_BLOB_STORE: setting('BLOG_BLOB_STORE'),
+            EDGEONE_PROJECT_ID: setting('EDGEONE_PROJECT_ID'),
+            EDGEONE_API_TOKEN: setting('EDGEONE_API_TOKEN'),
+            LOCAL_BLOG_STORE_DIR: setting('LOCAL_BLOG_STORE_DIR'),
+          }, requestContext.runtime || options.runtime);
+        }
+        return resolvedBlogStore;
+      };
+      const decodeSegment = (segment: string): string | null => {
+        try { return decodeURIComponent(segment); } catch { return null; }
+      };
+      const failBlog = (error: unknown, message: string): Response => {
+        const errorType = error instanceof Error && ['QuotaExceededError', 'RateLimitedError'].includes(error.name)
+          ? error.name
+          : 'BlogStoreError';
+        console.error(JSON.stringify({ level: 'error', route, status: 500, elapsedMs: clock() - start, errorType }));
+        return json({ error: message }, 500);
+      };
+      const readBlogJson = async (): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> => {
+        let raw: string;
+        try {
+          raw = await request.text();
+        } catch {
+          return { ok: false, response: json({ error: 'Invalid JSON body' }, 400) };
+        }
+        if (new TextEncoder().encode(raw).byteLength > MAX_BLOG_JSON_BYTES) {
+          return { ok: false, response: json({ error: 'Request body too large' }, 413) };
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return { ok: false, response: json({ error: 'Invalid JSON body' }, 400) };
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { ok: false, response: json({ error: 'Invalid JSON body' }, 400) };
+        }
+        return { ok: true, value: parsed as Record<string, unknown> };
+      };
+      const parseTags = (raw: unknown): { ok: true; tags: string[] } | { ok: false; error: string } => {
+        if (!Array.isArray(raw)) return { ok: false, error: 'Tags must be an array of strings.' };
+        if (raw.length > MAX_BLOG_TAGS) return { ok: false, error: `At most ${MAX_BLOG_TAGS} tags are allowed.` };
+        const seen = new Set<string>();
+        const tags: string[] = [];
+        for (const item of raw) {
+          if (typeof item !== 'string') return { ok: false, error: 'Tags must be an array of strings.' };
+          const tag = item.trim();
+          if (!tag || tag.length > MAX_BLOG_TAG_LEN) {
+            return { ok: false, error: `Each tag must be 1 to ${MAX_BLOG_TAG_LEN} characters.` };
+          }
+          if (!seen.has(tag)) {
+            seen.add(tag);
+            tags.push(tag);
+          }
+        }
+        return { ok: true, tags };
+      };
+      const parseIsoDate = (raw: unknown): string | null => {
+        if (typeof raw !== 'string') return null;
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        const ms = Date.parse(trimmed);
+        if (Number.isNaN(ms)) return null;
+        return new Date(ms).toISOString();
+      };
+      const buildSummaryFallback = (content: string): string =>
+        markdownToPlainText(content).replace(/\s+/g, ' ').trim().slice(0, 120);
+
+      if (route === '/api/blogs/admin/auth') {
+        const secure = isSecureRequest(request);
+        if (request.method === 'GET') {
+          const configured = Boolean(blogAdminPasscode);
+          const authenticated = configured
+            ? await verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock())
+            : false;
+          return json({ authenticated, configured });
+        }
+        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (request.method === 'DELETE') {
+          return json({ authenticated: false }, 200, { 'Set-Cookie': buildClearBlogAdminSessionCookie(secure) });
+        }
+        const limited = checkRateLimit(blogAdminAuthClients, blogAdminAuthLimits);
+        if (limited) return limited;
+        if (!blogAdminPasscode) {
+          return json({ error: 'Blog admin passcode is not configured on server.' }, 503);
+        }
+        let authBody: unknown;
+        try {
+          const raw = await request.text();
+          if (new TextEncoder().encode(raw).byteLength > 4 * 1024) return json({ error: 'Request body too large' }, 413);
+          authBody = JSON.parse(raw);
+        } catch {
+          return json({ error: 'Invalid JSON body' }, 400);
+        }
+        const candidate = typeof authBody === 'object' && authBody !== null && 'passcode' in authBody
+          ? (authBody as { passcode?: unknown }).passcode
+          : undefined;
+        if (typeof candidate !== 'string' || !candidate.trim() || candidate.length > 256) {
+          return json({ error: 'Passcode is required.' }, 400);
+        }
+        if (!(await verifyBlogAdminPasscode(candidate, blogAdminPasscode))) {
+          return json({ error: 'Invalid passcode.' }, 401);
+        }
+        const token = await createBlogAdminSessionToken(blogAdminPasscode, clock());
+        return json({ authenticated: true }, 200, { 'Set-Cookie': buildBlogAdminSessionCookie(token, secure) });
+      }
+
+      if (route === '/api/blogs/media' && request.method === 'POST') {
+        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
+        const limited = checkRateLimit(blogClients, blogWriteLimits);
+        if (limited) return limited;
+        const contentLength = Number(request.headers.get('Content-Length') || '');
+        if (Number.isFinite(contentLength) && contentLength > MAX_BLOG_MEDIA_BYTES) {
+          return json({ error: 'Image exceeds 4 MB limit.' }, 413);
+        }
+        let buffer: ArrayBuffer;
+        try {
+          buffer = await request.arrayBuffer();
+        } catch {
+          return json({ error: 'Failed to read image upload.' }, 400);
+        }
+        if (buffer.byteLength === 0) return json({ error: 'Image file is empty.' }, 400);
+        if (buffer.byteLength > MAX_BLOG_MEDIA_BYTES) return json({ error: 'Image exceeds 4 MB limit.' }, 413);
+        const bytes = new Uint8Array(buffer);
+        const detected = detectImageTypeFromMagicBytes(bytes);
+        if (!detected) return json({ error: 'Unsupported or invalid image file.' }, 400);
+        const declaredType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+        if (!declaredType || declaredType !== detected.contentType) {
+          return json({ error: 'Image Content-Type does not match file signature.' }, 400);
+        }
+        const random = new Uint8Array(4);
+        globalThis.crypto.getRandomValues(random);
+        const hex = Array.from(random, (b) => b.toString(16).padStart(2, '0')).join('');
+        const key = `${clock()}-${hex}.${detected.ext}`;
+        try {
+          await getBlogStore().putMedia(key, bytes, detected.contentType);
+          return json({
+            key,
+            url: `/api/blogs/media/${key}`,
+            contentType: detected.contentType,
+            size: bytes.byteLength,
+          }, 201);
+        } catch (error) { return failBlog(error, 'Failed to store blog image.'); }
+      }
+
+      if (mediaKeyMatch && request.method === 'GET') {
+        const key = decodeSegment(mediaKeyMatch[1]);
+        if (!key || !isValidMediaKey(key)) return json({ error: 'Invalid media key.' }, 400);
+        try {
+          const media = await getBlogStore().getMedia(key);
+          if (!media) return json({ error: 'Media not found.' }, 404);
+          const body = new Uint8Array(media.bytes.byteLength);
+          body.set(media.bytes);
+          return new Response(body.buffer, {
+            status: 200,
+            headers: {
+              'Content-Type': media.contentType,
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+            },
+          });
+        } catch (error) { return failBlog(error, 'Failed to load blog image.'); }
+      }
+
+      if (route === '/api/blogs' && request.method === 'GET') {
+        const fresh = new URL(request.url).searchParams.get('fresh') === '1';
+        const cacheControl = fresh || await isBlogAdmin()
+          ? 'private, no-store'
+          : 'public, s-maxage=60, max-age=30, stale-while-revalidate=300';
+        try {
+          const summaries = await getBlogStore().listSummaries();
+          return json(summaries, 200, { 'Cache-Control': cacheControl });
+        } catch (error) { return failBlog(error, 'Failed to fetch blogs.'); }
+      }
+
+      if (route === '/api/blogs' && request.method === 'POST') {
+        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
+        const limited = checkRateLimit(blogClients, blogWriteLimits);
+        if (limited) return limited;
+        const parsed = await readBlogJson();
+        if (!parsed.ok) return parsed.response;
+        const doc = parsed.value;
+        const title = typeof doc.title === 'string' ? doc.title.trim() : '';
+        if (!title || title.length > MAX_BLOG_TITLE_LEN) {
+          return json({ error: `Title must be 1 to ${MAX_BLOG_TITLE_LEN} characters.` }, 400);
+        }
+        const content = typeof doc.content === 'string' ? doc.content : '';
+        if (!content.trim() || content.length > MAX_BLOG_CONTENT_LEN) {
+          return json({ error: `Content must be 1 to ${MAX_BLOG_CONTENT_LEN} characters.` }, 400);
+        }
+        let summary: string;
+        if (doc.summary === undefined || doc.summary === null || (typeof doc.summary === 'string' && !doc.summary.trim())) {
+          summary = buildSummaryFallback(content);
+        } else if (typeof doc.summary === 'string' && doc.summary.trim().length <= MAX_BLOG_SUMMARY_LEN) {
+          summary = doc.summary.trim();
+        } else {
+          return json({ error: `Summary must be at most ${MAX_BLOG_SUMMARY_LEN} characters.` }, 400);
+        }
+        let tags: string[] = [];
+        if (doc.tags !== undefined) {
+          const tagResult = parseTags(doc.tags);
+          if (!tagResult.ok) return json({ error: tagResult.error }, 400);
+          tags = tagResult.tags;
+        }
+        let id: string;
+        if (doc.id === undefined || doc.id === null || doc.id === '') {
+          id = globalThis.crypto.randomUUID();
+        } else if (typeof doc.id === 'string' && isValidBlogId(doc.id)) {
+          id = doc.id;
+        } else {
+          return json({ error: 'Invalid blog id.' }, 400);
+        }
+        const nowIso = new Date(clock()).toISOString();
+        let createdAt = nowIso;
+        if (doc.createdAt !== undefined && doc.createdAt !== null && doc.createdAt !== '') {
+          const parsedDate = parseIsoDate(doc.createdAt);
+          if (!parsedDate) return json({ error: 'Invalid createdAt timestamp.' }, 400);
+          createdAt = parsedDate;
+        }
+        let userName = 'Admin';
+        if (doc.userName !== undefined && doc.userName !== null && doc.userName !== '') {
+          if (typeof doc.userName !== 'string' || doc.userName.trim().length > MAX_BLOG_USERNAME_LEN) {
+            return json({ error: `Author name must be at most ${MAX_BLOG_USERNAME_LEN} characters.` }, 400);
+          }
+          userName = doc.userName.trim() || 'Admin';
+        }
+        const post: BlogPost = {
+          id,
+          title,
+          summary,
+          tags,
+          coverUrl: isSafeCoverUrl(doc.coverUrl) ?? extractSafeCoverUrl(content),
+          readTime: getReadTime(content, false),
+          content,
+          userId: 'admin',
+          userName,
+          createdAt,
+          updatedAt: nowIso,
+        };
+        try {
+          const saved = await getBlogStore().savePost(post);
+          return json(saved, 201);
+        } catch (error) { return failBlog(error, 'Failed to save blog post.'); }
+      }
+
+      if (blogIdMatch) {
+        const id = decodeSegment(blogIdMatch[1]);
+        if (!id || !isValidBlogId(id)) return json({ error: 'Invalid blog id.' }, 400);
+
+        if (request.method === 'GET') {
+          const fresh = new URL(request.url).searchParams.get('fresh') === '1';
+          const cacheControl = fresh || await isBlogAdmin()
+            ? 'private, no-store'
+            : 'public, s-maxage=300, max-age=60, stale-while-revalidate=600';
+          try {
+            const post = await getBlogStore().getPost(id);
+            if (!post) return json({ error: 'Blog post not found.' }, 404);
+            return json(post, 200, { 'Cache-Control': cacheControl });
+          } catch (error) { return failBlog(error, 'Failed to fetch blog post.'); }
+        }
+
+        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
+        const limited = checkRateLimit(blogClients, blogWriteLimits);
+        if (limited) return limited;
+
+        if (request.method === 'DELETE') {
+          try {
+            const deleted = await getBlogStore().deletePost(id);
+            if (!deleted) return json({ error: 'Blog post not found.' }, 404);
+            return json({ deleted: true, id }, 200);
+          } catch (error) { return failBlog(error, 'Failed to delete blog post.'); }
+        }
+
+        if (request.method === 'PUT') {
+          const parsed = await readBlogJson();
+          if (!parsed.ok) return parsed.response;
+          const doc = parsed.value;
+          let existing: BlogPost | null;
+          try {
+            existing = await getBlogStore().getPost(id);
+          } catch (error) { return failBlog(error, 'Failed to fetch blog post.'); }
+          if (!existing) return json({ error: 'Blog post not found.' }, 404);
+
+          let title = existing.title;
+          if (doc.title !== undefined) {
+            title = typeof doc.title === 'string' ? doc.title.trim() : '';
+            if (!title || title.length > MAX_BLOG_TITLE_LEN) {
+              return json({ error: `Title must be 1 to ${MAX_BLOG_TITLE_LEN} characters.` }, 400);
+            }
+          }
+          let content = existing.content;
+          if (doc.content !== undefined) {
+            content = typeof doc.content === 'string' ? doc.content : '';
+            if (!content.trim() || content.length > MAX_BLOG_CONTENT_LEN) {
+              return json({ error: `Content must be 1 to ${MAX_BLOG_CONTENT_LEN} characters.` }, 400);
+            }
+          }
+          let summary = existing.summary;
+          if (doc.summary !== undefined) {
+            if (doc.summary === null || (typeof doc.summary === 'string' && !doc.summary.trim())) {
+              summary = buildSummaryFallback(content);
+            } else if (typeof doc.summary === 'string' && doc.summary.trim().length <= MAX_BLOG_SUMMARY_LEN) {
+              summary = doc.summary.trim();
+            } else {
+              return json({ error: `Summary must be at most ${MAX_BLOG_SUMMARY_LEN} characters.` }, 400);
+            }
+          }
+          let tags = existing.tags;
+          if (doc.tags !== undefined) {
+            const tagResult = parseTags(doc.tags);
+            if (!tagResult.ok) return json({ error: tagResult.error }, 400);
+            tags = tagResult.tags;
+          }
+          let createdAt = existing.createdAt;
+          if (doc.createdAt !== undefined && doc.createdAt !== null && doc.createdAt !== '') {
+            const parsedDate = parseIsoDate(doc.createdAt);
+            if (!parsedDate) return json({ error: 'Invalid createdAt timestamp.' }, 400);
+            createdAt = parsedDate;
+          }
+          let userName = existing.userName;
+          if (doc.userName !== undefined && doc.userName !== null && doc.userName !== '') {
+            if (typeof doc.userName !== 'string' || doc.userName.trim().length > MAX_BLOG_USERNAME_LEN) {
+              return json({ error: `Author name must be at most ${MAX_BLOG_USERNAME_LEN} characters.` }, 400);
+            }
+            userName = doc.userName.trim() || existing.userName;
+          }
+          const updated: BlogPost = {
+            id,
+            title,
+            summary,
+            tags,
+            coverUrl: doc.coverUrl !== undefined
+              ? (isSafeCoverUrl(doc.coverUrl) ?? extractSafeCoverUrl(content))
+              : extractSafeCoverUrl(content),
+            readTime: getReadTime(content, false),
+            content,
+            userId: existing.userId || 'admin',
+            userName,
+            createdAt,
+            updatedAt: new Date(clock()).toISOString(),
+          };
+          try {
+            const saved = await getBlogStore().savePost(updated);
+            return json(saved, 200);
+          } catch (error) { return failBlog(error, 'Failed to update blog post.'); }
+        }
+      }
+    }
+
+    const readerPasscode = (setting('READER_ACCESS_PASSCODE') || '').trim();
+    const isReaderAuthorized = async (): Promise<boolean> => {
+      if (!readerPasscode) return false;
+      return verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock());
+    };
     if (route === '/api/reader/auth') {
       const secure = isSecureRequest(request);
       if (request.method === 'GET') {

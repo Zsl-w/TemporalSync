@@ -1,14 +1,74 @@
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
-import { hasAdminRole } from '../src/lib/auth';
+import {
+  BLOG_ADMIN_SESSION_COOKIE,
+  BLOG_ADMIN_SESSION_TTL_MS,
+  buildBlogAdminSessionCookie,
+  buildClearBlogAdminSessionCookie,
+  createBlogAdminSessionToken,
+  verifyBlogAdminPasscode,
+  verifyBlogAdminSessionCookie,
+} from '../shared/blog-auth';
+import { createReaderSessionToken } from '../shared/reader-auth';
+import { detectImageTypeFromMagicBytes } from '../shared/blog-store';
 import { parseStoredPosts } from '../src/lib/blogPosts';
 
-test('accepts only the server-controlled admin role', () => {
-  assert.equal(hasAdminRole({ app_metadata: { role: 'admin' } }), true);
-  assert.equal(hasAdminRole({ app_metadata: { role: 'editor' } }), false);
-  assert.equal(hasAdminRole({ app_metadata: {}, user_metadata: { role: 'admin' } } as never), false);
-  assert.equal(hasAdminRole(null), false);
+test('blog admin passcode and HMAC cookie enforce tamper, expiry and domain isolation', async () => {
+  const passcode = 'correct-horse-battery-staple';
+  const now = 1_700_000_000_000;
+
+  assert.equal(await verifyBlogAdminPasscode(passcode, passcode), true);
+  assert.equal(await verifyBlogAdminPasscode('wrong-pass', passcode), false);
+  assert.equal(await verifyBlogAdminPasscode('', passcode), false);
+  assert.equal(await verifyBlogAdminPasscode(passcode, '   '), false);
+
+  const token = await createBlogAdminSessionToken(passcode, now);
+  const cookie = `${BLOG_ADMIN_SESSION_COOKIE}=${token}`;
+  assert.equal(await verifyBlogAdminSessionCookie(cookie, passcode, now + 1000), true);
+  assert.equal(await verifyBlogAdminSessionCookie(cookie, 'other-passcode', now + 1000), false);
+  assert.equal(await verifyBlogAdminSessionCookie(cookie, passcode, now + BLOG_ADMIN_SESSION_TTL_MS + 1), false);
+
+  // Tampered payload or signature must fail
+  const [issued, expires, sig] = token.split('.');
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${issued}.${Number(expires) + 1000}.${sig}`, passcode, now), false);
+  const flippedSig = `${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`;
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${issued}.${expires}.${flippedSig}`, passcode, now), false);
+
+  // Reader session token with identical passcode must NOT pass blog admin verification
+  const readerToken = await createReaderSessionToken(passcode, now);
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${readerToken}`, passcode, now + 1000), false);
+
+  assert.match(buildBlogAdminSessionCookie(token, true), /HttpOnly; SameSite=Lax; Max-Age=\d+; Secure$/);
+  assert.doesNotMatch(buildBlogAdminSessionCookie(token, false), /; Secure$/);
+  assert.match(buildClearBlogAdminSessionCookie(true), /Max-Age=0; Secure$/);
+});
+
+test('image magic-byte detection accepts allowed raster formats and rejects SVG/HTML/spoofed bytes', () => {
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46]);
+  const webp = new Uint8Array([...Buffer.from('RIFF'), 0x24, 0, 0, 0, ...Buffer.from('WEBP'), ...Buffer.from('VP8 ')]);
+  const gif87 = new Uint8Array(Buffer.from('GIF87a\x01\x00\x01\x00'));
+  const gif89 = new Uint8Array(Buffer.from('GIF89a\x01\x00\x01\x00'));
+  const avif = new Uint8Array([0, 0, 0, 0x18, ...Buffer.from('ftyp'), ...Buffer.from('avif'), 0, 0, 0, 0, ...Buffer.from('mif1')]);
+  const mif1 = new Uint8Array([0, 0, 0, 0x18, ...Buffer.from('ftyp'), ...Buffer.from('mif1'), 0, 0, 0, 0, ...Buffer.from('avif')]);
+
+  assert.deepEqual(detectImageTypeFromMagicBytes(png), { contentType: 'image/png', ext: 'png' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(jpeg), { contentType: 'image/jpeg', ext: 'jpg' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(webp), { contentType: 'image/webp', ext: 'webp' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(gif87), { contentType: 'image/gif', ext: 'gif' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(gif89), { contentType: 'image/gif', ext: 'gif' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(avif), { contentType: 'image/avif', ext: 'avif' });
+  assert.deepEqual(detectImageTypeFromMagicBytes(mif1), { contentType: 'image/avif', ext: 'avif' });
+
+  const svg = new Uint8Array(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'));
+  const html = new Uint8Array(Buffer.from('<!doctype html><html><body>hi</body></html>'));
+  const fakeMp4 = new Uint8Array([0, 0, 0, 0x14, ...Buffer.from('ftyp'), ...Buffer.from('isom'), 0, 0, 0, 0, ...Buffer.from('mp41')]);
+  assert.equal(detectImageTypeFromMagicBytes(svg), null);
+  assert.equal(detectImageTypeFromMagicBytes(html), null);
+  assert.equal(detectImageTypeFromMagicBytes(fakeMp4), null);
+  assert.equal(detectImageTypeFromMagicBytes(new Uint8Array([0x89, 0x50])), null);
+  assert.equal(detectImageTypeFromMagicBytes(new Uint8Array()), null);
 });
 
 test('all Markdown rendering boundaries retain DOMPurify sanitation', async () => {

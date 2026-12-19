@@ -11,6 +11,8 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
+import { cardRiseProps } from '../../../lib/motion';
 import { SAMPLE_PAPERS, type SamplePaperPreset, type StoredPaper } from '../types';
 
 interface PaperLibraryProps {
@@ -42,6 +44,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
   onDeletePaper,
   onLock,
 }) => {
+  const reduceMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [identifier, setIdentifier] = useState('');
   const [isDragging, setIsDragging] = useState(false);
@@ -91,7 +94,8 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
 
       <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12" aria-label="Import literature">
         {/* Local PDF Upload Dropzone */}
-        <div
+        <m.div
+          {...cardRiseProps(reduceMotion, 0)}
           onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => {
@@ -138,10 +142,14 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
               <span>Choose PDF</span>
             </button>
           </div>
-        </div>
+        </m.div>
 
         {/* arXiv / DOI Import */}
-        <form onSubmit={handleSubmit} className="liquid-card flex flex-col justify-between rounded-3xl p-5 lg:col-span-6">
+        <m.form
+          {...cardRiseProps(reduceMotion, 1)}
+          onSubmit={handleSubmit}
+          className="liquid-card flex flex-col justify-between rounded-3xl p-5 lg:col-span-6"
+        >
           <div className="flex items-start gap-3.5">
             <div className="grid size-11 shrink-0 place-items-center rounded-2xl border border-ts-hairline/70 bg-ts-surface-elevated/60 text-[var(--ts-accent-2)]">
               <Globe2 size={20} aria-hidden="true" />
@@ -174,7 +182,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
               <span>Import</span>
             </button>
           </div>
-        </form>
+        </m.form>
       </section>
 
       {importError && (
@@ -194,9 +202,10 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-3.5 md:grid-cols-2">
-          {SAMPLE_PAPERS.map((sample) => (
-            <button
+          {SAMPLE_PAPERS.map((sample, index) => (
+            <m.button
               key={sample.id}
+              {...cardRiseProps(reduceMotion, index + 2, { inView: true })}
               type="button"
               disabled={isImporting}
               onClick={() => handleSampleClick(sample)}
@@ -221,7 +230,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                   </span>
                 </div>
               </div>
-            </button>
+            </m.button>
           ))}
         </div>
       </section>
@@ -237,14 +246,14 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
         </div>
 
         {papers.length === 0 ? (
-          <div className="liquid-card mt-3 rounded-3xl p-8 text-center">
+          <m.div {...cardRiseProps(reduceMotion, 0, { inView: true })} className="liquid-card mt-3 rounded-3xl p-8 text-center">
             <p className="text-sm font-medium text-ts-ink">No saved papers yet</p>
             <p className="mt-1 text-xs text-ts-muted">
               Upload a local PDF, import an arXiv ID / DOI, or click a sample paper above to open the reader workbench.
             </p>
-          </div>
+          </m.div>
         ) : (
-          <div className="liquid-card mt-3 overflow-hidden rounded-3xl">
+          <m.div {...cardRiseProps(reduceMotion, 0, { inView: true })} className="liquid-card mt-3 overflow-hidden rounded-3xl">
             {/* Mobile compact cards */}
             <div className="divide-y divide-ts-hairline/55 sm:hidden">
               {papers.map((paper) => (
@@ -365,7 +374,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                 </tbody>
               </table>
             </div>
-          </div>
+          </m.div>
         )}
       </section>
     </div>

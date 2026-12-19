@@ -19,6 +19,7 @@ async function startServer() {
     });
     next();
   });
+  app.use('/api/blogs', express.raw({ type: '*/*', limit: '5mb' }));
   app.use('/api', express.json({ limit: '32kb' }));
   const bodyErrorHandler: ErrorRequestHandler = (error: unknown, _request, response, next) => {
     const tooLarge = typeof error === 'object' && error !== null &&
@@ -38,9 +39,18 @@ async function startServer() {
         if (Array.isArray(value)) value.forEach((entry) => headers.append(key, entry));
         else if (value !== undefined) headers.set(key, value);
       }
-      const body = !['GET', 'HEAD'].includes(req.method) && req.body !== undefined
-        ? JSON.stringify(req.body)
-        : undefined;
+      const isBlogRoute = req.originalUrl.startsWith('/api/blogs');
+      const hasBody = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+      let body: BodyInit | undefined;
+      if (hasBody) {
+        if (Buffer.isBuffer(req.body)) {
+          body = req.body.byteLength > 0
+            ? new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength)
+            : undefined;
+        } else if (!isBlogRoute && req.body !== undefined) {
+          body = JSON.stringify(req.body);
+        }
+      }
       if (body !== undefined) {
         headers.delete('content-length');
         headers.delete('content-encoding');

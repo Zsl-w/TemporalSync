@@ -1,5 +1,6 @@
 import { m, useReducedMotion } from 'motion/react';
 import { Type, Palette, Check, CheckCircle2, RotateCcw, Sun, Moon, Monitor } from 'lucide-react';
+import { cardRiseProps } from '../lib/motion';
 import { cn } from '../lib/utils';
 import { useSettings } from '../context/SettingsContext';
 
@@ -26,21 +27,17 @@ export const SettingsPage = () => {
   const scaleLabel = 'Text scaling';
 
   return (
-    <m.div
-      initial={reducedMotion ? false : { opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      className="mx-auto w-full max-w-[740px] space-y-6 px-4 pb-14 pt-8 text-left sm:px-6 sm:pt-10"
-    >
-      <div className="space-y-1.5">
+    <div className="mx-auto w-full max-w-[740px] space-y-6 px-4 pb-14 pt-8 text-left sm:px-6 sm:pt-10">
+      <m.div {...cardRiseProps(reducedMotion, 0, { distance: 14 })} className="space-y-1.5">
         <h1 className="text-3xl font-semibold tracking-tight text-ts-ink sm:text-4xl">
           Preferences
         </h1>
         <p className="text-sm text-ts-body sm:text-base">
           Customize how TemporalSync looks and reads.
         </p>
-      </div>
+      </m.div>
 
-      <div className="liquid-glass rounded-3xl p-5 sm:p-6">
+      <m.div {...cardRiseProps(reducedMotion, 1)} className="liquid-glass rounded-3xl p-5 sm:p-6">
         <section aria-labelledby="settings-appearance" className="space-y-2.5">
           <h2 id="settings-appearance" className="px-1 text-sm font-semibold text-ts-ink">Appearance</h2>
           <div className="liquid-segment grid grid-cols-3 gap-1.5 p-1.5">
@@ -58,9 +55,9 @@ export const SettingsPage = () => {
             ))}
           </div>
         </section>
-      </div>
+      </m.div>
 
-      <section className="liquid-glass-thick space-y-7 rounded-3xl p-6 sm:p-7" aria-label="Visual tuning">
+      <m.section {...cardRiseProps(reducedMotion, 2)} className="liquid-glass-thick space-y-7 rounded-3xl p-6 sm:p-7" aria-label="Visual tuning">
         <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div className="flex items-center gap-3">
             <span className={iconBadge}><Palette aria-hidden="true" size={20} /></span>
@@ -112,9 +109,9 @@ export const SettingsPage = () => {
             <span aria-hidden="true" className="min-w-[4ch] text-right text-sm tabular-nums text-ts-body">{fontSize}%</span>
           </div>
         </div>
-      </section>
+      </m.section>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <m.div {...cardRiseProps(reducedMotion, 3)} className="flex flex-wrap items-center justify-between gap-3">
         <button type="button" onClick={resetSettings} className="liquid-btn inline-flex min-h-11 items-center gap-2 px-4 text-sm font-semibold">
           <RotateCcw aria-hidden="true" size={16} />
           Reset defaults
@@ -123,7 +120,7 @@ export const SettingsPage = () => {
           <CheckCircle2 aria-hidden="true" size={16} className="shrink-0 text-ts-primary-ink" />
           Changes auto-save locally
         </p>
-      </div>
-    </m.div>
+      </m.div>
+    </div>
   );
 };
