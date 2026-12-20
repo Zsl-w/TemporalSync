@@ -10,6 +10,14 @@ export default defineConfig({
     rollupOptions: {
       output: {
         experimentalMinChunkSize: 10_000,
+        assetFileNames(assetInfo) {
+          const rawName = assetInfo.names?.[0] ?? assetInfo.name ?? '';
+          if (rawName.endsWith('.mjs')) {
+            const baseName = path.basename(rawName, '.mjs');
+            return `assets/${baseName}-[hash].js`;
+          }
+          return 'assets/[name]-[hash][extname]';
+        },
         manualChunks(id: string) {
           if (/\/node_modules\/(?:react|react-dom|react-router|react-router-dom|scheduler)\//.test(id)) {
             return 'vendor-react';
