@@ -214,9 +214,12 @@ function buildColumnSplitLines(spans: RichViewportSpan[], pageW: number, pageH: 
 }
 
 function hasTableLikeContent(lines: NormalizedLine[], rect: NormalizedRect, shadedBoxes: NormalizedRect[]): boolean {
-  if (shadedBoxes.some((b) => rectsOverlap(b, rect, 0.35))) return true;
   const inside = lines.filter((l) => rectContainsCenter(rect, { x: l.left, y: l.top, w: l.right - l.left, h: l.bottom - l.top }));
   if (!inside.length) return false;
+  const avgLineLen = inside.reduce((sum, l) => sum + l.text.length, 0) / inside.length;
+  const proseLineCount = inside.filter((l) => l.text.length >= 55 && l.numericSpanRatio < 0.20 && l.spanCount <= 4).length;
+  if (inside.length >= 2 && proseLineCount / inside.length >= 0.65 && avgLineLen >= 55) return false;
+  if (shadedBoxes.some((b) => rectsOverlap(b, rect, 0.35))) return true;
   const multiColOrNumeric = inside.filter((l) => l.spanCount >= 2 || l.numericSpanRatio >= 0.35 || /[0-9]\s*(?:±|\(|%)/.test(l.text));
   return multiColOrNumeric.length >= 2 || (inside.length >= 2 && multiColOrNumeric.length >= 1);
 }

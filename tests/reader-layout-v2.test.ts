@@ -59,8 +59,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 15 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 15);
+test('BLOCKS_VERSION is bumped to 16 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 16);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
@@ -803,4 +803,139 @@ test('parseAcademicTextSegments parses d_{k}, W_{i}^{Q}, and standalone ^{4} saf
     { kind: 'sup', value: '4' },
     { kind: 'text', value: '。' },
   ]);
+});
+
+test('multi-page docGutterRatio never splits full-width Results, Affiliations, or Glossary lines across x=50%', () => {
+  // PAGE_W = 595, midpoint x ≈ 297.5
+  const page1Spans: RichViewportSpan[] = [
+    // Title
+    mkSpan('Conventional MRI-Based Structural Disconnection in Multiple Sclerosis', 42, 540, 62, 18, { isBold: true }),
+    // Authors + Correspondence
+    mkSpan('Mario Tranfa, 1,2 Maria Petracca, 3,4 and Giuseppe Pontillo 1,2', 42, 360, 96, 8.5),
+    mkSpan('Correspondence: Dr. Pontillo g.pontillo@ucl.ac.uk', 400, 550, 96, 8.5),
+    // Results heading
+    mkSpan('Results', 42, 92, 240, 11, { isBold: true }),
+    // Full-width Results lines where subscript p_{FWE} crosses x=297.5 with a tiny 1px gap
+    mkSpan('We studied 461 pwMS and 55 healthy controls with longitudinal clinical follow-up available for 285 pwMS.', 42, 540, 260, 9.5),
+    mkSpan('Morphometric similarity was extensively disrupted (', 42, 290, 275, 9.5),
+    mkSpan('p', 290.5, 296.5, 275, 9.5, { isItalic: true }),
+    mkSpan('FWE', 297.5, 310, 279, 6.2),
+    mkSpan('< 0.01) across cortical sensory and association hubs.', 311, 540, 275, 9.5),
+    mkSpan('EDSS correlated with frontothalamic disconnection and SDMT with cortico-subcortical disconnection.', 42, 540, 290, 9.5),
+    mkSpan('Longitudinally, structural disconnection progressed while baseline disconnection predicted long-term CDP (p = 0.03).', 42, 540, 305, 9.5),
+    // Full-width bottom Affiliations with superscripts right at x=297.5
+    mkSpan('1', 42, 46, 650, 5.5),
+    mkSpan('Department of Advanced Biomedical Sciences, University Federico II, Naples, Italy;', 47, 295, 652, 7),
+    mkSpan('2', 297, 301, 650, 5.5),
+    mkSpan('Department of Radiology, Amsterdam UMC, Vrije Universiteit, Amsterdam;', 302, 545, 652, 7),
+    mkSpan('3', 42, 46, 663, 5.5),
+    mkSpan('Department of Neurosciences, Sapienza University of Rome, Italy;', 47, 295, 665, 7),
+    mkSpan('4', 297, 301, 663, 5.5),
+    mkSpan('Department of Human Neurosciences, Institute of Bioimaging, National Research Council, Naples.', 302, 545, 665, 7),
+  ];
+
+  const page2Spans: RichViewportSpan[] = [
+    // Full-width Glossary heading + 6-line Glossary where line 6 splits VIS = visual; | WM = white matter. at x=297.5
+    mkSpan('Glossary', 42, 102, 80, 12, { isBold: true }),
+    mkSpan('BPF = brain parenchymal fraction; CDP = confirmed disability progression; CONT = control network; CV = cross-validation;', 42, 545, 102, 8.5),
+    mkSpan('DAN = dorsal attention network; DD = disease duration; DMN = default mode network; EDSS = Expanded Disability Status;', 42, 545, 114, 8.5),
+    mkSpan('FLAIR = fluid-attenuated inversion recovery; FWE = family-wise error; GM = gray matter; HC = healthy control;', 42, 545, 126, 8.5),
+    mkSpan('MIND = morphometric inverse divergence; MPRAGE = magnetization-prepared rapid acquisition gradient echo sequence;', 42, 545, 138, 8.5),
+    mkSpan('NBS = network-based statistics; pwMS = people with MS; SDMT = Symbol Digit Modalities Test; SM = somatomotor network;', 42, 545, 150, 8.5),
+    mkSpan('TE = echo time; TI = inversion time; TLV = total lesion volume; TR = repetition time; VAN = ventral attention; VIS = visual;', 42, 295.5, 162, 8.5),
+    mkSpan('WM = white matter.', 298.5, 385, 162, 8.5, { isBold: true }),
+    // Genuine 2-column body below Glossary establishing a clear 24pt gutter centered near x=297.5
+    ...Array.from({ length: 8 }, (_, i) =>
+      mkSpan(`Left column body sentence number ${i + 1} discussing MRI disconnection findings.`, 42, 284, 240 + i * 16, 9.5),
+    ),
+    ...Array.from({ length: 8 }, (_, i) =>
+      mkSpan(`Right column body sentence number ${i + 1} discussing cortical hub topology.`, 311, 550, 240 + i * 16, 9.5),
+    ),
+  ];
+
+  // Page 3 establishes docGutterRatio ≈ 0.50 across >= 2 pages
+  const page3Spans: RichViewportSpan[] = [
+    ...Array.from({ length: 12 }, (_, i) =>
+      mkSpan(`Page three left column sentence number ${i + 1} on morphometric similarity.`, 42, 284, 120 + i * 16, 9.5),
+    ),
+    ...Array.from({ length: 12 }, (_, i) =>
+      mkSpan(`Page three right column sentence number ${i + 1} on clinical disability.`, 311, 550, 120 + i * 16, 9.5),
+    ),
+  ];
+
+  const pages = buildDocumentLayout(
+    [mkPage(1, page1Spans), mkPage(2, page2Spans), mkPage(3, page3Spans)],
+    [],
+  );
+
+  // Page 1 assertions
+  const p1Blocks = pages[0].blocks ?? [];
+  const resultsBody = p1Blocks.find((b) => b.text.includes('We studied 461 pwMS'));
+  assert.ok(resultsBody, 'Expected Results body block on page 1');
+  assert.equal(resultsBody.role, 'body');
+  assert.equal(resultsBody.translatable, true);
+  assert.ok(resultsBody.text.includes('p_{FWE}'), `Expected subscript p_{FWE} intact in: ${resultsBody.text}`);
+  assert.ok(
+    resultsBody.text.includes('disconnection predicted long-term CDP'),
+    `Expected final Results line merged into same block: ${resultsBody.text}`,
+  );
+  assert.equal(
+    p1Blocks.filter((b) => b.text.includes('FWE') && b.role === 'body').length,
+    1,
+    'Results paragraph must not fragment around x=50%',
+  );
+
+  const affilBlock = p1Blocks.find((b) => b.text.includes('Department of Advanced Biomedical Sciences'));
+  assert.ok(affilBlock, 'Expected bottom Affiliations block on page 1');
+  assert.equal(affilBlock.role, 'author');
+  assert.equal(affilBlock.translatable, false);
+
+  // Page 2 assertions
+  const p2Blocks = pages[1].blocks ?? [];
+  const glossaryBlock = p2Blocks.find((b) => b.text.includes('BPF = brain parenchymal fraction'));
+  assert.ok(glossaryBlock, 'Expected Glossary block on page 2');
+  assert.equal(glossaryBlock.role, 'glossary');
+  assert.equal(glossaryBlock.translatable, true);
+  assert.ok(glossaryBlock.text.includes('WM = white matter.'), `Expected WM = white matter. merged into Glossary: ${glossaryBlock.text}`);
+  const line6TopNorm = 162 / PAGE_H;
+  const line6BottomNorm = (162 + 8.5) / PAGE_H;
+  assert.ok(
+    glossaryBlock.rect.y + glossaryBlock.rect.h >= line6BottomNorm - 0.002 && glossaryBlock.rect.y <= line6TopNorm,
+    `Glossary rect must cover all 6 lines (got y=${glossaryBlock.rect.y}, h=${glossaryBlock.rect.h}, line6Bottom=${line6BottomNorm})`,
+  );
+
+  const twoColLeft = p2Blocks.filter((b) => b.text.includes('Left column body sentence'));
+  const twoColRight = p2Blocks.filter((b) => b.text.includes('Right column body sentence'));
+  assert.ok(twoColLeft.length >= 1 && twoColRight.length >= 1, '2-column body below Glossary must still split cleanly');
+  assert.notEqual(twoColLeft[0].columnIndex, twoColRight[0].columnIndex, 'Left and right columns must keep distinct columnIndex');
+});
+
+test('shaded prose callout box bounded by horizontal rules is not misclassified as a table', () => {
+  const calloutSpans: RichViewportSpan[] = [
+    mkSpan('Background and Objectives', 48, 220, 180, 11, { isBold: true }),
+    mkSpan('Although multiple sclerosis can be conceptualized as a network disorder, brain network analyses typically require advanced MRI sequences.', 48, 540, 200, 9.5),
+    mkSpan('Using conventional MRI acquired in routine clinical care, we evaluated cross-sectional and longitudinal structural disconnection networks.', 48, 540, 216, 9.5),
+    mkSpan('We further examined how network disruption relates to physical disability, cognitive decline, and long-term confirmed progression.', 48, 540, 232, 9.5),
+  ];
+
+  const primitives: PageGraphicPrimitives = {
+    imageRects: [],
+    hRules: [
+      { y: 174 / PAGE_H, x1: 42 / PAGE_W, x2: 550 / PAGE_W },
+      { y: 252 / PAGE_H, x1: 42 / PAGE_W, x2: 550 / PAGE_W },
+    ],
+    vRules: [],
+    shadedBoxes: [
+      { x: 42 / PAGE_W, y: 174 / PAGE_H, w: 508 / PAGE_W, h: 78 / PAGE_H },
+    ],
+  };
+
+  const blocks = clusterViewportSpansToBlocks(calloutSpans, PAGE_W, PAGE_H, 1);
+  const visuals = detectVisualAnchorsFromPrimitives(1, PAGE_W, PAGE_H, calloutSpans, blocks, primitives);
+  assert.equal(visuals.filter((v) => v.kind === 'table').length, 0, 'Prose callout box must not be flagged as a table');
+
+  const pages = buildDocumentLayout([mkPage(1, calloutSpans, primitives)], []);
+  const prose = (pages[0].blocks ?? []).find((b) => b.text.includes('Although multiple sclerosis'));
+  assert.ok(prose, 'Expected prose inside shaded callout');
+  assert.equal(prose.translatable, true);
 });

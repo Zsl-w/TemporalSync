@@ -32,9 +32,9 @@ const DEFAULT_SAMPLE: SampledColors = {
   isDark: false,
 };
 
-const MIN_ADAPTIVE_SCALE = 0.72;
+const MIN_ADAPTIVE_SCALE = 0.62;
 const MAX_ADAPTIVE_SCALE = 1.0;
-const MIN_LINE_HEIGHT = 1.16;
+const MIN_LINE_HEIGHT = 1.12;
 const MAX_LINE_HEIGHT = 1.38;
 
 const BOLD_ROLES = new Set<BlockRole>([
@@ -279,7 +279,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   const isItalic = block.fontStyle === 'italic';
   const isBodyLike = role === 'body' || role === 'abstract';
 
-  // Binary search scale in [0.72, 1.0] synchronously before paint so zero clipping/flash.
+  // Binary search scale in [0.62, 1.0] synchronously before paint so zero clipping/flash.
   useLayoutEffect(() => {
     const el = boxRef.current;
     if (!el || availableHeightPx <= 0 || baseFontSizePx <= 0) return;
@@ -444,7 +444,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         )}
       </div>
 
-      {/* Floating full-text popover card for blocks that still overflow at 0.72x */}
+      {/* Floating full-text popover card for blocks that still overflow at 0.62x */}
       {showPopover && (
         <div
           role="dialog"

@@ -359,7 +359,7 @@ async function translateKeyedBatch(
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
         model,
-        max_tokens: 4096,
+        max_tokens: 6144,
         temperature: 0.2,
         response_format: { type: 'json_object' },
         messages: [

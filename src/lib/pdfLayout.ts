@@ -11,7 +11,7 @@ import type {
 import type { RawPageExtract } from './pdfExtract';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 15;
+export const BLOCKS_VERSION = 16;
 
 export interface ViewportSpan {
   str: string;
@@ -77,7 +77,7 @@ const SKIP_STRIP_RE = /^(?:contents lists available at|journal homepage:|elsevie
 const CORRESPONDENCE_RE = /(?:^correspondence\b|^\*?\s*corresponding\s+author\b|^(?:e-?mail\s+address)\s*:|^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+\s+)?equally\s+contributing\b)/i;
 const EMAIL_ADDRESS_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const PUBLISHER_METADATA_RE = /(?:^(?:research\s+article|original\s+article|review\s+article|brief\s+report|clinical\s+trial|case\s+report|open\s+access)(?:\s*[|·•/]?\s*(?:open\s+access|research\s+article|review\s+article))?$|^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*10\.)|\bdoi\s*:\s*10\.\d{4,9}\/|\breceived\s+\d+\s+[a-z]+\s+\d{4}\b|\bavailable\s+online\s+\d+\s+[a-z]+\s+\d{4}\b|\bpublished\s+by\s+(?:elsevier|springer|wiley|nature|oxford|taylor\s*&\s*francis|sage|ieee|acm|plos|wolters\s+kluwer|lippincott|american\s+academy|bmj|jama|massachusetts\s+medical)\b|\bon\s+behalf\s+of\s+the\b|\bcreative\s+commons\s+attribution\b|\bcc\s*by(?:-[a-z]+)*\b|\barticle\s+processing\s+charge\b|\bcopyright\s*©|\bopen\s+access\s+article\s+under\s+the\s+cc\s+by\b|\b\d{4}-\d{3}[\dx]\s*\/\s*©|\b©\s*\d{4}\s+the\s+authors\b)/i;
-const INSTITUTION_KEYWORD_RE = /\b(?:department\s+of|university|institute|hospital|medical\s+center|medical\s+centre|school\s+of|faculty\s+of|college\s+of|center\s+for|centre\s+for|clinic|laboratory|laboratories)\b/gi;
+const INSTITUTION_KEYWORD_RE = /\b(?:department\s+of|university|universiteit|universit[aàeé]|institute|hospital|medical\s+cent(?:er|re)|research\s+council|school\s+of|faculty\s+of|college\s+of|cent(?:er|re)\s+for|clinic|laborator(?:y|ies))\b/gi;
 const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
 const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
 const PURE_PAGE_NUMBER_RE = /^(?:page\s*)?\d{1,4}(?:\s*(?:\/|of)\s*\d{1,4})?$/i;
@@ -278,12 +278,12 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
       const rowH = Math.max(1, row.mainBottom - row.mainTop);
       const vOverlap = Math.min(row.mainBottom, span.bottom) - Math.max(row.mainTop, span.top);
       const isSubOrSuperOfRow =
-        span.fontHeight <= row.mainFont * 0.80 &&
+        span.fontHeight <= row.mainFont * 0.85 &&
         span.str.trim().length <= 16 &&
         cy >= row.mainTop - row.mainFont * 0.45 &&
         cy <= row.mainBottom + row.mainFont * 0.50;
       const isBodyPromoter =
-        span.fontHeight > row.mainFont * 1.25 &&
+        (span.fontHeight > row.mainFont * 1.25 || (span.fontHeight > row.mainFont * 1.12 && span.str.trim().length > 6)) &&
         row.spans.every((r) => r.str.trim().length <= 16) &&
         row.mainCy >= span.top - span.fontHeight * 0.45 &&
         row.mainCy <= span.bottom + span.fontHeight * 0.50;
@@ -299,7 +299,7 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
 
     if (bestRow) {
       const isPromoter =
-        span.fontHeight > bestRow.mainFont * 1.25 &&
+        (span.fontHeight > bestRow.mainFont * 1.25 || (span.fontHeight > bestRow.mainFont * 1.12 && span.str.trim().length > 6)) &&
         bestRow.spans.every((r) => r.str.trim().length <= 16);
       bestRow.spans.push(span);
       if (isPromoter) {
@@ -377,6 +377,37 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     return totalNearby >= 2 && crossing <= Math.max(0, Math.floor(totalNearby * 0.12)) && bothSides >= 2;
   };
 
+  const hasLocalChannelAt = (rowIdx: number, x: number, rowFont: number): boolean => {
+    const refY = rowCenterYs[rowIdx];
+    const isOpenAt = (rj: number): boolean => {
+      if (Math.abs(rowCenterYs[rj] - refY) > 220) return false;
+      const other = sortedRows[rj];
+      let hasLeft = false;
+      let hasRight = false;
+      for (const s of other) {
+        if (s.left < x - 2 && s.right > x + 2) return false;
+        if (s.right <= x + 2) hasLeft = true;
+        if (s.left >= x - 2) hasRight = true;
+      }
+      return hasLeft && hasRight;
+    };
+    let contiguousOpen = isOpenAt(rowIdx) ? 1 : 0;
+    for (let rj = rowIdx - 1; rj >= 0 && isOpenAt(rj); rj--) contiguousOpen++;
+    for (let rj = rowIdx + 1; rj < sortedRows.length && isOpenAt(rj); rj++) contiguousOpen++;
+    if (contiguousOpen >= 2) return true;
+
+    const adjDist = Math.max(rowFont * 2.2, 22);
+    for (let rj = 0; rj < sortedRows.length; rj++) {
+      if (rj === rowIdx) continue;
+      if (Math.abs(rj - rowIdx) === 1 || Math.abs(rowCenterYs[rj] - refY) <= adjDist) {
+        if (sortedRows[rj].some((s) => s.left < x - 2 && s.right > x + 2)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
   const segments: LineSegment[] = [];
   for (let ri = 0; ri < sortedRows.length; ri++) {
     const sorted = sortedRows[ri];
@@ -389,7 +420,11 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
         const softThreshold = Math.max(rowFont * 1.15, 9);
         const hardThreshold = Math.max(rowFont * 4.5, 42);
         const crossesFallbackGutter =
-          fallbackGutterX !== null && prev.right <= fallbackGutterX + 2 && span.left >= fallbackGutterX - 2;
+          fallbackGutterX !== null &&
+          gap >= Math.max(rowFont * 1.15, 10) &&
+          prev.right <= fallbackGutterX + 2 &&
+          span.left >= fallbackGutterX - 2 &&
+          hasLocalChannelAt(ri, fallbackGutterX, rowFont);
         const mid = (prev.right + span.left) / 2;
         const shouldSplit =
           crossesFallbackGutter ||
@@ -852,7 +887,7 @@ function clusterRegionIntoBlocks(
       break;
     }
 
-    const endedSentence = /[.!?:;。！？]$/.test(seg.text);
+    const endedSentence = /[.?!。！？]$/.test(seg.text);
     if (target) {
       target.left = Math.min(target.left, seg.left);
       target.right = Math.max(target.right, seg.right);
@@ -920,8 +955,8 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
       const next = blocks[j];
       const horizOverlap = Math.min(cur.rect.x + cur.rect.w, next.rect.x + next.rect.w) - Math.max(cur.rect.x, next.rect.x);
       if (horizOverlap <= 0.02) continue;
-      // Do not let a tiny contained fragment inside a larger block chop the larger block in half.
-      if (next.rect.y + next.rect.h < cur.rect.y + cur.rect.h - 0.004 && next.rect.w < cur.rect.w * 0.65) {
+      // Do not let a narrower side/nested fragment chop a wider block's height.
+      if (next.rect.w < cur.rect.w * 0.65 && next.rect.y < cur.rect.y + cur.rect.h - 0.004) {
         continue;
       }
       if (next.rect.y > cur.rect.y) {
@@ -1013,11 +1048,12 @@ function isAuthorLikeBlock(trimmed: string): boolean {
 }
 
 function isAffiliationListBlock(trimmed: string): boolean {
-  if (trimmed.length < 40 || trimmed.length > 3500) return false;
-  const instMatches = trimmed.match(INSTITUTION_KEYWORD_RE)?.length ?? 0;
+  const plain = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1');
+  if (plain.length < 40 || plain.length > 3500) return false;
+  const instMatches = plain.match(INSTITUTION_KEYWORD_RE)?.length ?? 0;
   if (instMatches < 2) return false;
-  const semicolons = (trimmed.match(/;/g) ?? []).length;
-  const numberedMarkers = (trimmed.match(/(?:^|[;\s])\d{1,2}\s*[A-Z]/g) ?? []).length;
+  const semicolons = (plain.match(/;/g) ?? []).length;
+  const numberedMarkers = (plain.match(/(?:^|[;\s])\d{1,2}\s*[A-Z]/g) ?? []).length;
   return semicolons >= 2 || numberedMarkers >= 2;
 }
 
@@ -1309,6 +1345,16 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       ) {
         role = 'author';
       } else if (raw.pageNumber === 1 && isAffiliationListBlock(trimmed)) {
+        role = 'author';
+      } else if (
+        raw.pageNumber === 1 &&
+        prevRole === 'author' &&
+        prevBlock &&
+        block.rect.y >= 0.72 &&
+        block.fontSize <= docMedianFont * 0.90 &&
+        block.rect.y - (prevBlock.rect.y + prevBlock.rect.h) <= Math.max(block.fontSize, prevBlock.fontSize) * 2.5 &&
+        AFFILIATION_HINT_RE.test(trimmed.replace(/[_^]\{([^}]*)\}/g, '$1'))
+      ) {
         role = 'author';
       } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 750) {
         role = 'header_footer';
