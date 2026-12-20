@@ -1,4 +1,4 @@
-import { resolveOverlappingBlocks } from './pdfLayout';
+import { isCaptionText, resolveOverlappingBlocks } from './pdfLayout';
 import {
   stitchSelectedText,
   type LayoutAuditBlockInput,
@@ -164,8 +164,10 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
 
   for (const block of original) {
     const spec = splitMap.get(block.id);
+    const isProtected = Boolean(block.role && PROTECTED_ROLES.has(block.role));
     if (
       spec &&
+      !isProtected &&
       block.sourceLines &&
       block.lineRects &&
       block.sourceLines.length === block.lineRects.length &&
@@ -222,6 +224,10 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
       .filter((b): b is PageTextBlock => Boolean(b));
     if (members.length < 2) continue;
 
+    const hasProtected = members.some((b) => b.translatable === false || (b.role && PROTECTED_ROLES.has(b.role)));
+    const hasTranslatable = members.some((b) => b.translatable !== false && !(b.role && PROTECTED_ROLES.has(b.role)));
+    if (hasProtected && hasTranslatable) continue;
+
     members.sort((a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x);
 
     let safe = true;
@@ -260,18 +266,21 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
     .filter((b) => !consumedIds.has(b.id))
     .map((b) => mergeOutput.get(b.id) ?? b);
 
-  // Step C: Role refinements (never demote confirmed visual table/formula to body)
+  // Step C: Role refinements (never demote protected roles back to translatable body/heading)
   working = working.map((b) => {
     const requested = audit.roles[b.id];
     if (!requested) return b;
     const nextRole = parseRole(requested, b.role ?? 'body');
-    if (
-      (b.role === 'table_cell' || b.role === 'formula') &&
-      isInsideProtectedVisual(b, page) &&
-      nextRole !== 'caption' &&
-      nextRole !== b.role
-    ) {
-      return b;
+    const currentIsProtected = Boolean(b.role && PROTECTED_ROLES.has(b.role));
+    if (currentIsProtected && !PROTECTED_ROLES.has(nextRole)) {
+      const allowCaptionRecovery =
+        (b.role === 'figure_label' || b.role === 'table_cell') &&
+        nextRole === 'caption' &&
+        isCaptionText(b.text.trim()) &&
+        !isInsideProtectedVisual(b, page);
+      if (!allowCaptionRecovery) {
+        return b;
+      }
     }
     return {
       ...applyRole(b, nextRole),

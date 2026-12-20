@@ -997,7 +997,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     const toAudit = targetPages
       .map((p) => pagesText.find((pg) => pg.pageNumber === p))
       .filter((pg): pg is PageTextData =>
-        Boolean(pg && !pg.hasStructTree && !pg.aiAudited && (pg.blocks?.length ?? 0) >= 2),
+        Boolean(
+          pg &&
+          !pg.hasStructTree &&
+          !pg.aiAudited &&
+          (pg.blocks?.length ?? 0) >= 2 &&
+          getTranslatableBlocksForPage(pagesText, outline, pg.pageNumber).length > 0,
+        ),
       );
     if (!toAudit.length) return pagesText;
 
@@ -1015,7 +1021,23 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             if (payload.length < 2) continue;
             const audit = await requestPageLayoutAudit(paper.title, pg.pageNumber, payload);
             if (activePaperIdRef.current !== paper.id) return;
-            updatedByPage.set(pg.pageNumber, applyLayoutAuditResult(pg, audit));
+            const audited = applyLayoutAuditResult(pg, audit);
+            if (refStart && audited.pageNumber >= refStart.pageNumber && audited.blocks?.length) {
+              let inRefs = audited.pageNumber > refStart.pageNumber;
+              audited.blocks = audited.blocks.map((b, idx) => {
+                if (!inRefs && audited.pageNumber === refStart.pageNumber && idx >= refStart.blockIndex) {
+                  inRefs = true;
+                }
+                if (inRefs && b.role === 'appendix_heading') {
+                  inRefs = false;
+                }
+                if (inRefs && b.role !== 'header_footer' && b.role !== 'formula' && b.role !== 'table_cell' && b.role !== 'figure_label') {
+                  return { ...b, role: 'reference', translatable: false, protectReason: 'reference' };
+                }
+                return b;
+              });
+            }
+            updatedByPage.set(pg.pageNumber, audited);
           } catch {
             // Gracefully fall back to Layer 2 geometric layout on audit failure.
           }
@@ -1032,7 +1054,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       // Ignore transient IndexedDB write failures.
     }
     return nextPages;
-  }, [activePaper, pagesText]);
+  }, [activePaper, outline, pagesText, refStart]);
 
   const runTranslationTasks = useCallback(async (
     targetPages: number[],
@@ -1144,6 +1166,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
     for (const page of pagesText) {
       for (const block of page.blocks ?? []) {
+        if (block.translatable === false) continue;
         if (currentEntries[block.id]?.status === 'error') {
           const list = failedByPage.get(page.pageNumber) ?? [];
           list.push(block);
@@ -1167,46 +1190,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       concurrency: 3,
     });
   }, [activePaper, pagesText, allBlocksContext, runBlockTranslationQueue]);
-
-  const handleTranslateProtectedBlock = useCallback(async (block: PageTextBlock) => {
-    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
-    setBilingualError(null);
-    const blockLookup = new Map<string, PageTextBlock>([[block.id, block]]);
-    const batches = buildBlockBatches([block], 1, 3_200, allBlocksContext);
-    const tasks: ResilientTranslationTask[] = batches.map((items) => ({
-      pageNumber: block.pageNumber,
-      items,
-    }));
-    await runBlockTranslationQueue({
-      tasks,
-      blockLookup,
-      concurrency: 1,
-      manualOverride: true,
-    });
-  }, [activePaper, allBlocksContext, runBlockTranslationQueue]);
-
-  const handleRestoreProtectedBlock = useCallback(async (block: PageTextBlock) => {
-    const latestArtifacts = artifactsRef.current;
-    if (!latestArtifacts) return;
-    const nextEntries = updateTranslationsMap((prev) => {
-      if (!(block.id in prev)) return prev;
-      const next = { ...prev };
-      delete next[block.id];
-      return next;
-    });
-    const nextBilingual = mirrorEntriesToBilingualPages(
-      latestArtifacts.bilingualPages,
-      pagesText,
-      nextEntries,
-      [block.pageNumber],
-    );
-    await persistArtifacts({
-      ...latestArtifacts,
-      bilingualPages: nextBilingual,
-      translationsByBlockId: nextEntries,
-      layoutVersion: BLOCKS_VERSION,
-    });
-  }, [pagesText, persistArtifacts, updateTranslationsMap]);
 
   const handleCancelFullTranslate = useCallback(() => {
     cancelActiveTranslation();
@@ -1377,8 +1360,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   onCancelTranslateAll={handleCancelFullTranslate}
                   onRetryBlock={handleRetryBlock}
                   onRetryFailedBlocks={handleRetryFailedBlocks}
-                  onTranslateProtectedBlock={handleTranslateProtectedBlock}
-                  onRestoreProtectedBlock={handleRestoreProtectedBlock}
                   onOpenGlossary={() => setIsGlossaryOpen(true)}
                   onJumpToPdfPage={jumpToPdfPage}
                 />

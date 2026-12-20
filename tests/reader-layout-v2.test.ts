@@ -59,8 +59,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 18 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 18);
+test('BLOCKS_VERSION is bumped to 19 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 19);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);

@@ -56,8 +56,20 @@ function horizOverlapRatio(x1a: number, x2a: number, x1b: number, x2b: number): 
   return overlap / Math.max(minW, 1e-6);
 }
 
-const CAPTION_TABLE_RE = /^\s*table\b/i;
-const CAPTION_LABEL_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[A-Za-z]?/i;
+const CAPTION_TABLE_RE = /^\s*(?:(?:supplementary|supplemental|extended\s+data)\s+)?(?:table|e-?table)\b/i;
+const CAPTION_LABEL_RE = /^(?:(?:supplementary|supplemental|extended\s+data)\s+)?(?:fig(?:ure|\.)?|table|e-?table|e-?fig(?:ure|\.)?|scheme|box|chart)\s*(?:[se]-?)?\d+[A-Za-z]?/i;
+const CAPTION_PROSE_FOLLOW_RE = /^\s+(?:shows|presents|summarizes|lists|compares|displays|illustrates|depicts|reports|contains|gives|provides|indicates|demonstrates|is|was|are|were|and|or|in|of|for|to|with)\b/i;
+
+function isVisualCaptionText(text: string): boolean {
+  const plain = text.replace(/[_^]\{([^}]*)\}/g, '$1').trim();
+  const match = plain.match(CAPTION_LABEL_RE);
+  if (!match) return false;
+  const rest = plain.slice(match[0].length);
+  if (!rest.trim()) return true;
+  if (/^\s*[:.\-–—]/.test(rest)) return true;
+  if (CAPTION_PROSE_FOLLOW_RE.test(rest)) return false;
+  return /^\s+\S/.test(rest);
+}
 const MATH_SYMBOL_RE = /[=∑∫√≤≥∈∀∂→←↔⇒⇔±×÷≈∝∞∏≠⊂⊆⊃⊇∪∩∇λμσθαβγδεφωρπΔΣΩΠ·′∗⟨⟩‖∥]/g;
 const EQ_NUMBER_RE = /\((?:\d+(?:\.\d+)?|[A-Za-z]\.?\d+)\)\s*$/;
 const NUMERIC_CELL_TOKEN_RE = /^[\d.,%±<>≤≥()=:/\-–—+eE]+$/;
@@ -80,9 +92,11 @@ function groupBooktabsRules(hRules: HorizontalRule[]): RuleGroup[] {
     let best: RuleGroup | undefined;
     let bestGap = Infinity;
     for (const g of groups) {
+      const overlap = horizOverlapRatio(g.x1, g.x2, rule.x1, rule.x2);
+      if (overlap < 0.5) continue;
       const gap = rule.y - g.y2;
-      if (gap < -0.002 || gap > 0.35) continue;
-      if (horizOverlapRatio(g.x1, g.x2, rule.x1, rule.x2) < 0.5) continue;
+      const maxGap = overlap >= 0.72 ? 0.62 : 0.35;
+      if (gap < -0.002 || gap > maxGap) continue;
       if (gap < bestGap) {
         bestGap = gap;
         best = g;
@@ -270,7 +284,7 @@ export function detectVisualAnchorsFromPrimitives(
   );
 
   const captions = blocks.filter((b) =>
-    b.role === 'caption' || /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i.test(b.text.trim()),
+    b.role === 'caption' || isVisualCaptionText(b.text.trim()),
   );
   const tableCaptions = captions.filter((c) => CAPTION_TABLE_RE.test(c.text));
   const figureCaptions = captions.filter((c) => !CAPTION_TABLE_RE.test(c.text));
@@ -301,7 +315,7 @@ export function detectVisualAnchorsFromPrimitives(
 
     // Reject spurious 2-rule pairs (e.g. header/footer dividers) with no caption and no table content
     if (!matchedCap) {
-      if (groupRect.h > 0.55) continue;
+      if (groupRect.h > 0.78) continue;
       if (group.rules.length < 3 && !hasTableLikeContent(lines, groupRect, primitives.shadedBoxes)) continue;
       if (!hasTableLikeContent(lines, groupRect, primitives.shadedBoxes)) continue;
     }
@@ -357,19 +371,30 @@ export function detectVisualAnchorsFromPrimitives(
 
     // Dense multi-column / numeric cluster below caption
     const capBottom = cap.rect.y + cap.rect.h;
+    const isStandaloneLabel = cap.text.trim().length <= 24;
     const tableLines = lines.filter((l) =>
       l.top >= capBottom - 0.004 &&
-      l.top <= capBottom + 0.45 &&
+      l.top <= capBottom + 0.78 &&
       horizOverlapRatio(l.left, l.right, cap.rect.x, Math.max(cap.rect.x + cap.rect.w, 0.85)) > 0.15,
     ).sort((a, b) => a.top - b.top);
 
     const clusterLines: NormalizedLine[] = [];
+    let skippedTitleLines = 0;
     for (const line of tableLines) {
       const isTableRow = line.numericSpanRatio >= 0.25 || line.spanCount >= 3 || /[0-9]\s*(?:±|\(|%)/.test(line.text);
       const isHeaderRow = clusterLines.length === 0 && line.spanCount >= 2 && line.text.length < 140;
       if (isTableRow || isHeaderRow) {
         if (clusterLines.length && line.top - clusterLines[clusterLines.length - 1].bottom > 0.05) break;
         clusterLines.push(line);
+      } else if (
+        clusterLines.length === 0 &&
+        isStandaloneLabel &&
+        skippedTitleLines < 2 &&
+        line.text.length < 140 &&
+        line.top - capBottom < 0.04 * (skippedTitleLines + 1)
+      ) {
+        skippedTitleLines++;
+        continue;
       } else if (clusterLines.length >= 2) {
         break;
       } else {

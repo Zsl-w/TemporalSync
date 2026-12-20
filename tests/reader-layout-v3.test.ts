@@ -19,6 +19,9 @@ import {
   BLOCKS_VERSION,
   buildDocumentLayout,
   buildDocumentStyleProfile,
+  findReferencesStart,
+  isCaptionText,
+  isReferenceEntryBlock,
   resolveOverlappingBlocks,
 } from '../src/lib/pdfLayout';
 import { extractBlocksFromStructTree } from '../src/lib/pdfStructLayout';
@@ -469,4 +472,205 @@ test('red attribution banner above page-1 title stays one block and does not dis
   assert.ok(authors, 'Author row must exist');
   assert.equal(authors.role, 'author');
   assert.equal(authors.translatable, false);
+});
+
+test('Neurology-style numbered references are protected as reference even when split or without heading', () => {
+  const ref1 = '4. Schoonheim MM, Broeders TAA, Geurts JJG. The network collapse in multiple';
+  const ref1Tail = 'sclerosis: an overview of novel concepts to address disease dynamics. Neuroimage Clin. 2022;35:103108. doi:10.1016/j.nicl.2022.103108';
+  const ref2 = '5. Kuhlmann T, Ludwin S, Prat A, Antel J, Bruck W, Lassmann H. An updated histological classification system for multiple sclerosis lesions. Acta Neuropathol. 2017;133(1):13-24. doi:10.1007/s00401-016-1653-y';
+  const ref3 = '6. Calabrese M, Magliozzi R, Ciccarelli O, Geurts JJG, Reynolds R, Martin R. Exploring the origins of grey matter damage in multiple sclerosis. Nat Rev Neurosci. 2015;16(3):147-158. doi:10.1038/nrn3900';
+  const ref4 = '7. Pontillo G, Cepas MB, Broeders TAA, Koubiyr I, Schoonheim MM. Network analysis in multiple sclerosis and related disorders. Neuroimage Clin N Am. 2024;34(3):375-384. doi:10.1016/j.nic.2024.03.008';
+
+  assert.equal(isReferenceEntryBlock(ref1, 8, 10), true);
+  assert.equal(isReferenceEntryBlock(ref1Tail, 8, 10), true);
+  assert.equal(isReferenceEntryBlock(ref2, 8, 10), true);
+  assert.equal(isReferenceEntryBlock(ref3, 8, 10), true);
+  assert.equal(isReferenceEntryBlock(ref4, 8, 10), true);
+  // Normal numbered prose MUST NOT be misclassified as reference
+  assert.equal(isReferenceEntryBlock('1. We evaluated 461 patients with MS across multiple centers.', 2, 10), false);
+  assert.equal(isReferenceEntryBlock('2. Methods', 2, 10), false);
+
+  const pages = buildDocumentLayout([
+    mkPage(1, [
+      mkSpan('Introduction', 42, 140, 80, 12, { isBold: true }),
+      mkSpan('Multiple sclerosis causes widespread brain disconnection across patients.', 42, 520, 105, 10),
+    ]),
+    mkPage(2, [
+      mkSpan('Results', 42, 110, 80, 12, { isBold: true }),
+      mkSpan('We evaluated 461 patients with multiple sclerosis using structural MRI.', 42, 520, 105, 10),
+    ]),
+    mkPage(3, [
+      mkSpan('4. Schoonheim MM, Broeders TAA, Geurts JJG. The network collapse in multiple', 42, 520, 90, 8.5),
+      mkSpan('sclerosis: an overview of novel concepts to address disease dynamics. Neuroimage Clin. 2022;35:103108. doi:10.1016/j.nicl.2022.103108', 56, 520, 104, 8.5),
+      mkSpan('5. Kuhlmann T, Ludwin S, Prat A, Antel J, Bruck W, Lassmann H. An updated', 42, 520, 126, 8.5),
+      mkSpan('6. Calabrese M, Magliozzi R, Ciccarelli O, Reynolds R, Martin R. Exploring the origins.', 42, 520, 152, 8.5),
+      mkSpan('7. Pontillo G, Cepas MB, Broeders TAA, Schoonheim MM. Network analysis in MS. Neuroimage Clin N Am. 2024;34(3):375-384.', 42, 520, 178, 8.5),
+    ]),
+  ], []);
+
+  const refStart = findReferencesStart(pages, []);
+  assert.ok(refStart, 'Fallback findReferencesStart must detect headingless reference page');
+  assert.equal(refStart.pageNumber, 3);
+  for (const b of pages[2].blocks ?? []) {
+    assert.equal(b.role, 'reference', `Expected reference role for: ${b.text}`);
+    assert.equal(b.translatable, false, `Expected translatable=false for: ${b.text}`);
+  }
+});
+
+test('standalone table labels and tall 3-rule booktabs tables protect cells while keeping captions translatable', () => {
+  assert.equal(isCaptionText('Table 1'), true);
+  assert.equal(isCaptionText('Table S1'), true);
+  assert.equal(isCaptionText('eTable 1'), true);
+  assert.equal(isCaptionText('eFigure 2. Network maps'), true);
+  assert.equal(isCaptionText('Table 1 shows that baseline disconnection predicted CDP.'), false);
+  assert.equal(isCaptionText('Figure 2 demonstrates cortical thinning in MS.'), false);
+
+  const page = mkPage(2, [
+    mkSpan('Table 1', 42, 95, 70, 10, { isBold: true }),
+    mkSpan('Baseline characteristics of study cohorts', 42, 260, 86, 9.5),
+    mkSpan('Variable', 48, 120, 120, 8.5, { isBold: true }),
+    mkSpan('pwMS (n = 461)', 220, 310, 120, 8.5, { isBold: true }),
+    mkSpan('HC (n = 55)', 390, 460, 120, 8.5, { isBold: true }),
+    mkSpan('Age, y', 48, 100, 160, 8.5),
+    mkSpan('37.2 ± 10.6', 220, 290, 160, 8.5),
+    mkSpan('42.4 ± 15.7', 390, 460, 160, 8.5),
+    mkSpan('EDSS, median', 48, 130, 380, 8.5),
+    mkSpan('2.0 (1.5-3.0)', 220, 290, 380, 8.5),
+    mkSpan('0.0 (0.0-0.0)', 390, 460, 380, 8.5),
+    mkSpan('Table 1 shows that patients and controls were comparable in sex distribution across sites.', 42, 520, 560, 9.5),
+  ], {
+    imageRects: [],
+    vRules: [],
+    shadedBoxes: [],
+    hRules: [
+      { x1: 0.06, x2: 0.85, y: 0.13 },
+      { x1: 0.06, x2: 0.85, y: 0.16 },
+      { x1: 0.06, x2: 0.85, y: 0.61 }, // gap = 0.45 (> previous 0.35 cap)
+    ],
+  });
+
+  const [laidOut] = buildDocumentLayout([page], []);
+  const blocks = laidOut.blocks ?? [];
+  const cap = blocks.find((b) => b.text.startsWith('Table 1') && !b.text.includes('shows that'));
+  assert.ok(cap, 'Table 1 caption must exist');
+  assert.equal(cap.role, 'caption');
+  assert.equal(cap.translatable, true);
+
+  const cell = blocks.find((b) => b.text.includes('37.2'));
+  assert.ok(cell, 'Table numeric row must exist');
+  assert.equal(cell.role, 'table_cell');
+  assert.equal(cell.translatable, false);
+
+  const prose = blocks.find((b) => b.text.includes('Table 1 shows that'));
+  assert.ok(prose, 'Prose starting with Table 1 shows must exist');
+  assert.equal(prose.role, 'body');
+  assert.equal(prose.translatable, true);
+});
+
+test('medical-degree author lines and non-page-1 affiliation lists are protected as author', () => {
+  const pages = buildDocumentLayout([
+    mkPage(1, [
+      mkSpan('Structural Disconnection Networks in Multiple Sclerosis', 42, 520, 85, 18, { isBold: true }),
+      mkSpan('Mario Tranfa, MD,1,2 Maria Petracca, MD, PhD,3,4 Marcello Moccia, MD, PhD,4,5 and Giuseppe Pontillo, MD, PhD1,2', 42, 535, 130, 9.5),
+      mkSpan('Introduction', 42, 140, 200, 12, { isBold: true }),
+      mkSpan('Multiple sclerosis is a chronic neuroinflammatory disease of the central nervous system.', 42, 520, 224, 9.5),
+    ]),
+    mkPage(2, [
+      mkSpan('1 Department of Advanced Biomedical Sciences, University of Naples; 2 Department of Radiology and Nuclear Medicine, Amsterdam University Medical Center; 3 Institute of Neurology, University College London', 42, 535, 720, 7.5),
+    ]),
+  ], []);
+
+  const authorBlock = (pages[0].blocks ?? []).find((b) => b.text.includes('Mario Tranfa'));
+  assert.ok(authorBlock);
+  assert.equal(authorBlock.role, 'author');
+  assert.equal(authorBlock.translatable, false);
+
+  const affilP2 = (pages[1].blocks ?? []).find((b) => b.text.includes('Department of Advanced Biomedical Sciences'));
+  assert.ok(affilP2);
+  assert.equal(affilP2.role, 'author');
+  assert.equal(affilP2.translatable, false);
+});
+
+test('applyLayoutAuditResult refuses to demote, split, or cross-merge protected blocks', () => {
+  const page: PageTextData = {
+    pageNumber: 5,
+    text: '',
+    paragraphs: [],
+    blocksVersion: BLOCKS_VERSION,
+    blocks: [
+      {
+        id: 'p5-b0',
+        pageNumber: 5,
+        index: 0,
+        text: '4. Schoonheim MM, Geurts JJG. Network collapse in MS.\nNeuroimage Clin. 2022;35:103108.',
+        sourceLines: [
+          '4. Schoonheim MM, Geurts JJG. Network collapse in MS.',
+          'Neuroimage Clin. 2022;35:103108.',
+        ],
+        lineRects: [
+          { x: 0.08, y: 0.1, w: 0.8, h: 0.02 },
+          { x: 0.1, y: 0.125, w: 0.6, h: 0.02 },
+        ],
+        rect: { x: 0.08, y: 0.1, w: 0.8, h: 0.045 },
+        fontSize: 0.011,
+        role: 'reference',
+        translatable: false,
+        protectReason: 'reference',
+      },
+      {
+        id: 'p5-b1',
+        pageNumber: 5,
+        index: 1,
+        text: 'Mario Tranfa, MD, Maria Petracca, MD, PhD',
+        rect: { x: 0.08, y: 0.17, w: 0.8, h: 0.025 },
+        fontSize: 0.011,
+        role: 'author',
+        translatable: false,
+        protectReason: 'author',
+      },
+      {
+        id: 'p5-b2',
+        pageNumber: 5,
+        index: 2,
+        text: '37.2 ± 10.6   42.4 ± 15.7',
+        rect: { x: 0.08, y: 0.22, w: 0.5, h: 0.025 },
+        fontSize: 0.011,
+        role: 'table_cell',
+        translatable: false,
+        protectReason: 'table',
+      },
+      {
+        id: 'p5-b3',
+        pageNumber: 5,
+        index: 3,
+        text: 'This is a normal translatable paragraph.',
+        rect: { x: 0.08, y: 0.26, w: 0.8, h: 0.03 },
+        fontSize: 0.011,
+        role: 'body',
+        translatable: true,
+      },
+    ],
+  };
+
+  const audited = applyLayoutAuditResult(page, {
+    splits: [{ id: 'p5-b0', afterLine: 1, roles: ['body', 'body'] }],
+    merges: [['p5-b2', 'p5-b3']],
+    roles: {
+      'p5-b0': 'body',
+      'p5-b1': 'body',
+      'p5-b2': 'body',
+    },
+    order: [],
+  });
+
+  const blocks = audited.blocks ?? [];
+  assert.equal(blocks.length, 4, 'Protected block must not be split or merged with translatable body');
+  assert.equal(blocks[0].role, 'reference');
+  assert.equal(blocks[0].translatable, false);
+  assert.equal(blocks[1].role, 'author');
+  assert.equal(blocks[1].translatable, false);
+  assert.equal(blocks[2].role, 'table_cell');
+  assert.equal(blocks[2].translatable, false);
+  assert.equal(blocks[3].role, 'body');
+  assert.equal(blocks[3].translatable, true);
 });

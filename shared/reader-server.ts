@@ -309,7 +309,7 @@ Review the page blocks and return ONLY minimal deterministic corrections as JSON
 Rules:
 1. "splits": Only split a block when a short heading/subheading/caption was accidentally merged with body lines below (afterLine is 1-based line count in the first part, matching its <line> list).
 2. "merges": Only merge adjacent fragments of the SAME paragraph, heading, glossary, or affiliation list that were falsely broken. NEVER merge across a heading, caption, figure, or table.
-3. "roles": Allowed values: title, heading1, heading2, heading3, abstract, body, caption, footnote, appendix_heading, glossary, author, header_footer, formula, table_cell, figure_label, reference. Use "author" for author names, affiliations, and correspondence emails. Use "header_footer" for publisher copyright, DOI/CC-BY notices, and running headers.
+3. "roles": Allowed values: title, heading1, heading2, heading3, abstract, body, caption, footnote, appendix_heading, glossary, author, header_footer, formula, table_cell, figure_label, reference. Use "author" for author names, affiliations, and correspondence emails. Use "header_footer" for publisher copyright, DOI/CC-BY notices, and running headers. Classify bibliographic citations as "reference", and table headers/rows/cells as "table_cell". NEVER change reference, author, table_cell, formula, figure_label, or header_footer into body or heading.
 4. "order": Include the corrected reading order ONLY if the current order jumps across columns or puts blocks out of order; otherwise return [].
 Return empty arrays/objects when the layout is already clean.`,
 };

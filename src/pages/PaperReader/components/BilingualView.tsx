@@ -9,19 +9,29 @@ import {
   Loader2,
   RotateCcw,
   Square,
-  Undo2,
   X,
 } from 'lucide-react';
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
 import { downloadMarkdownFile, exportBilingualMarkdown } from '../../../lib/bilingualExport';
 import type {
   BilingualParagraph,
+  BlockRole,
   BlockTranslationEntry,
   PageTextBlock,
   PageTextData,
   PaperGlossary,
 } from '../types';
 import { MirrorPageSheet } from './MirrorPageSheet';
+
+const PROTECTED_ROLES = new Set<BlockRole>([
+  'author',
+  'header_footer',
+  'formula',
+  'table_cell',
+  'figure_label',
+  'reference',
+  'skip',
+]);
 
 interface BilingualViewProps {
   pdfDoc: PdfDocumentProxy;
@@ -46,8 +56,6 @@ interface BilingualViewProps {
   translationsByBlockId?: Record<string, BlockTranslationEntry>;
   onRetryBlock?: (block: PageTextBlock) => void;
   onRetryFailedBlocks?: () => void;
-  onTranslateProtectedBlock?: (block: PageTextBlock) => void;
-  onRestoreProtectedBlock?: (block: PageTextBlock) => void;
   paperTitle?: string;
 }
 
@@ -75,8 +83,6 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   translationsByBlockId,
   onRetryBlock,
   onRetryFailedBlocks,
-  onTranslateProtectedBlock,
-  onRestoreProtectedBlock,
   paperTitle,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -181,18 +187,21 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const failedCount = useMemo(() => {
     let count = 0;
-    for (const entry of Object.values(effectiveTranslationsByBlockId)) {
-      if (entry.status === 'error') count++;
+    for (const page of pagesText) {
+      for (const b of page.blocks ?? []) {
+        if (b.translatable === false || (b.role && PROTECTED_ROLES.has(b.role))) continue;
+        if (effectiveTranslationsByBlockId[b.id]?.status === 'error') count++;
+      }
     }
     return count;
-  }, [effectiveTranslationsByBlockId]);
+  }, [pagesText, effectiveTranslationsByBlockId]);
 
   const targetTotal = translatablePageCount ?? pdfDoc.numPages;
   const translatedCount = Math.min(targetTotal, translatedPageNumbers.size);
   const currentPageData = pagesText.find((p) => p.pageNumber === currentPage);
   const currentHasTranslatable = Boolean(
     currentPageData?.blocks?.some(
-      (b) => b.role !== 'skip' && b.role !== 'header_footer' && b.translatable === true,
+      (b) => b.translatable !== false && !(b.role && PROTECTED_ROLES.has(b.role)),
     ),
   );
   const currentHasReferences = Boolean(currentPageData?.blocks?.some((b) => b.role === 'reference'));
@@ -204,7 +213,6 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const activeEntry = activeBlock ? effectiveTranslationsByBlockId[activeBlock.id] : undefined;
   const activeBlockTranslation = activeEntry?.translation?.trim() || undefined;
-  const activeIsProtected = Boolean(activeBlock && activeBlock.translatable === false && !activeEntry?.manualOverride);
 
   const handleExportMarkdown = useCallback(() => {
     const title = paperTitle?.trim() || 'Paper Translation';
@@ -315,7 +323,11 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
           {currentIsReferencesOnly ? (
             <span className="inline-flex min-h-8 items-center rounded-full border border-ts-hairline/75 px-3 font-mono text-[11px] text-ts-muted">
-              References (skipped)
+              参考文献（已跳过）
+            </span>
+          ) : !currentHasTranslatable ? (
+            <span className="inline-flex min-h-8 items-center rounded-full border border-ts-hairline/75 px-3 font-mono text-[11px] text-ts-muted">
+              本页无需翻译
             </span>
           ) : (
             <button
@@ -398,8 +410,6 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               onSelectBlock={(block) => setActiveBlock((cur) => (cur?.id === block.id ? null : block))}
               onTranslatePage={onTranslatePage}
               onRetryBlock={onRetryBlock}
-              onTranslateProtectedBlock={onTranslateProtectedBlock}
-              onRestoreProtectedBlock={onRestoreProtectedBlock}
               onJumpToPdfPage={onJumpToPdfPage}
               registerPageRef={registerPageRef}
               translatedOnly={translatedOnly}
@@ -433,30 +443,12 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-ts-muted">
                 <div className="flex items-center gap-1.5">
                   <span>中文 · p.{activeBlock.pageNumber} ¶{activeBlock.index + 1}</span>
-                  {activeEntry?.manualOverride && (
-                    <span className="rounded-full bg-[var(--ts-accent)]/10 px-1.5 py-px text-[9px] text-[var(--ts-accent)]">
-                      手动单译
-                    </span>
-                  )}
                 </div>
                 <div className="flex items-center gap-2">
-                  {activeEntry?.manualOverride && onRestoreProtectedBlock && (
+                  {onRetryBlock && (
                     <button
                       type="button"
-                      onClick={() => onRestoreProtectedBlock(activeBlock)}
-                      className="inline-flex items-center gap-1 text-ts-muted hover:text-ts-ink"
-                    >
-                      <Undo2 size={11} />
-                      <span>还原原文</span>
-                    </button>
-                  )}
-                  {(activeIsProtected ? onTranslateProtectedBlock : onRetryBlock) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (activeIsProtected) onTranslateProtectedBlock?.(activeBlock);
-                        else onRetryBlock?.(activeBlock);
-                      }}
+                      onClick={() => onRetryBlock(activeBlock)}
                       className="inline-flex items-center gap-1 text-[var(--ts-accent)] hover:opacity-80"
                     >
                       <RotateCcw size={11} />
@@ -487,9 +479,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
                 {activeEntry?.status === 'error'
                   ? `翻译失败：${activeEntry.error || '请点击“重译该段”重试。'}`
                   : activeBlockTranslation
-                    || (activeIsProtected
-                      ? '该区域已原样保留。点击“翻译该段”可单独翻译。'
-                      : `尚未翻译。点击“Translate p.${activeBlock.pageNumber}”生成中文。`)}
+                    || `尚未翻译。点击“Translate p.${activeBlock.pageNumber}”生成中文。`}
               </p>
             </div>
           </div>

@@ -12,7 +12,7 @@ import type { RawPageExtract } from './pdfExtract';
 import { extractBlocksFromStructTree } from './pdfStructLayout';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 18;
+export const BLOCKS_VERSION = 19;
 
 export interface ViewportSpan {
   str: string;
@@ -94,8 +94,74 @@ const CORRESPONDENCE_RE = /(?:^correspondence\b|^\*?\s*corresponding\s+author\b|
 const EMAIL_ADDRESS_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
 const PUBLISHER_METADATA_RE = /(?:^(?:research\s+article|original\s+article|review\s+article|brief\s+report|clinical\s+trial|case\s+report|open\s+access)(?:\s*[|·•/]?\s*(?:open\s+access|research\s+article|review\s+article))?$|^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*10\.)|\bdoi\s*:\s*10\.\d{4,9}\/|\breceived\s+\d+\s+[a-z]+\s+\d{4}\b|\bavailable\s+online\s+\d+\s+[a-z]+\s+\d{4}\b|\bpublished\s+by\s+(?:elsevier|springer|wiley|nature|oxford|taylor\s*&\s*francis|sage|ieee|acm|plos|wolters\s+kluwer|lippincott|american\s+academy|bmj|jama|massachusetts\s+medical)\b|\bon\s+behalf\s+of\s+the\b|\bcreative\s+commons\s+attribution\b|\bcc\s*by(?:-[a-z]+)*\b|\barticle\s+processing\s+charge\b|\bcopyright\s*©|\bopen\s+access\s+article\s+under\s+the\s+cc\s+by\b|\b\d{4}-\d{3}[\dx]\s*\/\s*©|\b©\s*\d{4}\s+the\s+authors\b)/i;
 const INSTITUTION_KEYWORD_RE = /\b(?:department\s+of|university|universiteit|universit[aàeé]|institute|hospital|medical\s+cent(?:er|re)|research\s+council|school\s+of|faculty\s+of|college\s+of|cent(?:er|re)\s+for|clinic|laborator(?:y|ies))\b/gi;
-const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
-const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
+const CAPTION_LABEL_PREFIX_RE = /^(?:(?:supplementary|supplemental|extended\s+data)\s+)?(?:fig(?:ure|\.)?|table|e-?table|e-?fig(?:ure|\.)?|scheme|box|chart)\s*(?:[se]-?)?\d+[a-z]?/i;
+const CAPTION_PROSE_FOLLOW_RE = /^\s+(?:shows|presents|summarizes|lists|compares|displays|illustrates|depicts|reports|contains|gives|provides|indicates|demonstrates|is|was|are|were|and|or|in|of|for|to|with)\b/i;
+
+export function isCaptionText(trimmed: string): boolean {
+  const plain = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1').trim();
+  const match = plain.match(CAPTION_LABEL_PREFIX_RE);
+  if (!match) return false;
+  const rest = plain.slice(match[0].length);
+  if (!rest.trim()) return true; // standalone "Table 1", "Table S1", "eTable 1", "Figure 2"
+  if (/^\s*[:.\-–—]/.test(rest)) return true;
+  if (CAPTION_PROSE_FOLLOW_RE.test(rest)) return false;
+  return /^\s+\S/.test(rest);
+}
+
+const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*|[IVX]{1,4}\.\s*)?(?:references|reference\s+list|bibliography|works\s+cited|literature\s+cited|references\s+and\s+notes|参考文献)(?:\s*\([^)]{1,24}\))?(?:\s*:?\s*$|\s+(?:\[\s*1\s*\]|1[.)]?\s+[A-Z]))/i;
+const REF_NUMBERED_PREFIX_RE = /^(?:\[\s*\d{1,3}\s*\]|\d{1,3}[.)])\s+/;
+const REF_AUTHOR_INITIALS_RE = /\b[A-Z][a-zA-Z\u00C0-\u024F'-]{1,22}(?:\s+[A-Z]{1,3}|,\s*[A-Z]\.(?:\s*[A-Z]\.)?)(?=[,.;]|\s+and\b|\s+&\b|\s+et\s+al\b)/g;
+const REF_JOURNAL_CITE_RE = /\b(?:19|20)\d{2}\s*[;,]\s*\d{1,4}(?:\s*\([^)]{1,12}\))?\s*:\s*[eEsS]?\d+(?:\s*[-–—]\s*[eEsS]?\d+)?/;
+const REF_DOI_OR_ID_RE = /\b(?:doi\s*:\s*10\.\d{4,9}\/|https?:\/\/(?:dx\.)?doi\.org\/10\.|pmid\s*:\s*\d+|pmcid\s*:\s*pmc\d+|arxiv\s*:\s*\d{4}\.\d{4,5})/i;
+const REF_TAIL_EXCLUDE_RE = /^(?:abstract|introduction|methods?|results?|discussion|conclusions?|funding|acknowledg|data\s+availability|copyright|this\s+is\s+an\s+open\s+access)/i;
+
+export function isReferenceEntryBlock(trimmed: string, pageNumber: number, totalPages: number): boolean {
+  const plain = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1').replace(/\s+/g, ' ').trim();
+  if (!plain || isCaptionText(plain) || SECTION_HEADING_RE.test(plain)) return false;
+
+  const isNumbered = REF_NUMBERED_PREFIX_RE.test(plain);
+  if (isNumbered && plain.length <= 1200) {
+    const authorMatches = plain.match(REF_AUTHOR_INITIALS_RE)?.length ?? 0;
+    if (authorMatches >= 2) return true;
+    if (
+      REF_JOURNAL_CITE_RE.test(plain) ||
+      REF_DOI_OR_ID_RE.test(plain) ||
+      /\bpp?\.\s*\d+\s*[-–—]\s*\d+/i.test(plain)
+    ) {
+      return true;
+    }
+    if (
+      /^(?:\[\s*\d{1,3}\s*\]|\d{1,3}[.)])\s+[A-Z][a-zA-Z\u00C0-\u024F'-]{1,22}(?:\s+[A-Z]{1,3}|,\s*[A-Z]\.)[.,]/.test(plain) &&
+      (/\bet\s+al\.?/i.test(plain) || /\b(?:19|20)\d{2}\b/.test(plain))
+    ) {
+      return true;
+    }
+  }
+
+  const minBackPage = Math.max(2, Math.ceil(totalPages * 0.4));
+  // Hanging-indent reference continuation tail (e.g. split lines 2–3 containing journal/DOI)
+  if (
+    plain.length <= 480 &&
+    !REF_TAIL_EXCLUDE_RE.test(plain) &&
+    (REF_JOURNAL_CITE_RE.test(plain) || (REF_DOI_OR_ID_RE.test(plain) && /\b(?:19|20)\d{2}\b/.test(plain) && pageNumber >= minBackPage)) &&
+    (plain.match(/[.?!]\s+[A-Z][a-z]{3,}/g)?.length ?? 0) <= 2
+  ) {
+    return true;
+  }
+
+  // Unnumbered APA/Harvard reference entry in second half of document
+  const minApaPage = Math.max(2, Math.ceil(totalPages * 0.45));
+  if (
+    pageNumber >= minApaPage &&
+    plain.length <= 1000 &&
+    /^[A-Z][a-zA-Z\u00C0-\u024F'-]{1,22},\s+[A-Z]\./.test(plain) &&
+    (/\((?:19|20)\d{2}[a-z]?\)/.test(plain) || REF_JOURNAL_CITE_RE.test(plain) || REF_DOI_OR_ID_RE.test(plain))
+  ) {
+    return true;
+  }
+
+  return false;
+}
 const PURE_PAGE_NUMBER_RE = /^(?:page\s*)?\d{1,4}(?:\s*(?:\/|of)\s*\d{1,4})?$/i;
 const FOOTNOTE_START_RE = /^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+[\s.)]|[a-z]\))\s*\S+/i;
 const AFFILIATION_HINT_RE = /(?:university|institute|department|hospital|college|school\s+of|laboratory|laboratories|center\s+for|centre\s+for|faculty\s+of|academy|research|google|microsoft|meta\s+ai|openai|deepmind|inc\.|corp\.|ltd\.|china|usa|united\s+states|united\s+kingdom|germany|france|japan|canada|australia|@)/i;
@@ -245,7 +311,7 @@ export function buildDocumentStyleProfile(rawPages: { spans: ViewportSpan[] }[])
 function isLineDistinctFromBody(seg: LineSegment, profile?: DocumentStyleProfile): boolean {
   if (!profile) return false;
   const trimmed = seg.text.trim();
-  if (!trimmed || CAPTION_RE.test(trimmed)) return false;
+  if (!trimmed || isCaptionText(trimmed)) return false;
   if (seg.boldRatio >= 0.60 && trimmed.length <= 105 && !/[.?!。！？]$/.test(trimmed)) return true;
   if (
     profile.bodyColorBucket === 'dark' &&
@@ -858,7 +924,7 @@ function segmentRegionXYCut(
 function isHeadingLikeLine(seg: LineSegment, regionWidth: number, pageW: number): boolean {
   const trimmed = seg.text.trim();
   if (!trimmed) return false;
-  if (CAPTION_RE.test(trimmed)) return false;
+  if (isCaptionText(trimmed)) return false;
   if (SECTION_HEADING_RE.test(trimmed)) return true;
   if (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed)) return true;
   if (NUMBERED_H3_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) return true;
@@ -1099,7 +1165,7 @@ function clusterRegionIntoBlocks(
     const segTrim = seg.text.trim();
     const segDistinctStyle = isLineDistinctFromBody(seg, styleProfile);
     const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW) || (segDistinctStyle && segTrim.length <= 115 && !SENTENCE_END_RE.test(segTrim));
-    const segIsCaptionStart = CAPTION_RE.test(segTrim);
+    const segIsCaptionStart = isCaptionText(segTrim);
     const segIsBulletStart = BULLET_START_RE.test(segTrim);
     const segWidth = Math.max(1, seg.right - seg.left);
     let target: ParagraphCluster | undefined;
@@ -1110,7 +1176,7 @@ function clusterRegionIntoBlocks(
       const firstLine = cluster.lines[0];
       const firstDistinctStyle = isLineDistinctFromBody(firstLine, styleProfile);
       const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW) || (firstDistinctStyle && firstLine.text.trim().length <= 115 && !SENTENCE_END_RE.test(firstLine.text.trim()));
-      const clusterIsCaption = CAPTION_RE.test(firstLine.text.trim());
+      const clusterIsCaption = isCaptionText(firstLine.text.trim());
       const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
       const verticalGap = seg.top - cluster.bottom;
       const clusterWidth = Math.max(1, cluster.right - cluster.left);
@@ -1469,7 +1535,7 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
 
 function isNumericTableCell(trimmed: string): boolean {
   if (trimmed.length >= 100) return false;
-  if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
+  if (isCaptionText(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
   const nonSpace = trimmed.replace(/\s+/g, '');
   if (!nonSpace) return false;
   const statChars = (nonSpace.match(/[0-9.%±<>()=,:;/\-–—]/g) ?? []).length;
@@ -1481,8 +1547,31 @@ function isNumericTableCell(trimmed: string): boolean {
   return false;
 }
 
+function isTabularBlock(block: PageTextBlock): boolean {
+  const lines = block.sourceLines;
+  if (!lines || lines.length < 2) return false;
+  const trimmed = block.text.trim();
+  if (isCaptionText(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
+  const nonEmpty = lines.map((l) => l.trim()).filter(Boolean);
+  if (nonEmpty.length < 2) return false;
+  const avgLen = nonEmpty.reduce((sum, l) => sum + l.length, 0) / nonEmpty.length;
+  if (avgLen >= 85) return false;
+  const statTokenRe = /(?:±|%|\bp\s*[<>=≤≥]\s*0?\.\d+|\(IQR\)|\bn\s*=\s*\d+|\d+(?:\.\d+)?\s*\(\d+(?:\.\d+)?)/gi;
+  let tableLikeCount = 0;
+  let proseStopwords = 0;
+  let totalWords = 0;
+  for (const line of nonEmpty) {
+    const tokens = line.match(statTokenRe)?.length ?? 0;
+    if (isNumericTableCell(line) || tokens >= 2) tableLikeCount++;
+    proseStopwords += line.match(new RegExp(PROSE_STOPWORD_RE.source, 'gi'))?.length ?? 0;
+    totalWords += line.match(/\b[A-Za-z]{2,}\b/g)?.length ?? 0;
+  }
+  const stopwordDensity = totalWords > 0 ? proseStopwords / totalWords : 0;
+  return tableLikeCount / nonEmpty.length >= 0.65 && stopwordDensity <= 0.12;
+}
+
 function isFormulaText(trimmed: string): boolean {
-  if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
+  if (isCaptionText(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
   const compact = trimmed.replace(/\s+/g, '');
   if (compact.length < 3) return false;
   const symbolMatches = compact.match(MATH_SYMBOL_RE)?.length ?? 0;
@@ -1516,12 +1605,13 @@ const PROSE_STOPWORD_RE = /\b(?:the|is|are|was|were|be|been|have|has|had|this|th
 function isAuthorLikeBlock(trimmed: string): boolean {
   const plain = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1');
   if (plain.length > 1200) return false;
-  if (CAPTION_RE.test(plain) || SECTION_HEADING_RE.test(plain)) return false;
+  if (isCaptionText(plain) || SECTION_HEADING_RE.test(plain)) return false;
   if (AFFILIATION_HINT_RE.test(plain)) return true;
   if (/[*∗†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(plain) && /[A-Z][a-z]+/.test(plain)) return true;
   // Multi-author lists with numeric superscripts (e.g. "Alice Smith, 1,2 Bob Jones, 3 ... and Carol Lee 1,4")
-  // Ignore single-letter middle initials (e.g. "Menno M. Schoonheim") when counting sentence breaks.
-  const periodSentences = (plain.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
+  // Ignore single-letter middle initials (e.g. "Menno M. Schoonheim") and degree/title abbreviations when counting sentence breaks.
+  const sanitizedForSentences = plain.replace(/\b(?:M\.D\.|Ph\.D\.|Dr\.|Prof\.)/g, (m) => m.replace(/\./g, ''));
+  const periodSentences = (sanitizedForSentences.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
   if (periodSentences < 2 && !/[.?!。！？]\s*$/.test(plain)) {
     const capTokens = plain.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
     const commas = (plain.match(/,/g) ?? []).length;
@@ -1583,7 +1673,7 @@ function assignLegacySinglePageRoles(blocks: PageTextBlock[], pageNumber: number
     let role: BlockRole = 'body';
     if (isEdgeStrip || isPureNumber || SKIP_STRIP_RE.test(trimmed) || isNumericTableCell(trimmed)) {
       role = 'skip';
-    } else if (CAPTION_RE.test(trimmed)) {
+    } else if (isCaptionText(trimmed)) {
       role = 'caption';
     } else if (
       /^glossary\s*:?\s*$/i.test(prevText) ||
@@ -1756,7 +1846,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
 
     // Pre-mark captions so visual anchor detection uses them accurately
     const preAnnotated = blocks.map((b) =>
-      CAPTION_RE.test(b.text.trim()) ? { ...b, role: 'caption' as BlockRole } : b,
+      isCaptionText(b.text.trim()) ? { ...b, role: 'caption' as BlockRole } : b,
     );
     const visuals: PageVisualAnchor[] = detectVisualAnchorsFromPrimitives(
       raw.pageNumber,
@@ -1783,7 +1873,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
                   repeatCount < 3 &&
                   !SKIP_STRIP_RE.test(t) &&
                   !SECTION_HEADING_RE.test(t) &&
-                  !CAPTION_RE.test(t)
+                  !isCaptionText(t)
                 );
               })
               .map((b) => b.fontSize),
@@ -1814,7 +1904,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         !isRepeatedEdge &&
         !SKIP_STRIP_RE.test(trimmed) &&
         !SECTION_HEADING_RE.test(trimmed) &&
-        !CAPTION_RE.test(trimmed) &&
+        !isCaptionText(trimmed) &&
         trimmed.length >= 2 &&
         !isAuthorLikeBlock(trimmed);
       const isPage1TitleCandidate =
@@ -1825,11 +1915,11 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         !isRepeatedEdge &&
         !SKIP_STRIP_RE.test(trimmed) &&
         !SECTION_HEADING_RE.test(trimmed) &&
-        !CAPTION_RE.test(trimmed) &&
+        !isCaptionText(trimmed) &&
         (trimmed.length >= 10 || isShortTitleContinuation);
 
       // Check visual anchor masking (skip captions so captions stay translatable!)
-      const isCaption = CAPTION_RE.test(trimmed);
+      const isCaption = isCaptionText(trimmed);
       let maskedByVisual: BlockRole | null = null;
       if (!isCaption && !isPage1TitleCandidate) {
         for (const v of visuals) {
@@ -1869,6 +1959,24 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
           block.role === 'formula' ||
           block.role === 'reference');
 
+      const isReferenceEntry = isReferenceEntryBlock(trimmed, raw.pageNumber, rawPages.length);
+      const plainForAuthor = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1');
+      const hasStrongAuthorSignal =
+        !PROSE_STOPWORD_RE.test(plainForAuthor) &&
+        (/[*∗†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(plainForAuthor) ||
+          (((plainForAuthor.match(/,/g) ?? []).length >= 2) && ((plainForAuthor.match(/\b[A-Z][a-z]{1,20}\b/g) ?? []).length >= 4)));
+      const isPage1AuthorContinuation =
+        raw.pageNumber === 1 &&
+        prevRole === 'author' &&
+        block.rect.y < 0.58 &&
+        trimmed.length <= 220 &&
+        !SECTION_HEADING_RE.test(trimmed) &&
+        !isCaption &&
+        (EMAIL_ADDRESS_RE.test(trimmed) ||
+          AFFILIATION_HINT_RE.test(plainForAuthor) ||
+          isAuthorLikeBlock(trimmed) ||
+          /^(?:Dr\.?|Prof\.?)\s+[A-Z]/.test(plainForAuthor));
+
       if (isPage1TitleCandidate) {
         role = 'title';
         seenTitle = true;
@@ -1876,12 +1984,14 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         role = 'header_footer';
       } else if (SKIP_STRIP_RE.test(trimmed) && trimmed.length < 180) {
         role = 'header_footer';
+      } else if (isReferenceEntry) {
+        role = 'reference';
       } else if (
         (CORRESPONDENCE_RE.test(trimmed) && trimmed.length < 650) ||
         (raw.pageNumber === 1 && trimmed.length < 260 && EMAIL_ADDRESS_RE.test(trimmed))
       ) {
         role = 'author';
-      } else if (raw.pageNumber === 1 && isAffiliationListBlock(trimmed)) {
+      } else if (isAffiliationListBlock(trimmed)) {
         role = 'author';
       } else if (
         raw.pageNumber === 1 &&
@@ -1890,8 +2000,10 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         block.rect.y >= 0.72 &&
         block.fontSize <= docMedianFont * 0.90 &&
         block.rect.y - (prevBlock.rect.y + prevBlock.rect.h) <= Math.max(block.fontSize, prevBlock.fontSize) * 2.5 &&
-        AFFILIATION_HINT_RE.test(trimmed.replace(/[_^]\{([^}]*)\}/g, '$1'))
+        AFFILIATION_HINT_RE.test(plainForAuthor)
       ) {
+        role = 'author';
+      } else if (isPage1AuthorContinuation) {
         role = 'author';
       } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 750) {
         role = 'header_footer';
@@ -1924,9 +2036,8 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         seenFirstSection = true;
       } else if (
         raw.pageNumber === 1 &&
-        seenTitle &&
         !seenFirstSection &&
-        block.rect.y < 0.55 &&
+        ((seenTitle && block.rect.y < 0.55) || (!seenTitle && block.rect.y > 0.06 && block.rect.y < 0.50 && hasStrongAuthorSignal)) &&
         isAuthorLikeBlock(trimmed)
       ) {
         role = 'author';
@@ -1937,7 +2048,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       ) {
         role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
         if (seenTitle || SECTION_HEADING_RE.test(trimmed)) seenFirstSection = true;
-      } else if (isNumericTableCell(trimmed)) {
+      } else if (isNumericTableCell(trimmed) || isTabularBlock(block)) {
         role = 'table_cell';
       } else if (
         /^glossary\s*:?\s*$/i.test(prevText) ||
@@ -2034,8 +2145,9 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         const trimmed = b.text.trim();
         // Resume translatable=true when entering Appendix / Supplementary section!
         const isAppendixHeading =
-          b.role === 'appendix_heading' ||
-          (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed));
+          !isReferenceEntryBlock(trimmed, page.pageNumber, pages.length) &&
+          (b.role === 'appendix_heading' ||
+            (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed)));
 
         if (isAppendixHeading) {
           inReferences = false;
@@ -2132,6 +2244,31 @@ export function findReferencesStart(
         (b) => REFERENCES_HEADING_RE.test(b.text.trim()) || /^(?:\[1\]\s+|1\.\s+[A-Z])/.test(b.text.trim()),
       );
       return { pageNumber: item.page, blockIndex: idx !== -1 ? idx : 0 };
+    }
+  }
+
+  // Pass 3 fallback: detect references section from >= 2 reference-like blocks in second half
+  const minFallbackPage = Math.max(2, Math.ceil(pagesText.length * 0.45));
+  for (const page of pagesText) {
+    if (page.pageNumber < minFallbackPage) continue;
+    const blocks = page.blocks ?? [];
+    const refIndices: number[] = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (b.role === 'reference' || isReferenceEntryBlock(b.text.trim(), page.pageNumber, pagesText.length)) {
+        refIndices.push(i);
+      }
+    }
+    if (refIndices.length >= 2) {
+      let startIdx = refIndices[0];
+      for (let back = 1; back <= 2 && startIdx - back >= 0; back++) {
+        const candidate = blocks[startIdx - back];
+        if (REFERENCES_HEADING_RE.test(candidate.text.trim())) {
+          startIdx = startIdx - back;
+          break;
+        }
+      }
+      return { pageNumber: page.pageNumber, blockIndex: startIdx };
     }
   }
 

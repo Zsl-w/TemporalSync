@@ -4,7 +4,6 @@ import {
   Languages,
   Loader2,
   RotateCcw,
-  Undo2,
   X,
 } from 'lucide-react';
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
@@ -46,6 +45,16 @@ const BOLD_ROLES = new Set<BlockRole>([
   'appendix_heading',
 ]);
 
+const PROTECTED_ROLES = new Set<BlockRole>([
+  'author',
+  'header_footer',
+  'formula',
+  'table_cell',
+  'figure_label',
+  'reference',
+  'skip',
+]);
+
 function roleFontMultiplier(role: PageTextBlock['role']): number {
   switch (role) {
     case 'title':
@@ -73,25 +82,6 @@ function lineHeightForScale(scale: number): number {
   const ratio = (scale - MIN_ADAPTIVE_SCALE) / (MAX_ADAPTIVE_SCALE - MIN_ADAPTIVE_SCALE);
   const clamped = Math.min(1, Math.max(0, ratio));
   return Number((MIN_LINE_HEIGHT + clamped * (MAX_LINE_HEIGHT - MIN_LINE_HEIGHT)).toFixed(3));
-}
-
-function protectReasonLabel(reason: PageTextBlock['protectReason']): string {
-  switch (reason) {
-    case 'formula':
-      return '公式已保护';
-    case 'table':
-      return '表格已保护';
-    case 'figure_label':
-      return '图注标签';
-    case 'author':
-      return '作者信息';
-    case 'reference':
-      return '参考文献';
-    case 'metadata':
-      return '元数据';
-    default:
-      return '原样保留';
-  }
 }
 
 function alignmentClass(alignment: PageTextBlock['alignment'], role: BlockRole): string {
@@ -279,11 +269,9 @@ interface AdaptiveTextOverlayProps {
   availableHeightPx: number;
   sheetWidth: number;
   sampled: SampledColors;
-  isManualOverride: boolean;
   isHighlighted: boolean;
   onHoverBlock: (id: string | null) => void;
   onSelectBlock: (block: PageTextBlock) => void;
-  onRestoreProtectedBlock?: (block: PageTextBlock) => void;
 }
 
 const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
@@ -295,11 +283,9 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   availableHeightPx,
   sheetWidth,
   sampled,
-  isManualOverride,
   isHighlighted,
   onHoverBlock,
   onSelectBlock,
-  onRestoreProtectedBlock,
 }) => {
   const role = block.role ?? 'body';
   const boxRef = useRef<HTMLDivElement>(null);
@@ -433,34 +419,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
       >
         <AcademicText text={text} />
 
-        {isManualOverride && (
-          <span
-            className={[
-              'pointer-events-auto absolute right-0.5 top-0.5 z-20 inline-flex items-center gap-0.5 rounded px-1 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm',
-              sampled.isDark
-                ? 'bg-slate-900/80 text-sky-200 ring-1 ring-sky-400/35'
-                : 'bg-white/90 text-[var(--ts-accent)] ring-1 ring-[var(--ts-accent)]/25',
-            ].join(' ')}
-          >
-            <span>已译</span>
-            {onRestoreProtectedBlock && (hoveredSelf || isHighlighted) && (
-              <button
-                type="button"
-                title="还原原文"
-                aria-label="Restore original protected block"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRestoreProtectedBlock(block);
-                }}
-                className="ml-0.5 inline-flex items-center rounded p-px hover:bg-[var(--ts-accent)]/15"
-              >
-                <Undo2 size={9} />
-              </button>
-            )}
-          </span>
-        )}
-
-        {fitState.overflowing && !(isManualOverride && originalHeightPx < 26 && availableHeightPx < 30) && (
+        {fitState.overflowing && (
           <button
             type="button"
             aria-label="Expand full translation"
@@ -469,8 +428,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
               setPopoverOpen((cur) => !cur);
             }}
             className={[
-              'absolute bottom-0.5 z-10 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
-              isManualOverride ? 'left-0.5' : 'right-0.5',
+              'absolute bottom-0.5 right-0.5 z-10 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
               sampled.isDark
                 ? 'bg-slate-900/90 text-slate-100 ring-1 ring-white/25 hover:bg-slate-800'
                 : 'bg-white/95 text-slate-700 ring-1 ring-slate-900/15 hover:text-[var(--ts-accent)]',
@@ -535,8 +493,6 @@ export interface MirrorPageSheetProps {
   onSelectBlock: (block: PageTextBlock) => void;
   onTranslatePage: (pageNumber: number) => void;
   onRetryBlock?: (block: PageTextBlock) => void;
-  onTranslateProtectedBlock?: (block: PageTextBlock) => void;
-  onRestoreProtectedBlock?: (block: PageTextBlock) => void;
   onJumpToPdfPage: (pageNumber: number) => void;
   registerPageRef: (page: number, el: HTMLDivElement | null) => void;
   translatedOnly?: boolean;
@@ -556,8 +512,6 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
   onSelectBlock,
   onTranslatePage,
   onRetryBlock,
-  onTranslateProtectedBlock,
-  onRestoreProtectedBlock,
   onJumpToPdfPage,
   registerPageRef,
   translatedOnly = false,
@@ -628,21 +582,6 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     setSampledColors(nextColors);
   }, [canvasTick, blocks]);
 
-  const pageHasTranslatable = useMemo(
-    () => blocks.some((b) => b.role !== 'skip' && b.role !== 'header_footer' && b.translatable === true),
-    [blocks],
-  );
-
-  const pageHasReferences = useMemo(
-    () => blocks.some((b) => b.role === 'reference'),
-    [blocks],
-  );
-
-  const isReferencesOnly = !pageHasTranslatable && (
-    pageHasReferences
-    || Boolean(refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)))
-  );
-
   const isBlockInRefStart = useCallback(
     (block: PageTextBlock): boolean => {
       if (block.translatable === true) return false;
@@ -658,22 +597,30 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
   );
 
   const isBlockProtected = useCallback(
-    (block: PageTextBlock, entry: BlockTranslationEntry | undefined): boolean => {
-      if (entry?.manualOverride) return false;
+    (block: PageTextBlock): boolean => {
+      if (block.role && PROTECTED_ROLES.has(block.role)) return true;
       return block.translatable === false || isBlockInRefStart(block);
     },
     [isBlockInRefStart],
   );
 
+  // Render overlays and hitboxes strictly for translatable blocks only.
+  // References, authors, tables, formulas, figure labels, and headers/footers stay untouched.
   const visibleBlocks = useMemo(
-    () =>
-      blocks.filter((b) => {
-        if (b.role === 'skip') return false;
-        const entry = translationsByBlockId[b.id];
-        if (b.role === 'header_footer' && !entry?.manualOverride) return false;
-        return true;
-      }),
-    [blocks, translationsByBlockId],
+    () => blocks.filter((b) => !isBlockProtected(b)),
+    [blocks, isBlockProtected],
+  );
+
+  const pageHasTranslatable = visibleBlocks.length > 0;
+
+  const pageHasReferences = useMemo(
+    () => blocks.some((b) => b.role === 'reference'),
+    [blocks],
+  );
+
+  const isReferencesOnly = !pageHasTranslatable && (
+    pageHasReferences
+    || Boolean(refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)))
   );
 
   const hasAnyTranslated = useMemo(
@@ -697,10 +644,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     [blocks, visuals],
   );
 
-  const translatableBlocks = useMemo(
-    () => visibleBlocks.filter((b) => !isBlockProtected(b, translationsByBlockId[b.id])),
-    [visibleBlocks, isBlockProtected, translationsByBlockId],
-  );
+  const translatableBlocks = visibleBlocks;
   const translatableCount = translatableBlocks.length;
 
   const translatedDoneCount = useMemo(
@@ -761,12 +705,12 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
         </button>
         {isReferencesOnly ? (
           <span className="inline-flex h-6 items-center rounded-full px-2 font-mono text-[10px] text-ts-muted">
-            References (skipped)
+            参考文献（已跳过）
           </span>
-        ) : (
+        ) : translatableCount > 0 ? (
           <button
             type="button"
-            disabled={!pageData || translatableCount === 0 || isTranslatingPage}
+            disabled={!pageData || isTranslatingPage}
             onClick={() => onTranslatePage(pageNumber)}
             className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[10px] font-medium text-ts-ink transition-colors hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-white/10"
           >
@@ -777,7 +721,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
             )}
             <span>{hasAnyTranslated ? `重译 p.${pageNumber}` : `翻译 p.${pageNumber}`}</span>
           </button>
-        )}
+        ) : null}
       </div>
 
       {/* Side-by-side 1:1 layout-preserving sheets (or centered translated-only sheet) */}
@@ -796,8 +740,6 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
           />
           <div className="absolute inset-0 z-[2]">
             {visibleBlocks.map((block) => {
-              const entry = translationsByBlockId[block.id];
-              const isProtected = isBlockProtected(block, entry);
               const highlighted = hoveredId === block.id || activeBlockId === block.id;
               return (
                 <button
@@ -816,9 +758,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                   className={[
                     'absolute rounded-[3px] transition-colors focus-visible:outline-none',
                     highlighted
-                      ? isProtected
-                        ? 'bg-[var(--ts-accent-2)]/12 ring-1 ring-dashed ring-[var(--ts-accent-2)]'
-                        : 'bg-[var(--ts-accent)]/15 ring-2 ring-[var(--ts-accent)]'
+                      ? 'bg-[var(--ts-accent)]/15 ring-2 ring-[var(--ts-accent)]'
                       : 'hover:bg-[var(--ts-accent)]/10',
                   ].join(' ')}
                 />
@@ -849,14 +789,12 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
             {visibleBlocks.map((block) => {
               // STRICT blockId lookup — NO array index fallback
               const entry = translationsByBlockId[block.id];
-              const isProtected = isBlockProtected(block, entry);
-              const isManualOverride = Boolean(entry?.manualOverride);
               const zhText = entry?.translation?.trim() || '';
               const highlighted = hoveredId === block.id || activeBlockId === block.id;
               const isQueuedOrTranslating =
                 entry?.status === 'translating'
                 || entry?.status === 'queued'
-                || (!zhText && !isProtected && isTranslatingPage && entry?.status !== 'error');
+                || (!zhText && isTranslatingPage && entry?.status !== 'error');
               const isError = entry?.status === 'error';
 
               const sampled = sampledColors[block.id] ?? DEFAULT_SAMPLE;
@@ -906,11 +844,9 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                       availableHeightPx={availableHeightPx}
                       sheetWidth={sheetSize.width}
                       sampled={sampled}
-                      isManualOverride={isManualOverride}
                       isHighlighted={highlighted}
                       onHoverBlock={onHoverBlock}
                       onSelectBlock={onSelectBlock}
-                      onRestoreProtectedBlock={onRestoreProtectedBlock}
                     />
                   </React.Fragment>
                 );
@@ -970,50 +906,6 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                       <span>Retry</span>
                     </button>
                   </div>
-                );
-              }
-
-              if (isProtected) {
-                const reasonText = protectReasonLabel(block.protectReason ?? (isBlockInRefStart(block) ? 'reference' : undefined));
-                return (
-                  <button
-                    key={block.id}
-                    type="button"
-                    aria-label={`Protected block ${block.index + 1} (${reasonText}). Click to translate.`}
-                    onMouseEnter={() => onHoverBlock(block.id)}
-                    onMouseLeave={() => onHoverBlock(null)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (onTranslateProtectedBlock) {
-                        onTranslateProtectedBlock(block);
-                      } else {
-                        onSelectBlock(block);
-                      }
-                    }}
-                    style={{
-                      left: `${block.rect.x * 100}%`,
-                      top: `${block.rect.y * 100}%`,
-                      width: `${block.rect.w * 100}%`,
-                      height: `${block.rect.h * 100}%`,
-                    }}
-                    className={[
-                      'group absolute rounded-[3px] bg-transparent transition-colors focus-visible:outline-none',
-                      highlighted
-                        ? 'z-[5] border border-dashed border-[var(--ts-accent)]/75 bg-[var(--ts-accent)]/[0.06]'
-                        : 'hover:z-[5] hover:border hover:border-dashed hover:border-[var(--ts-accent)]/70 hover:bg-[var(--ts-accent)]/[0.05]',
-                    ].join(' ')}
-                  >
-                    <span
-                      className={[
-                        'pointer-events-none absolute -top-5 left-0 inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-slate-900/90 px-2 py-0.5 font-sans text-[9px] font-medium text-white shadow-sm transition-opacity',
-                        highlighted ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                      ].join(' ')}
-                    >
-                      <Languages size={9} />
-                      <span>点击单译</span>
-                      <span className="text-slate-300">· {reasonText}</span>
-                    </span>
-                  </button>
                 );
               }
 
