@@ -283,7 +283,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         }}
         style={{
           width: '100%',
-          minHeight: `${Math.max(10, Math.round(originalHeightPx))}px`,
+          minHeight: `${Math.max(10, Math.min(Math.ceil(availableHeightPx), Math.ceil(originalHeightPx) + 2))}px`,
           height: 'auto',
           maxHeight: `${Math.max(12, Math.round(availableHeightPx))}px`,
           backgroundColor: sampled.bgColor,
@@ -293,7 +293,8 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
           lineHeight: appliedLineHeight,
         }}
         className={[
-          'relative w-full cursor-pointer overflow-hidden rounded-[2px] px-[3px] py-[1px] transition-shadow',
+          'relative w-full cursor-pointer overflow-hidden rounded-[2px] px-[3px] transition-shadow',
+          originalHeightPx < 28 ? 'py-0' : 'py-[1px]',
           alignmentClass(block.alignment, role),
           isBold ? 'font-semibold' : 'font-normal',
           isItalic ? 'italic' : '',
@@ -721,7 +722,12 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
 
               const sampled = sampledColors[block.id] ?? DEFAULT_SAMPLE;
               const availableH = availableHeightByBlock.get(block.id) ?? block.rect.h;
-              const baseFontSizePx = Number((bodyPx * roleFontMultiplier(block.role)).toFixed(2));
+              const roleBasePx = bodyPx * roleFontMultiplier(block.role);
+              const cappedSmallRolePx =
+                (block.role === 'footnote' || block.role === 'caption') && block.fontSize > 0
+                  ? Math.min(roleBasePx, sheetSize.height * block.fontSize * 1.04)
+                  : roleBasePx;
+              const baseFontSizePx = Number(cappedSmallRolePx.toFixed(2));
               const availableHeightPx = availableH * sheetSize.height;
 
               if (zhText && !isQueuedOrTranslating && !isError) {

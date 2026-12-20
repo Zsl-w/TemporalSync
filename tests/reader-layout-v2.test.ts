@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyFontFlags,
+  computeSpanVerticalBounds,
   type PageGraphicPrimitives,
   type RawPageExtract,
   type RichViewportSpan,
@@ -54,8 +55,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 10 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 10);
+test('BLOCKS_VERSION is bumped to 11 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 11);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
@@ -417,4 +418,80 @@ test('cross-column and cross-page continuation links connect incomplete sentence
   // Cross-page continuation link
   assert.equal(rightBody.continuedByBlockId, nextPageBody.id);
   assert.equal(nextPageBody.continuationOfBlockId, rightBody.id);
+});
+
+test('computeSpanVerticalBounds enforces safe ascent and descent floors for small font metrics', () => {
+  const { top, bottom } = computeSpanVerticalBounds(200, 10, { ascent: 0.68, descent: -0.14 });
+  assert.equal(top <= 200 - 9.6 + 1e-6, true);
+  assert.equal(bottom >= 200 + 2.6 - 1e-6, true);
+
+  const tall = computeSpanVerticalBounds(200, 10, { ascent: 1.1, descent: -0.35 });
+  assert.equal(Math.abs(tall.top - (200 - 11)) < 1e-6, true);
+  assert.equal(Math.abs(tall.bottom - (200 + 3.5)) < 1e-6, true);
+});
+
+test('justified 2-column paragraph with wide word-by-word gaps and hyphenation stays merged as one block', () => {
+  const spans: RichViewportSpan[] = [
+    // Right column filler to establish genuine 2-column layout
+    mkSpan('Right column normal paragraph line one describing imaging protocols and QA steps.', 315, 550, 120, 9),
+    mkSpan('Right column normal paragraph line two describing segmentation reproducibility.', 315, 550, 132, 9),
+    mkSpan('Right column normal paragraph line three describing longitudinal atrophy rates.', 315, 550, 144, 9),
+    mkSpan('Right column normal paragraph line four describing clinical disability correlation.', 315, 550, 156, 9),
+    mkSpan('Right column normal paragraph line five describing biomarker integration goals.', 315, 550, 168, 9),
+    mkSpan('Right column normal paragraph line six describing future multicenter studies.', 315, 550, 180, 9),
+    // Left column justified paragraph with hyphenated wrap into a stretched line
+    mkSpan('Finally, it is important to recognize that different MRI sequences', 45, 285, 120, 9),
+    mkSpan('variably capture the stromal, vascular, and cystic components of CP.', 45, 285, 132, 9),
+    mkSpan('By contrast, T2-weighted and FLAIR sequences may exag-', 45, 285, 144, 9),
+    mkSpan('gerate signal from cystic or perivascular fluid-filled elements, compli-', 45, 285, 156, 9),
+    // Stretched justified word-by-word line (14-18px gaps)
+    mkSpan('cating', 45, 73, 168, 9),
+    mkSpan('accurate', 91, 131, 168, 9),
+    mkSpan('volumetric', 149, 200, 168, 9),
+    mkSpan('estimates.', 218, 285, 168, 9),
+    mkSpan('Thus, a multimodal approach combining high-resolution T1 images', 45, 285, 180, 9),
+    mkSpan('may offer the most comprehensive characterization of CP morphology.', 45, 285, 192, 9),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = page.blocks ?? [];
+  const merged = blocks.filter((b) => b.text.includes('Finally, it is important') || b.text.includes('accurate volumetric'));
+  assert.equal(merged.length, 1, 'justified paragraph should stay merged as a single block');
+  assert.equal(merged[0].text.includes('complicating'), true);
+  assert.equal(merged[0].text.includes('accurate volumetric estimates.'), true);
+  assert.equal(merged[0].text.includes('comprehensive characterization of CP morphology.'), true);
+});
+
+test('long Elsevier correspondence, equal contribution, and DOI/CC-BY copyright blocks are protected', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Recursive Layout Parsing for Multiple Sclerosis Choroid Plexus Imaging', 50, 540, 80, 16, { isBold: true }),
+    mkSpan('We review structural and functional imaging approaches for characterizing the choroid plexus in multiple sclerosis across cohorts.', 50, 540, 160, 10),
+    mkSpan('This methodology provides reproducible quantitative biomarkers for disease activity and longitudinal progression monitoring.', 50, 540, 174, 10),
+    // Long correspondence (>200 chars)
+    mkSpan('* Corresponding author at: Department of Neurology, Focus Program Translational Neuroscience (FTN) and Immunotherapy (FZI),', 45, 535, 650, 7.5),
+    mkSpan('Rhine Main Neuroscience Network (rmn2), University Medical Center of the Johannes Gutenberg University Mainz, Mainz, Germany.', 45, 530, 660, 7.5),
+    mkSpan('E-mail address: author.name@unimedizin-mainz.de (V. Fleischer).', 52, 320, 670, 7.5),
+    // Equal contribution line
+    mkSpan('1 equally contributing first authors.', 45, 200, 684, 7.5),
+    // Multi-line DOI + Received + Elsevier CC-BY copyright block (>300 chars)
+    mkSpan('https://doi.org/10.1016/j.autrev.2026.104001', 45, 240, 712, 7.5),
+    mkSpan('Received 14 August 2025; Received in revised form 16 October 2025; Accepted 4 February 2026', 45, 420, 722, 7.5),
+    mkSpan('Available online 8 February 2026', 45, 200, 732, 7.5),
+    mkSpan('1568-9972/© 2026 The Authors. Published by Elsevier B.V. This is an open access article under the CC BY license (http://creativecommons.org/licenses/by/4.0/).', 45, 545, 742, 7.5),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = page.blocks ?? [];
+  const corr = blocks.find((b) => b.text.includes('Corresponding author at:'));
+  const eq = blocks.find((b) => b.text.includes('equally contributing'));
+  const doi = blocks.find((b) => b.text.includes('10.1016/j.autrev.2026.104001'));
+
+  assert.ok(corr, 'correspondence block should exist');
+  assert.ok(eq, 'equal contribution block should exist');
+  assert.ok(doi, 'DOI/copyright block should exist');
+  assert.equal(corr.translatable, false);
+  assert.equal(corr.role, 'author');
+  assert.equal(eq.translatable, false);
+  assert.equal(doi.translatable, false);
+  assert.equal(doi.role, 'header_footer');
 });

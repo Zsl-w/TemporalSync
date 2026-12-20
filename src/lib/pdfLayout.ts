@@ -11,7 +11,7 @@ import type {
 import type { RawPageExtract } from './pdfExtract';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 10;
+export const BLOCKS_VERSION = 11;
 
 export interface ViewportSpan {
   str: string;
@@ -74,6 +74,8 @@ const NUMBERED_H2_RE = /^(?:\d+\.\d+\.?\s+|[IVX]{1,4}\.[A-Z0-9]\.?\s+|[A-Z]\.\d+
 const NUMBERED_H1_RE = /^(?:\d+\.?\s+|[IVX]{1,4}\.\s+)[A-Z][^\n]{1,95}$/;
 
 const SKIP_STRIP_RE = /^(?:contents lists available at|journal homepage:|elsevier\b|plos one\s*\||received\s+\d+|accepted\s+\d+|available online\s+\d+|\*?\s*corresponding author|e-?mail address:|1568-9972\/|https?:\/\/(?:dx\.)?doi\.org\/|arxiv:\d{4}\.\d+|article info$|keywords?:?$|equally contributing|©\s*\d{4})/i;
+const CORRESPONDENCE_RE = /(?:^\*?\s*corresponding\s+author\b|^(?:e-?mail\s+address|correspondence)\s*:|^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+\s+)?equally\s+contributing\b)/i;
+const PUBLISHER_METADATA_RE = /(?:^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*10\.)|\breceived\s+\d+\s+[a-z]+\s+\d{4}\b|\bavailable\s+online\s+\d+\s+[a-z]+\s+\d{4}\b|\bpublished\s+by\s+(?:elsevier|springer|wiley|nature|oxford|taylor\s*&\s*francis|sage|ieee|acm|plos)\b|\bopen\s+access\s+article\s+under\s+the\s+cc\s+by\b|\b\d{4}-\d{3}[\dx]\s*\/\s*©|\b©\s*\d{4}\s+the\s+authors\b)/i;
 const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
 const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
 const PURE_PAGE_NUMBER_RE = /^(?:page\s*)?\d{1,4}(?:\s*(?:\/|of)\s*\d{1,4})?$/i;
@@ -212,18 +214,59 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     rows.push([span]);
   }
 
+  const sortedRows = rows.map((row) => [...row].sort((a, b) => a.left - b.left));
+  const rowCenterYs = sortedRows.map((row) => {
+    const minTop = Math.min(...row.map((s) => s.top));
+    const maxBottom = Math.max(...row.map((s) => s.bottom));
+    return (minTop + maxBottom) / 2;
+  });
+
+  const alignsWithVerticalChannel = (rowIdx: number, mid: number, gap: number, minFont: number): boolean => {
+    const refY = rowCenterYs[rowIdx];
+    let totalNearby = 0;
+    let crossing = 0;
+    let bothSides = 0;
+    for (let rj = 0; rj < sortedRows.length; rj++) {
+      if (rj === rowIdx) continue;
+      if (Math.abs(rowCenterYs[rj] - refY) > 220) continue;
+      totalNearby++;
+      const other = sortedRows[rj];
+      let hasLeft = false;
+      let hasRight = false;
+      let crosses = false;
+      for (const s of other) {
+        if (s.left < mid && s.right > mid) crosses = true;
+        if (s.right <= mid + 2) hasLeft = true;
+        if (s.left >= mid - 2) hasRight = true;
+      }
+      if (crosses) crossing++;
+      if (hasLeft && hasRight) bothSides++;
+    }
+    if (totalNearby === 1) {
+      return crossing === 0 && bothSides === 1 && gap >= Math.max(minFont * 2.2, 18);
+    }
+    return totalNearby >= 2 && crossing <= Math.max(0, Math.floor(totalNearby * 0.12)) && bothSides >= 2;
+  };
+
   const segments: LineSegment[] = [];
-  for (const row of rows) {
-    const sorted = [...row].sort((a, b) => a.left - b.left);
+  for (let ri = 0; ri < sortedRows.length; ri++) {
+    const sorted = sortedRows[ri];
     let group: ViewportSpan[] = [];
     for (const span of sorted) {
       const prev = group[group.length - 1];
       if (prev) {
         const minFont = Math.min(prev.fontHeight, span.fontHeight);
-        const gapThreshold = Math.max(minFont * 1.15, 9);
+        const gap = span.left - prev.right;
+        const softThreshold = Math.max(minFont * 1.15, 9);
+        const hardThreshold = Math.max(minFont * 3.0, 24);
         const crossesFallbackGutter =
           fallbackGutterX !== null && prev.right <= fallbackGutterX + 2 && span.left >= fallbackGutterX - 2;
-        if (span.left - prev.right > gapThreshold || crossesFallbackGutter) {
+        const mid = (prev.right + span.left) / 2;
+        const shouldSplit =
+          crossesFallbackGutter ||
+          gap > hardThreshold ||
+          (gap > softThreshold && alignsWithVerticalChannel(ri, mid, gap, minFont));
+        if (shouldSplit) {
           const seg = buildSegment(group);
           if (seg.text) segments.push(seg);
           group = [span];
@@ -434,7 +477,7 @@ function segmentRegionXYCut(
 
       const aboveHasCols = regionHasCleanColumnSplit(above, minColWidth, minValleyWidth);
       const belowHasCols = regionHasCleanColumnSplit(below, minColWidth, minValleyWidth);
-      const isTransition = aboveHasCols !== belowHasCols;
+      const isTransition = !(depth >= 1 && regionW < pageW * 0.55) && aboveHasCols !== belowHasCols;
       const isMajorGap = v.gap >= Math.max(medianFont * 1.4, 14);
 
       if (!isTransition && !isMajorGap) continue;
@@ -589,9 +632,15 @@ function clusterRegionIntoBlocks(
       const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
       const verticalGap = seg.top - cluster.bottom;
       const maxVerticalGap = hasReliableGap
-        ? Math.max(medianLineGap * 1.38, maxFont * 0.35)
+        ? Math.max(medianLineGap * 1.55, maxFont * 0.52)
         : Math.max(medianLineGap * 1.38, maxFont * 0.9);
-      if (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5) continue;
+      const prevLineText = cluster.lines[cluster.lines.length - 1]?.text.trim() ?? '';
+      const isHyphenContinuation =
+        /[A-Za-z]-$/.test(prevLineText) &&
+        /^[a-z]/.test(seg.text.trim()) &&
+        verticalGap <= Math.max(maxVerticalGap * 1.4, maxFont * 1.5);
+      if (!isHyphenContinuation && (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5)) continue;
+      if (isHyphenContinuation && verticalGap < -maxFont * 0.5) continue;
 
       // Tighten font-size merge tolerance to 0.12
       if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.12) continue;
@@ -614,7 +663,7 @@ function clusterRegionIntoBlocks(
         cluster.lines.length >= 1 &&
         cluster.lastLineEndedSentence &&
         cluster.lastLineRight < Math.max(cluster.right, region.right) - Math.max(clusterWidth, regionW) * 0.2;
-      if (indentedStart || shortPrevLine) continue;
+      if (!isHyphenContinuation && (indentedStart || shortPrevLine)) continue;
 
       // Only merge into the immediately compatible preceding cluster
       target = cluster;
@@ -649,8 +698,8 @@ function clusterRegionIntoBlocks(
     const joined = stitchSelectedText(cluster.lines.map((l) => l.text).join('\n'));
     if (!(keepShortLabels ? isProseOrLabel(joined) : isProseOrHeading(joined))) continue;
 
-    const padX = 0.003;
-    const padY = 0.0015;
+    const padX = Math.max(0.004, (cluster.fontHeight / safeW) * 0.22);
+    const padY = Math.max(0.0022, (cluster.fontHeight / safeH) * 0.16);
     const x = Math.max(0, cluster.left / safeW - padX);
     const y = Math.max(0, cluster.top / safeH - padY);
     const w = Math.min(1 - x, (cluster.right - cluster.left) / safeW + padX * 2);
@@ -690,7 +739,7 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
       const horizOverlap = Math.min(cur.rect.x + cur.rect.w, next.rect.x + next.rect.w) - Math.max(cur.rect.x, next.rect.x);
       if (horizOverlap <= 0.02) continue;
       if (next.rect.y > cur.rect.y) {
-        const maxBottom = next.rect.y - 0.0015;
+        const maxBottom = next.rect.y - 0.0005;
         if (cur.rect.y + cur.rect.h > maxBottom) {
           cur.rect.h = Math.max(0.005, maxBottom - cur.rect.y);
         }
@@ -1037,6 +1086,10 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       } else if (isRepeatedEdge || isPurePageNum || (inEdgeBand && SKIP_STRIP_RE.test(trimmed))) {
         role = 'header_footer';
       } else if (SKIP_STRIP_RE.test(trimmed) && trimmed.length < 180) {
+        role = 'header_footer';
+      } else if (CORRESPONDENCE_RE.test(trimmed) && trimmed.length < 650) {
+        role = 'author';
+      } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 650) {
         role = 'header_footer';
       } else if (maskedByVisual) {
         role = maskedByVisual;

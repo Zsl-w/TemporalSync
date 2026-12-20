@@ -411,6 +411,28 @@ function isFillOp(fn: number, OPS: typeof pdfjsLib.OPS): boolean {
   );
 }
 
+export function computeSpanVerticalBounds(
+  baselineY: number,
+  fontHeight: number,
+  style?: { ascent?: number; descent?: number },
+): { top: number; bottom: number } {
+  const rawAscent =
+    style && typeof style.ascent === 'number' && Number.isFinite(style.ascent) && style.ascent > 0.2 && style.ascent <= 1.6
+      ? style.ascent
+      : 0.90;
+  const rawDescent =
+    style && typeof style.descent === 'number' && Number.isFinite(style.descent) && Math.abs(style.descent) <= 0.8
+      ? Math.abs(style.descent)
+      : 0.18;
+  // Enforce safe vertical metric floors so capitals, superscripts, and descenders are always covered.
+  const ascentRatio = Math.max(0.96, rawAscent);
+  const descentRatio = Math.max(0.26, rawDescent);
+  return {
+    top: baselineY - fontHeight * ascentRatio,
+    bottom: baselineY + fontHeight * descentRatio,
+  };
+}
+
 export async function extractPageSpansAndPrimitives(
   pdf: pdfjsLib.PDFDocumentProxy,
   pageNumber: number,
@@ -437,16 +459,8 @@ export async function extractPageSpansAndPrimitives(
     const flags = classifyFontFlags(fontName, fontFamily);
 
     const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tx[3]) || Math.abs(item.height) || 10;
-    const ascentRatio = style && typeof style.ascent === 'number' && Number.isFinite(style.ascent) && style.ascent > 0.2 && style.ascent <= 1.6
-      ? style.ascent
-      : 0.90;
-    const descentRatio = style && typeof style.descent === 'number' && Number.isFinite(style.descent) && Math.abs(style.descent) <= 0.8
-      ? Math.abs(style.descent)
-      : 0.18;
-
+    const { top, bottom } = computeSpanVerticalBounds(tx[5], fontHeight, style);
     const left = tx[4];
-    const top = tx[5] - fontHeight * ascentRatio;
-    const bottom = tx[5] + fontHeight * descentRatio;
     const spanWidth = Math.max(item.width * viewport.scale, fontHeight * 0.32 * item.str.length);
 
     spans.push({
