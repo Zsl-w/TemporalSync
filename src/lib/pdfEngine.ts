@@ -1,7 +1,8 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { OutlineNode, PageTextData } from '../pages/PaperReader/types';
-import { BLOCKS_VERSION, clusterViewportSpansToBlocks, detectColumnGutter, type ViewportSpan } from './pdfLayout';
+import { extractPageSpansAndPrimitives, type RawPageExtract } from './pdfExtract';
+import { BLOCKS_VERSION, buildDocumentLayout, clusterViewportSpansToBlocks } from './pdfLayout';
 import { extractPageVisualAnchors } from './pdfVisuals';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -65,44 +66,19 @@ export async function extractOutline(pdf: PdfDocumentProxy): Promise<OutlineNode
   }
 }
 
-async function extractPageSpans(pdf: PdfDocumentProxy, pageNumber: number): Promise<{
-  spans: ViewportSpan[];
-  width: number;
-  height: number;
-}> {
-  const page = await pdf.getPage(pageNumber);
-  const viewport = page.getViewport({ scale: 1 });
-  const content = await page.getTextContent();
-  const spans: ViewportSpan[] = [];
-
-  for (const item of content.items) {
-    if (!('str' in item) || !item.str.trim()) continue;
-    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tx[3]) || Math.abs(item.height) || 10;
-    const left = tx[4];
-    const bottom = tx[5] + fontHeight * 0.16;
-    const top = tx[5] - fontHeight * 0.92;
-    const width = Math.max(item.width * viewport.scale, fontHeight * 0.35 * item.str.length);
-    spans.push({
-      str: item.str,
-      left,
-      right: left + width,
-      top,
-      bottom,
-      fontHeight,
-    });
-  }
-  return { spans, width: viewport.width, height: viewport.height };
-}
-
 export async function extractPageParagraphs(
   pdf: PdfDocumentProxy,
   pageNumber: number,
   fallbackGutterRatio?: number | null,
 ): Promise<PageTextData> {
-  const { spans, width, height } = await extractPageSpans(pdf, pageNumber);
-  const blocks = clusterViewportSpansToBlocks(spans, width, height, pageNumber, fallbackGutterRatio);
-  const visuals = await extractPageVisualAnchors(pdf, pageNumber, blocks);
+  const raw = await extractPageSpansAndPrimitives(pdf, pageNumber);
+  const blocks = clusterViewportSpansToBlocks(raw.spans, raw.width, raw.height, pageNumber, fallbackGutterRatio);
+  const visuals = await extractPageVisualAnchors(pdf, pageNumber, blocks, {
+    primitives: raw.primitives,
+    spans: raw.spans,
+    pageW: raw.width,
+    pageH: raw.height,
+  });
   const paragraphs = blocks.map((b) => b.text);
   return {
     pageNumber,
@@ -114,38 +90,20 @@ export async function extractPageParagraphs(
   };
 }
 
-export async function extractAllPagesWithDocumentGutter(pdf: PdfDocumentProxy): Promise<PageTextData[]> {
-  const rawPages: { pageNumber: number; spans: ViewportSpan[]; width: number; height: number }[] = [];
-  const gutterRatios: number[] = [];
-
+export async function extractDocumentLayout(
+  pdf: PdfDocumentProxy,
+  outline?: OutlineNode[],
+): Promise<PageTextData[]> {
+  const rawPages: RawPageExtract[] = [];
   for (let p = 1; p <= pdf.numPages; p++) {
-    const raw = await extractPageSpans(pdf, p);
-    rawPages.push({ pageNumber: p, ...raw });
-    const g = detectColumnGutter(raw.spans, raw.width, raw.height);
-    if (g !== null) gutterRatios.push(g / Math.max(1, raw.width));
+    rawPages.push(await extractPageSpansAndPrimitives(pdf, p));
   }
+  const resolvedOutline = outline ?? await extractOutline(pdf);
+  return buildDocumentLayout(rawPages, resolvedOutline);
+}
 
-  let docGutterRatio: number | null = null;
-  if (gutterRatios.length >= 2 || gutterRatios.length >= Math.ceil(pdf.numPages * 0.3)) {
-    const sorted = [...gutterRatios].sort((a, b) => a - b);
-    docGutterRatio = sorted[Math.floor(sorted.length / 2)];
-  }
-
-  const results: PageTextData[] = [];
-  for (const raw of rawPages) {
-    const blocks = clusterViewportSpansToBlocks(raw.spans, raw.width, raw.height, raw.pageNumber, docGutterRatio);
-    const visuals = await extractPageVisualAnchors(pdf, raw.pageNumber, blocks);
-    const paragraphs = blocks.map((b) => b.text);
-    results.push({
-      pageNumber: raw.pageNumber,
-      text: paragraphs.join('\n\n'),
-      paragraphs,
-      blocks,
-      visuals,
-      blocksVersion: BLOCKS_VERSION,
-    });
-  }
-  return results;
+export async function extractAllPagesWithDocumentGutter(pdf: PdfDocumentProxy): Promise<PageTextData[]> {
+  return extractDocumentLayout(pdf, []);
 }
 
 export function buildContextExcerpt(pages: PageTextData[], maxChars = 12_000): string {
