@@ -133,9 +133,7 @@ const PdfPageView: React.FC<{
 
       const textLayerEl = textLayerRef.current;
       textLayerEl.innerHTML = '';
-      textLayerEl.style.setProperty('--total-scale-factor', String(scale));
-      textLayerEl.style.width = `${width}px`;
-      textLayerEl.style.height = `${height}px`;
+      textLayerEl.style.setProperty('--total-scale-factor', String(viewport.scale));
 
       const textContent = await page.getTextContent();
       if (cancelled) return;
@@ -160,8 +158,8 @@ const PdfPageView: React.FC<{
     <div
       ref={containerRef}
       data-page-number={pageNumber}
-      className="relative mx-auto overflow-hidden rounded-xl border border-ts-hairline/75 bg-white shadow-md"
-      style={{ width: `${dimensions.width}px`, minHeight: `${dimensions.height}px` }}
+      className="relative mx-auto overflow-hidden rounded-xl bg-white shadow-md ring-1 ring-ts-hairline/75"
+      style={{ width: `${dimensions.width}px`, height: `${dimensions.height}px` }}
     >
       <canvas ref={canvasRef} className="block" />
 
