@@ -2,11 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2 } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { formatBibTeX, stitchSelectedText } from '../../../shared/reader-validation';
+import { hashSourceText } from '../../../shared/text-protection';
 import {
   BLOCKS_VERSION,
   buildContextExcerpt,
   detectHeadingOutline,
-  extractAllPagesWithDocumentGutter,
+  extractDocumentLayout,
   extractOutline,
   openPdfFromBuffer,
   type PdfDocumentProxy,
@@ -23,10 +24,14 @@ import {
   savePaper,
   updatePaperProgress,
 } from '../../lib/readerDb';
-import { buildBlockBatches, runConcurrentTranslationQueue, type TranslationBatchTask } from '../../lib/translationQueue';
+import {
+  buildBlockBatches,
+  runResilientTranslationQueue,
+  type ResilientTranslationTask,
+} from '../../lib/translationQueue';
 import {
   fetchRemotePdf,
-  requestKeyedParagraphTranslations,
+  requestKeyedParagraphTranslationsDetailed,
   requestPaperChat,
   requestPaperGlossary,
   requestPaperGuide,
@@ -53,9 +58,13 @@ import { RightAssistantPanel } from './components/RightAssistantPanel';
 import type {
   AnnotationColor,
   AnnotationType,
+  BilingualDisplayMode,
+  BilingualParagraph,
+  BlockTranslationEntry,
   LeftDrawerTab,
   NormalizedRect,
   OutlineNode,
+  PageTextBlock,
   PageTextData,
   PaperAiArtifacts,
   PaperAnnotation,
@@ -63,9 +72,124 @@ import type {
   ReaderViewMode,
   RightPanelTab,
   StoredPaper,
+  StructuredDensity,
 } from './types';
 
 const MAX_LOCAL_PDF_BYTES = 50 * 1024 * 1024;
+const CONTEXT_WINDOW_CHARS = 200;
+
+function isAbortError(error: unknown): boolean {
+  if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
+    return error.name === 'AbortError';
+  }
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function buildBlocksContextMap(
+  pages: PageTextData[],
+): Map<string, { prevContext?: string; nextContext?: string }> {
+  const byId = new Map<string, PageTextBlock>();
+  for (const page of pages) {
+    for (const block of page.blocks ?? []) {
+      byId.set(block.id, block);
+    }
+  }
+
+  const contextMap = new Map<string, { prevContext?: string; nextContext?: string }>();
+  for (const block of byId.values()) {
+    const prevBlock = block.continuationOfBlockId ? byId.get(block.continuationOfBlockId) : undefined;
+    const nextBlock = block.continuedByBlockId ? byId.get(block.continuedByBlockId) : undefined;
+    const prevContext = prevBlock?.text.trim().slice(-CONTEXT_WINDOW_CHARS).trim() || undefined;
+    const nextContext = nextBlock?.text.trim().slice(0, CONTEXT_WINDOW_CHARS).trim() || undefined;
+    if (prevContext || nextContext) {
+      contextMap.set(block.id, {
+        ...(prevContext ? { prevContext } : {}),
+        ...(nextContext ? { nextContext } : {}),
+      });
+    }
+  }
+  return contextMap;
+}
+
+function deriveTranslationsByBlockId(
+  saved: PaperAiArtifacts,
+  pages: PageTextData[],
+): Record<string, BlockTranslationEntry> {
+  if (saved.translationsByBlockId) {
+    const normalized: Record<string, BlockTranslationEntry> = {};
+    for (const [id, entry] of Object.entries(saved.translationsByBlockId)) {
+      if (entry.status === 'translating' || entry.status === 'queued') {
+        normalized[id] = {
+          ...entry,
+          status: entry.translation.trim() ? 'done' : 'idle',
+        };
+      } else {
+        normalized[id] = entry;
+      }
+    }
+    return normalized;
+  }
+
+  const derived: Record<string, BlockTranslationEntry> = {};
+  const blockById = new Map<string, PageTextBlock>();
+  for (const page of pages) {
+    for (const block of page.blocks ?? []) {
+      blockById.set(block.id, block);
+    }
+  }
+
+  for (const paragraphs of Object.values(saved.bilingualPages)) {
+    for (const item of paragraphs) {
+      if (!item.blockId) continue;
+      const source = item.source || blockById.get(item.blockId)?.text || '';
+      derived[item.blockId] = {
+        blockId: item.blockId,
+        sourceHash: hashSourceText(source),
+        source,
+        translation: item.translation,
+        status: item.translation.trim() ? 'done' : 'idle',
+        updatedAt: saved.updatedAt,
+      };
+    }
+  }
+  return derived;
+}
+
+function mirrorEntriesToBilingualPages(
+  base: Record<number, BilingualParagraph[]>,
+  pages: PageTextData[],
+  entries: Record<string, BlockTranslationEntry>,
+  targetPageNumbers: Iterable<number>,
+): Record<number, BilingualParagraph[]> {
+  const pageMap = new Map<number, PageTextData>();
+  for (const page of pages) {
+    pageMap.set(page.pageNumber, page);
+  }
+
+  const next = { ...base };
+  for (const pageNum of targetPageNumbers) {
+    const blocks = pageMap.get(pageNum)?.blocks ?? [];
+    const pairs: BilingualParagraph[] = [];
+    let idx = 0;
+    for (const block of blocks) {
+      const entry = entries[block.id];
+      if (!entry?.translation?.trim()) continue;
+      pairs.push({
+        index: idx,
+        blockId: block.id,
+        source: block.text,
+        translation: entry.translation,
+      });
+      idx += 1;
+    }
+    if (pairs.length > 0) {
+      next[pageNum] = pairs;
+    } else {
+      delete next[pageNum];
+    }
+  }
+  return next;
+}
 
 const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -115,7 +239,17 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [isTranslatingPage, setIsTranslatingPage] = useState<number | null>(null);
   const [activeTranslatingPages, setActiveTranslatingPages] = useState<Set<number>>(() => new Set());
   const [fullTranslateProgress, setFullTranslateProgress] = useState<{ done: number; total: number } | null>(null);
+  const [displayMode, setDisplayMode] = useState<BilingualDisplayMode>('mirror');
+  const [density, setDensity] = useState<StructuredDensity>('zh-only');
+  const [translationsByBlockId, setTranslationsByBlockId] = useState<Record<string, BlockTranslationEntry>>({});
+  const [loadedPaperId, setLoadedPaperId] = useState<string | null>(null);
   const cancelFullTranslateRef = useRef(false);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const isTranslatingBlocksRef = useRef(false);
+  const autoTranslatedPagesRef = useRef<Set<string>>(new Set());
+  const translationsByBlockIdRef = useRef<Record<string, BlockTranslationEntry>>({});
+  const artifactsRef = useRef<PaperAiArtifacts | null>(null);
+  const activePaperIdRef = useRef<string | null>(null);
   const currentPageRef = useRef(1);
   const [isGlossaryOpen, setIsGlossaryOpen] = useState(false);
   const [isGeneratingGlossary, setIsGeneratingGlossary] = useState(false);
@@ -124,6 +258,36 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   useEffect(() => {
     currentPageRef.current = currentPage;
   }, [currentPage]);
+
+  useEffect(() => {
+    artifactsRef.current = artifacts;
+  }, [artifacts]);
+
+  useEffect(() => {
+    activePaperIdRef.current = activePaper?.id ?? null;
+  }, [activePaper]);
+
+  const cancelActiveTranslation = useCallback(() => {
+    cancelFullTranslateRef.current = true;
+    const controller = translateAbortRef.current;
+    translateAbortRef.current = null;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }, []);
+
+  useEffect(() => () => {
+    cancelActiveTranslation();
+  }, [cancelActiveTranslation]);
+
+  const updateTranslationsMap = useCallback((
+    updater: (prev: Record<string, BlockTranslationEntry>) => Record<string, BlockTranslationEntry>,
+  ) => {
+    const next = updater(translationsByBlockIdRef.current);
+    translationsByBlockIdRef.current = next;
+    setTranslationsByBlockId(next);
+    return next;
+  }, []);
 
   const refreshLibrary = useCallback(async () => {
     try {
@@ -138,9 +302,15 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   }, []);
 
   const openStoredPaper = useCallback(async (paper: StoredPaper) => {
+    cancelActiveTranslation();
+    autoTranslatedPagesRef.current.clear();
+    setLoadedPaperId(null);
     setImportError(null);
     setPanelError(null);
     setBilingualError(null);
+    setIsTranslatingPage(null);
+    setActiveTranslatingPages(new Set());
+    setFullTranslateProgress(null);
 
     try {
       const buffer = await paper.pdfBlob.arrayBuffer();
@@ -151,34 +321,61 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         getAiArtifacts(paper.id),
       ]);
 
+      const needsBlocks = !paper.extractedPages?.length || paper.extractedPages[0]?.blocksVersion !== BLOCKS_VERSION;
+      const initialPages = paper.extractedPages ?? [];
+      const initialTranslations = needsBlocks ? {} : deriveTranslationsByBlockId(savedArtifacts, initialPages);
+
+      activePaperIdRef.current = paper.id;
+      artifactsRef.current = savedArtifacts;
+      translationsByBlockIdRef.current = initialTranslations;
+
       setPdfDoc(doc);
       setActivePaper(paper);
       setAnnotations(savedAnnotations);
       setArtifacts(savedArtifacts);
+      setTranslationsByBlockId(initialTranslations);
       setCurrentPage(Math.min(Math.max(1, paper.lastPage || 1), doc.numPages));
       setOutline(toc);
-      setPagesText(paper.extractedPages ?? []);
+      setPagesText(initialPages);
       setSearchParams({ paper: paper.id }, { replace: true });
 
-      // Extract text & spatial blocks lazily in background if not yet cached (or older layout version)
-      const needsBlocks = !paper.extractedPages?.length || paper.extractedPages[0]?.blocksVersion !== BLOCKS_VERSION;
+      // Extract text & spatial blocks lazily if not yet cached or older layout version
       if (needsBlocks) {
-        const extracted = await extractAllPagesWithDocumentGutter(doc);
+        const extracted = await extractDocumentLayout(doc, toc);
+        if (activePaperIdRef.current !== paper.id) return;
+
         setPagesText(extracted);
         if (!toc.length) setOutline(detectHeadingOutline(extracted));
         await savePaper({ ...paper, pageCount: doc.numPages, extractedPages: extracted });
-        if (Object.keys(savedArtifacts.bilingualPages).length > 0) {
-          const cleared: PaperAiArtifacts = { ...savedArtifacts, bilingualPages: {} };
+
+        const hasStaleTranslations =
+          Object.keys(savedArtifacts.bilingualPages).length > 0
+          || Object.keys(savedArtifacts.translationsByBlockId ?? {}).length > 0
+          || savedArtifacts.layoutVersion !== BLOCKS_VERSION;
+        if (hasStaleTranslations) {
+          const cleared: PaperAiArtifacts = {
+            ...savedArtifacts,
+            bilingualPages: {},
+            translationsByBlockId: {},
+            layoutVersion: BLOCKS_VERSION,
+          };
+          artifactsRef.current = cleared;
+          translationsByBlockIdRef.current = {};
           setArtifacts(cleared);
+          setTranslationsByBlockId({});
           await saveAiArtifacts(cleared);
         }
       } else if (!toc.length) {
         setOutline(detectHeadingOutline(paper.extractedPages!));
       }
+
+      if (activePaperIdRef.current === paper.id) {
+        setLoadedPaperId(paper.id);
+      }
     } catch (error) {
       setImportError(error instanceof Error ? error.message : 'Unable to open PDF document.');
     }
-  }, [setSearchParams]);
+  }, [cancelActiveTranslation, setSearchParams]);
 
   // Initial load + deep link support (?paper= or ?import=)
   useEffect(() => {
@@ -279,17 +476,30 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   };
 
   const handleDeletePaper = async (id: string) => {
-    await deletePaper(id);
     if (activePaper?.id === id) {
+      cancelActiveTranslation();
+      activePaperIdRef.current = null;
+      setLoadedPaperId(null);
+      translationsByBlockIdRef.current = {};
+      setTranslationsByBlockId({});
       setActivePaper(null);
       setPdfDoc(null);
     }
+    await deletePaper(id);
     await refreshLibrary();
   };
 
   const handleBackToLibrary = async () => {
+    cancelActiveTranslation();
     const docToClose = pdfDoc;
     const paperToSave = activePaper;
+    activePaperIdRef.current = null;
+    setLoadedPaperId(null);
+    setIsTranslatingPage(null);
+    setActiveTranslatingPages(new Set());
+    setFullTranslateProgress(null);
+    translationsByBlockIdRef.current = {};
+    setTranslationsByBlockId({});
     // Unmount PDF consumers before tearing down the worker to avoid sendWithPromise on null transport.
     setPdfDoc(null);
     setActivePaper(null);
@@ -329,6 +539,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   const contextExcerpt = useMemo(() => buildContextExcerpt(pagesText), [pagesText]);
   const refStart = useMemo(() => findReferencesStart(pagesText, outline), [pagesText, outline]);
+  const allBlocksContext = useMemo(() => buildBlocksContextMap(pagesText), [pagesText]);
   const translatablePageNumbers = useMemo(() => {
     if (!pdfDoc) return [];
     const pages: number[] = [];
@@ -341,6 +552,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   }, [pdfDoc, pagesText, outline]);
 
   const persistArtifacts = useCallback(async (next: PaperAiArtifacts) => {
+    artifactsRef.current = next;
     setArtifacts(next);
     await saveAiArtifacts(next);
   }, []);
@@ -559,136 +771,447 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     await persistArtifacts({ ...artifacts, glossary: nextGlossary });
   };
 
-  const runTranslationTasks = async (
-    targetPages: number[],
-    initialArtifacts: PaperAiArtifacts,
-    trackFullProgress: boolean,
-  ) => {
-    if (!activePaper) return;
-    const withGlossary = await ensurePaperGlossary(initialArtifacts);
-    const glossaryOpt = withGlossary.glossary;
+  const runBlockTranslationQueue = useCallback(async (params: {
+    tasks: ResilientTranslationTask[];
+    blockLookup: Map<string, PageTextBlock>;
+    concurrency?: number;
+    manualOverride?: boolean;
+    trackFullProgress?: boolean;
+    targetPages?: number[];
+    pageBlockMap?: Map<number, PageTextBlock[]>;
+  }) => {
+    const paper = activePaper;
+    const baseArtifacts = artifactsRef.current;
+    if (!paper || !baseArtifacts || !params.tasks.length) return;
 
-    const tasks: TranslationBatchTask[] = [];
-    const pageBlockMap = new Map<number, ReturnType<typeof getTranslatableBlocksForPage>>();
-    const pageAccum = new Map<number, Record<string, string>>();
+    const targetPaperId = paper.id;
+    const targetPaperTitle = paper.title;
+    cancelFullTranslateRef.current = false;
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    isTranslatingBlocksRef.current = true;
+
+    const failedIds = new Set<string>();
+    const touchedPages = new Set<number>(params.tasks.map((t) => t.pageNumber));
+    const pageBlockMap = params.pageBlockMap ?? new Map<number, PageTextBlock[]>();
+
+    const computeDonePages = (entries: Record<string, BlockTranslationEntry>): number => {
+      if (!params.targetPages) return 0;
+      return params.targetPages.filter((p) => {
+        const blocks = pageBlockMap.get(p) ?? [];
+        return blocks.length > 0 && blocks.every((b) => entries[b.id]?.status === 'done' && Boolean(entries[b.id]?.translation?.trim()));
+      }).length;
+    };
+
+    try {
+      const withGlossary = await ensurePaperGlossary(baseArtifacts);
+      if (controller.signal.aborted || cancelFullTranslateRef.current || activePaperIdRef.current !== targetPaperId) {
+        return;
+      }
+      const glossaryOpt = withGlossary.glossary;
+
+      if (params.trackFullProgress && params.targetPages) {
+        setFullTranslateProgress({
+          done: computeDonePages(translationsByBlockIdRef.current),
+          total: params.targetPages.length,
+        });
+      }
+
+      await runResilientTranslationQueue({
+        tasks: params.tasks,
+        concurrency: params.concurrency ?? 3,
+        getPriorityPage: () => currentPageRef.current,
+        signal: controller.signal,
+        isCancelled: () => cancelFullTranslateRef.current || activePaperIdRef.current !== targetPaperId,
+        translateBatch: (items, signal) => requestKeyedParagraphTranslationsDetailed(targetPaperTitle, items, {
+          domain: glossaryOpt?.domain,
+          glossary: glossaryOpt?.terms,
+          signal,
+        }),
+        onBlockStatus: (_pageNumber, blockIds, status, error) => {
+          if (activePaperIdRef.current !== targetPaperId) return;
+          updateTranslationsMap((prev) => {
+            const next = { ...prev };
+            const now = new Date().toISOString();
+            for (const blockId of blockIds) {
+              const block = params.blockLookup.get(blockId);
+              const existing = prev[blockId];
+              const source = existing?.source || block?.text || '';
+              if (status === 'translating') {
+                next[blockId] = {
+                  blockId,
+                  sourceHash: existing?.sourceHash || hashSourceText(source),
+                  source,
+                  translation: existing?.translation ?? '',
+                  status: 'translating',
+                  ...(existing?.manualOverride || params.manualOverride ? { manualOverride: true } : {}),
+                  updatedAt: now,
+                };
+              } else if (status === 'error') {
+                next[blockId] = {
+                  blockId,
+                  sourceHash: existing?.sourceHash || hashSourceText(source),
+                  source,
+                  translation: existing?.translation ?? '',
+                  status: 'error',
+                  error: error ?? existing?.error ?? 'Translation failed',
+                  ...(existing?.manualOverride || params.manualOverride ? { manualOverride: true } : {}),
+                  updatedAt: now,
+                };
+              }
+            }
+            return next;
+          });
+        },
+        onBatchDone: async (pageNumber, partialMap) => {
+          if (activePaperIdRef.current !== targetPaperId || controller.signal.aborted) return;
+          const now = new Date().toISOString();
+          const nextEntries = updateTranslationsMap((prev) => {
+            const next = { ...prev };
+            for (const [blockId, translation] of Object.entries(partialMap)) {
+              const block = params.blockLookup.get(blockId);
+              const existing = prev[blockId];
+              const source = block?.text ?? existing?.source ?? '';
+              const isManual = Boolean(params.manualOverride || existing?.manualOverride);
+              failedIds.delete(blockId);
+              next[blockId] = {
+                blockId,
+                sourceHash: hashSourceText(source),
+                source,
+                translation,
+                status: 'done',
+                ...(isManual ? { manualOverride: true } : {}),
+                updatedAt: now,
+              };
+            }
+            return next;
+          });
+
+          const latestArtifacts = artifactsRef.current ?? withGlossary;
+          const nextBilingualPages = mirrorEntriesToBilingualPages(
+            latestArtifacts.bilingualPages,
+            pagesText,
+            nextEntries,
+            [pageNumber],
+          );
+          await persistArtifacts({
+            ...latestArtifacts,
+            bilingualPages: nextBilingualPages,
+            translationsByBlockId: nextEntries,
+            layoutVersion: BLOCKS_VERSION,
+          });
+
+          if (params.trackFullProgress && params.targetPages) {
+            setFullTranslateProgress({
+              done: computeDonePages(nextEntries),
+              total: params.targetPages.length,
+            });
+          }
+        },
+        onBlockError: async (_pageNumber, blockId, errorMessage) => {
+          if (activePaperIdRef.current !== targetPaperId || controller.signal.aborted) return;
+          failedIds.add(blockId);
+          const now = new Date().toISOString();
+          const nextEntries = updateTranslationsMap((prev) => {
+            const block = params.blockLookup.get(blockId);
+            const existing = prev[blockId];
+            const source = block?.text ?? existing?.source ?? '';
+            const isManual = Boolean(params.manualOverride || existing?.manualOverride);
+            return {
+              ...prev,
+              [blockId]: {
+                blockId,
+                sourceHash: hashSourceText(source),
+                source,
+                translation: existing?.translation ?? '',
+                status: 'error',
+                error: errorMessage,
+                ...(isManual ? { manualOverride: true } : {}),
+                updatedAt: now,
+              },
+            };
+          });
+
+          const latestArtifacts = artifactsRef.current ?? withGlossary;
+          await persistArtifacts({
+            ...latestArtifacts,
+            translationsByBlockId: nextEntries,
+            layoutVersion: BLOCKS_VERSION,
+          });
+        },
+      });
+
+      if (failedIds.size > 0 && activePaperIdRef.current === targetPaperId && !controller.signal.aborted) {
+        setBilingualError(`${failedIds.size} 个段落翻译失败，可点击“重试失败 (${failedIds.size})”或单独重试。`);
+      }
+    } catch (error) {
+      if (!isAbortError(error) && activePaperIdRef.current === targetPaperId) {
+        setBilingualError(error instanceof Error ? error.message : 'Translation failed.');
+      }
+    } finally {
+      // Clear any lingering translating/queued state after completion or abort.
+      if (activePaperIdRef.current === targetPaperId) {
+        const cur = translationsByBlockIdRef.current;
+        const needsReset = Object.values(cur).some((e) => e.status === 'translating' || e.status === 'queued');
+        if (needsReset) {
+          const resetEntries = updateTranslationsMap((prev) => {
+            const next = { ...prev };
+            for (const [id, entry] of Object.entries(prev)) {
+              if (entry.status === 'translating' || entry.status === 'queued') {
+                next[id] = {
+                  ...entry,
+                  status: entry.translation.trim() ? 'done' : 'idle',
+                };
+              }
+            }
+            return next;
+          });
+          const latestArtifacts = artifactsRef.current;
+          if (latestArtifacts) {
+            const nextBilingual = mirrorEntriesToBilingualPages(
+              latestArtifacts.bilingualPages,
+              pagesText,
+              resetEntries,
+              touchedPages,
+            );
+            void persistArtifacts({
+              ...latestArtifacts,
+              bilingualPages: nextBilingual,
+              translationsByBlockId: resetEntries,
+              layoutVersion: BLOCKS_VERSION,
+            });
+          }
+        }
+      }
+      if (translateAbortRef.current === controller) {
+        translateAbortRef.current = null;
+      }
+      isTranslatingBlocksRef.current = false;
+    }
+  }, [activePaper, pagesText, persistArtifacts, updateTranslationsMap]);
+
+  const runTranslationTasks = useCallback(async (
+    targetPages: number[],
+    trackFullProgress: boolean,
+    forceRetranslate = false,
+  ) => {
+    if (!activePaper || !artifactsRef.current) return;
+    const tasks: ResilientTranslationTask[] = [];
+    const blockLookup = new Map<string, PageTextBlock>();
+    const pageBlockMap = new Map<number, PageTextBlock[]>();
+    const currentEntries = translationsByBlockIdRef.current;
 
     for (const p of targetPages) {
       const blocks = getTranslatableBlocksForPage(pagesText, outline, p);
       if (!blocks.length) continue;
       pageBlockMap.set(p, blocks);
+      for (const b of blocks) blockLookup.set(b.id, b);
 
-      // Preserve existing translations on partial pages when resuming (only queue missing blocks)
-      const existingAcc: Record<string, string> = {};
-      if (trackFullProgress && initialArtifacts.bilingualPages[p]) {
-        for (const item of initialArtifacts.bilingualPages[p]) {
-          if (item.blockId && item.translation) existingAcc[item.blockId] = item.translation;
-        }
-      }
-      pageAccum.set(p, existingAcc);
+      const pendingBlocks = forceRetranslate
+        ? blocks
+        : blocks.filter((b) => {
+          const entry = currentEntries[b.id];
+          return !(entry?.status === 'done' && entry.translation.trim());
+        });
 
-      const missingBlocks = trackFullProgress
-        ? blocks.filter((b) => !existingAcc[b.id])
-        : blocks;
-      for (const batch of buildBlockBatches(missingBlocks, 5, 5_500)) {
+      for (const batch of buildBlockBatches(pendingBlocks, 5, 3_200, allBlocksContext)) {
         tasks.push({ pageNumber: p, items: batch });
       }
     }
     if (!tasks.length) return;
 
-    const total = targetPages.length;
-    let working = withGlossary;
-    const activeSet = new Set(targetPages);
-    setActiveTranslatingPages(new Set(activeSet));
-
-    if (trackFullProgress) {
-      const doneCount = targetPages.filter((p) => Boolean(working.bilingualPages[p])).length;
-      setFullTranslateProgress({ done: doneCount, total });
-    }
-
-    await runConcurrentTranslationQueue({
+    setActiveTranslatingPages(new Set(targetPages));
+    await runBlockTranslationQueue({
       tasks,
+      blockLookup,
       concurrency: 3,
-      getPriorityPage: () => currentPageRef.current,
-      isCancelled: () => cancelFullTranslateRef.current,
-      translateBatch: (task) => requestKeyedParagraphTranslations(activePaper.title, task.items, {
-        domain: glossaryOpt?.domain,
-        glossary: glossaryOpt?.terms,
-      }),
-      onBatchDone: async (pageNumber, partialMap) => {
-        const acc = pageAccum.get(pageNumber) ?? {};
-        Object.assign(acc, partialMap);
-        pageAccum.set(pageNumber, acc);
-
-        const blocks = pageBlockMap.get(pageNumber) ?? [];
-        const pairs = blocks.map((block, idx) => ({
-          index: idx,
-          blockId: block.id,
-          source: block.text,
-          translation: acc[block.id] ?? '',
-        }));
-        working = {
-          ...working,
-          bilingualPages: { ...working.bilingualPages, [pageNumber]: pairs },
-        };
-        await persistArtifacts(working);
-
-        if (trackFullProgress) {
-          const completedPages = targetPages.filter((p) => {
-            const pBlocks = pageBlockMap.get(p) ?? [];
-            const pTrans = working.bilingualPages[p];
-            return pBlocks.length > 0 && pTrans?.every((item) => Boolean(item.translation));
-          }).length;
-          setFullTranslateProgress({ done: completedPages, total });
-        }
-      },
+      trackFullProgress,
+      targetPages,
+      pageBlockMap,
     });
-  };
+  }, [activePaper, pagesText, outline, allBlocksContext, runBlockTranslationQueue]);
 
-  const handleTranslateBilingualPage = async (pageNumber: number) => {
-    if (!activePaper || !artifacts || isTranslatingPage !== null || fullTranslateProgress) return;
-    cancelFullTranslateRef.current = false;
+  const handleTranslateBilingualPage = useCallback(async (pageNumber: number) => {
+    if (!activePaper || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
+    autoTranslatedPagesRef.current.add(`${activePaper.id}:${pageNumber}`);
     setBilingualError(null);
     setIsTranslatingPage(pageNumber);
     try {
-      await runTranslationTasks([pageNumber], artifacts, false);
-    } catch (error) {
-      setBilingualError(error instanceof Error ? error.message : 'Failed to translate page.');
+      await runTranslationTasks([pageNumber], false, true);
     } finally {
       setIsTranslatingPage(null);
       setActiveTranslatingPages(new Set());
     }
-  };
+  }, [activePaper, isTranslatingPage, fullTranslateProgress, runTranslationTasks]);
 
-  const handleTranslateAllPages = async () => {
-    if (!activePaper || !pdfDoc || !artifacts || fullTranslateProgress) return;
-    cancelFullTranslateRef.current = false;
+  const handleTranslateAllPages = useCallback(async () => {
+    if (!activePaper || !pdfDoc || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
     setBilingualError(null);
 
     const allTargets = translatablePageNumbers.length
       ? translatablePageNumbers
       : Array.from({ length: pdfDoc.numPages }, (_, idx) => idx + 1);
+    const currentEntries = translationsByBlockIdRef.current;
     const pendingPages = allTargets.filter((p) => {
       const blocks = getTranslatableBlocksForPage(pagesText, outline, p);
-      const saved = artifacts.bilingualPages[p];
-      if (!saved || saved.length < blocks.length) return true;
-      return blocks.some((b) => !saved.find((item) => item.blockId === b.id)?.translation);
+      return blocks.some((b) => {
+        const entry = currentEntries[b.id];
+        return !(entry?.status === 'done' && entry.translation.trim());
+      });
     });
     if (!pendingPages.length) return;
 
     try {
-      await runTranslationTasks(pendingPages, artifacts, true);
-    } catch (error) {
-      setBilingualError(error instanceof Error ? error.message : 'Full-paper translation stopped.');
+      await runTranslationTasks(pendingPages, true, false);
     } finally {
       setIsTranslatingPage(null);
       setActiveTranslatingPages(new Set());
       setFullTranslateProgress(null);
     }
-  };
+  }, [activePaper, pdfDoc, isTranslatingPage, fullTranslateProgress, translatablePageNumbers, pagesText, outline, runTranslationTasks]);
 
-  const handleCancelFullTranslate = () => {
-    cancelFullTranslateRef.current = true;
-  };
+  const handleRetryBlock = useCallback(async (block: PageTextBlock) => {
+    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
+    setBilingualError(null);
+    const existing = translationsByBlockIdRef.current[block.id];
+    const isManual = Boolean(existing?.manualOverride || block.translatable === false);
+    const blockLookup = new Map<string, PageTextBlock>([[block.id, block]]);
+    const batches = buildBlockBatches([block], 1, 3_200, allBlocksContext);
+    const tasks: ResilientTranslationTask[] = batches.map((items) => ({
+      pageNumber: block.pageNumber,
+      items,
+    }));
+    await runBlockTranslationQueue({
+      tasks,
+      blockLookup,
+      concurrency: 1,
+      manualOverride: isManual,
+    });
+  }, [activePaper, allBlocksContext, runBlockTranslationQueue]);
+
+  const handleRetryFailedBlocks = useCallback(async () => {
+    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
+    const currentEntries = translationsByBlockIdRef.current;
+    const failedByPage = new Map<number, PageTextBlock[]>();
+    const blockLookup = new Map<string, PageTextBlock>();
+
+    for (const page of pagesText) {
+      for (const block of page.blocks ?? []) {
+        if (currentEntries[block.id]?.status === 'error') {
+          const list = failedByPage.get(page.pageNumber) ?? [];
+          list.push(block);
+          failedByPage.set(page.pageNumber, list);
+          blockLookup.set(block.id, block);
+        }
+      }
+    }
+    if (!blockLookup.size) return;
+
+    setBilingualError(null);
+    const tasks: ResilientTranslationTask[] = [];
+    for (const [pageNumber, blocks] of failedByPage.entries()) {
+      for (const batch of buildBlockBatches(blocks, 5, 3_200, allBlocksContext)) {
+        tasks.push({ pageNumber, items: batch });
+      }
+    }
+    await runBlockTranslationQueue({
+      tasks,
+      blockLookup,
+      concurrency: 3,
+    });
+  }, [activePaper, pagesText, allBlocksContext, runBlockTranslationQueue]);
+
+  const handleTranslateProtectedBlock = useCallback(async (block: PageTextBlock) => {
+    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
+    setBilingualError(null);
+    const blockLookup = new Map<string, PageTextBlock>([[block.id, block]]);
+    const batches = buildBlockBatches([block], 1, 3_200, allBlocksContext);
+    const tasks: ResilientTranslationTask[] = batches.map((items) => ({
+      pageNumber: block.pageNumber,
+      items,
+    }));
+    await runBlockTranslationQueue({
+      tasks,
+      blockLookup,
+      concurrency: 1,
+      manualOverride: true,
+    });
+  }, [activePaper, allBlocksContext, runBlockTranslationQueue]);
+
+  const handleRestoreProtectedBlock = useCallback(async (block: PageTextBlock) => {
+    const latestArtifacts = artifactsRef.current;
+    if (!latestArtifacts) return;
+    const nextEntries = updateTranslationsMap((prev) => {
+      if (!(block.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[block.id];
+      return next;
+    });
+    const nextBilingual = mirrorEntriesToBilingualPages(
+      latestArtifacts.bilingualPages,
+      pagesText,
+      nextEntries,
+      [block.pageNumber],
+    );
+    await persistArtifacts({
+      ...latestArtifacts,
+      bilingualPages: nextBilingual,
+      translationsByBlockId: nextEntries,
+      layoutVersion: BLOCKS_VERSION,
+    });
+  }, [pagesText, persistArtifacts, updateTranslationsMap]);
+
+  const handleCancelFullTranslate = useCallback(() => {
+    cancelActiveTranslation();
+  }, [cancelActiveTranslation]);
+
+  // Auto-translate the current visible page once when entering bilingual view if it has untranslated blocks.
+  useEffect(() => {
+    if (
+      viewMode !== 'bilingual'
+      || !activePaper
+      || !artifacts
+      || loadedPaperId !== activePaper.id
+      || pagesText.length === 0
+      || isTranslatingPage !== null
+      || fullTranslateProgress !== null
+      || isTranslatingBlocksRef.current
+    ) {
+      return;
+    }
+
+    const autoKey = `${activePaper.id}:${currentPage}`;
+    if (autoTranslatedPagesRef.current.has(autoKey)) return;
+
+    const pageBlocks = getTranslatableBlocksForPage(pagesText, outline, currentPage);
+    if (!pageBlocks.length) return;
+
+    const currentEntries = translationsByBlockIdRef.current;
+    const hasUntranslated = pageBlocks.some((b) => {
+      const entry = currentEntries[b.id];
+      return !entry || (entry.status !== 'done' && entry.status !== 'error');
+    });
+    if (!hasUntranslated) return;
+
+    autoTranslatedPagesRef.current.add(autoKey);
+    setBilingualError(null);
+    setIsTranslatingPage(currentPage);
+    void runTranslationTasks([currentPage], false, false).finally(() => {
+      setIsTranslatingPage(null);
+      setActiveTranslatingPages(new Set());
+    });
+  }, [
+    viewMode,
+    activePaper,
+    artifacts,
+    loadedPaperId,
+    pagesText,
+    outline,
+    currentPage,
+    isTranslatingPage,
+    fullTranslateProgress,
+    runTranslationTasks,
+  ]);
 
   const toggleFullscreen = async () => {
     if (!workbenchRef.current) return;
@@ -836,9 +1359,15 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                 <BilingualView
                   pdfDoc={pdfDoc}
                   pagesText={pagesText}
+                  paperTitle={activePaper.title}
                   currentPage={currentPage}
                   jumpRequest={jumpRequest}
                   bilingualPages={artifacts?.bilingualPages ?? {}}
+                  translationsByBlockId={translationsByBlockId}
+                  displayMode={displayMode}
+                  onDisplayModeChange={setDisplayMode}
+                  density={density}
+                  onDensityChange={setDensity}
                   glossary={artifacts?.glossary}
                   isTranslatingPage={isTranslatingPage}
                   activeTranslatingPages={activeTranslatingPages}
@@ -850,6 +1379,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   onTranslatePage={handleTranslateBilingualPage}
                   onTranslateAll={handleTranslateAllPages}
                   onCancelTranslateAll={handleCancelFullTranslate}
+                  onRetryBlock={handleRetryBlock}
+                  onRetryFailedBlocks={handleRetryFailedBlocks}
+                  onTranslateProtectedBlock={handleTranslateProtectedBlock}
+                  onRestoreProtectedBlock={handleRestoreProtectedBlock}
                   onOpenGlossary={() => setIsGlossaryOpen(true)}
                   onJumpToPdfPage={jumpToPdfPage}
                 />

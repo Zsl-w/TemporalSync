@@ -397,7 +397,8 @@ export const StructuredBilingualView: React.FC<StructuredBilingualViewProps> = (
         const hasManual = Boolean(entry?.manualOverride);
         if (role === 'skip' || role === 'header_footer') return false;
         if (
-          refStart
+          block.translatable !== true
+          && refStart
           && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && block.index >= refStart.blockIndex))
           && !hasManual
         ) {

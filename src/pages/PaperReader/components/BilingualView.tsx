@@ -224,7 +224,13 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const targetTotal = translatablePageCount ?? pdfDoc.numPages;
   const translatedCount = Math.min(targetTotal, translatedPageNumbers.size);
-  const currentIsReferencesOnly = Boolean(
+  const currentPageData = pagesText.find((p) => p.pageNumber === currentPage);
+  const currentHasTranslatable = Boolean(
+    currentPageData?.blocks?.some(
+      (b) => b.role !== 'skip' && b.role !== 'header_footer' && b.translatable === true,
+    ),
+  );
+  const currentIsReferencesOnly = !currentHasTranslatable && Boolean(
     refStart && (currentPage > refStart.pageNumber || (currentPage === refStart.pageNumber && refStart.blockIndex === 0)),
   );
   const termCount = glossary?.terms.length ?? 0;

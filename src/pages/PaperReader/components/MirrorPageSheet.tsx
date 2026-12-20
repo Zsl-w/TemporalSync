@@ -496,16 +496,26 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     setSampledColors(nextColors);
   }, [canvasTick, blocks]);
 
-  const isReferencesOnly = Boolean(
+  const pageHasTranslatable = useMemo(
+    () => blocks.some((b) => b.role !== 'skip' && b.role !== 'header_footer' && b.translatable === true),
+    [blocks],
+  );
+
+  const isReferencesOnly = !pageHasTranslatable && Boolean(
     refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)),
   );
 
   const isBlockInRefStart = useCallback(
-    (block: PageTextBlock): boolean =>
-      Boolean(
+    (block: PageTextBlock): boolean => {
+      if (block.translatable === true) return false;
+      if (block.translatable === false) {
+        return block.protectReason === 'reference' || block.role === 'reference';
+      }
+      return Boolean(
         refStart
         && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && block.index >= refStart.blockIndex)),
-      ),
+      );
+    },
     [pageNumber, refStart],
   );
 
