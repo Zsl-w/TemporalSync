@@ -21,7 +21,34 @@ export interface NormalizedRect {
   h: number;
 }
 
-export type BlockRole = 'title' | 'heading' | 'abstract' | 'glossary' | 'caption' | 'body' | 'skip';
+export type BlockRole =
+  | 'title'
+  | 'heading'
+  | 'heading1'
+  | 'heading2'
+  | 'heading3'
+  | 'abstract'
+  | 'body'
+  | 'caption'
+  | 'footnote'
+  | 'appendix_heading'
+  | 'glossary'
+  | 'author'
+  | 'header_footer'
+  | 'formula'
+  | 'table_cell'
+  | 'figure_label'
+  | 'reference'
+  | 'skip';
+
+export type ProtectReason =
+  | 'author'
+  | 'header_footer'
+  | 'formula'
+  | 'table'
+  | 'figure_label'
+  | 'reference'
+  | 'metadata';
 
 export interface PageTextBlock {
   id: string;
@@ -31,12 +58,21 @@ export interface PageTextBlock {
   rect: NormalizedRect;
   fontSize: number;
   role?: BlockRole;
+  translatable?: boolean;
+  protectReason?: ProtectReason;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  alignment?: 'left' | 'center' | 'right' | 'justify';
+  lineHeightRatio?: number;
+  columnIndex?: number;
+  continuationOfBlockId?: string;
+  continuedByBlockId?: string;
 }
 
 export interface PageVisualAnchor {
   id: string;
   pageNumber: number;
-  kind: 'figure' | 'table';
+  kind: 'figure' | 'table' | 'formula';
   rect: NormalizedRect;
   captionBlockId?: string;
   label?: string;
@@ -105,12 +141,29 @@ export interface ReaderChatMessage {
   createdAt: string;
 }
 
+export type BlockTranslationStatus = 'idle' | 'queued' | 'translating' | 'done' | 'error';
+export type BilingualDisplayMode = 'mirror' | 'structured';
+export type StructuredDensity = 'zh-only' | 'en-zh';
+
+export interface BlockTranslationEntry {
+  blockId: string;
+  sourceHash: string;
+  source: string;
+  translation: string;
+  status: BlockTranslationStatus;
+  error?: string;
+  manualOverride?: boolean;
+  updatedAt: string;
+}
+
 export interface PaperAiArtifacts {
   paperId: string;
   glossary?: PaperGlossary;
   guide?: ReaderGuide;
   mindMap?: MindMapNode;
   bilingualPages: Record<number, BilingualParagraph[]>;
+  translationsByBlockId?: Record<string, BlockTranslationEntry>;
+  layoutVersion?: number;
   chatMessages: ReaderChatMessage[];
   updatedAt: string;
 }
