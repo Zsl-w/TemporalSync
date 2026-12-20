@@ -1,0 +1,354 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  parseLayoutAuditJson,
+  parseReaderAiInput,
+} from '../shared/reader-validation';
+import { runReaderAi } from '../shared/reader-server';
+import {
+  applyLayoutAuditResult,
+  buildLayoutAuditPayload,
+} from '../src/lib/layoutAudit';
+import type {
+  PageGraphicPrimitives,
+  PdfStructNode,
+  RawPageExtract,
+  RichViewportSpan,
+} from '../src/lib/pdfExtract';
+import {
+  BLOCKS_VERSION,
+  buildDocumentLayout,
+  buildDocumentStyleProfile,
+} from '../src/lib/pdfLayout';
+import { extractBlocksFromStructTree } from '../src/lib/pdfStructLayout';
+import { computeCollisionFreeBounds } from '../src/pages/PaperReader/components/MirrorPageSheet';
+import type { PageTextBlock, PageTextData, PageVisualAnchor } from '../src/pages/PaperReader/types';
+
+const PAGE_W = 595;
+const PAGE_H = 842;
+
+function emptyPrimitives(): PageGraphicPrimitives {
+  return { imageRects: [], hRules: [], vRules: [], shadedBoxes: [] };
+}
+
+function mkSpan(
+  str: string,
+  left: number,
+  right: number,
+  top: number,
+  fontHeight = 10,
+  opts: Partial<RichViewportSpan> = {},
+): RichViewportSpan {
+  return {
+    str,
+    left,
+    right,
+    top,
+    bottom: top + fontHeight,
+    fontHeight,
+    fontName: opts.fontName ?? 'Times-Roman',
+    fontFamily: opts.fontFamily ?? 'serif',
+    isBold: opts.isBold ?? false,
+    isItalic: opts.isItalic ?? false,
+    isMathFont: opts.isMathFont ?? false,
+    isMonoFont: opts.isMonoFont ?? false,
+    rotationDeg: opts.rotationDeg ?? 0,
+    ...(opts.mcid ? { mcid: opts.mcid } : {}),
+    ...(opts.isArtifact ? { isArtifact: true } : {}),
+    ...(opts.streamOrder !== undefined ? { streamOrder: opts.streamOrder } : {}),
+    ...(opts.fillRgb ? { fillRgb: opts.fillRgb } : {}),
+  };
+}
+
+function mkPage(
+  pageNumber: number,
+  spans: RichViewportSpan[],
+  primitives: PageGraphicPrimitives = emptyPrimitives(),
+  structTree?: PdfStructNode | null,
+): RawPageExtract {
+  return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives, structTree };
+}
+
+test('Layer 1 StructTree extracts native Title, H1, P with subscript, cross-column P split, Figure+Caption, Table, and skips Artifact', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Running Journal Header', 42, 220, 22, 8, { mcid: 'mc-art', isArtifact: true, streamOrder: 0 }),
+    mkSpan('Conventional MRI-Based Disconnection', 42, 520, 62, 18, { mcid: 'mc-title', isBold: true, streamOrder: 1 }),
+    mkSpan('Methods', 42, 110, 108, 11, { mcid: 'mc-h1', isBold: true, fillRgb: [10, 110, 68], streamOrder: 2 }),
+    // P1 spans bottom of left column to top of right column
+    mkSpan('Morphometric similarity was disrupted (', 42, 240, 680, 9.5, { mcid: 'mc-p1', streamOrder: 3 }),
+    mkSpan('p', 241, 247, 680, 9.5, { mcid: 'mc-p1', isItalic: true, streamOrder: 4 }),
+    mkSpan('FWE', 248, 260, 684, 6.2, { mcid: 'mc-p1', streamOrder: 5 }),
+    mkSpan('< 0.01) at baseline', 261, 285, 680, 9.5, { mcid: 'mc-p1', streamOrder: 6 }),
+    mkSpan('and progressed longitudinally during follow-up.', 312, 540, 108, 9.5, { mcid: 'mc-p1', streamOrder: 7 }),
+    // Figure with nested Caption
+    mkSpan('Panel A   Panel B', 312, 460, 220, 8, { mcid: 'mc-fig', streamOrder: 8 }),
+    mkSpan('Figure 1. Structural disconnection map.', 312, 520, 310, 8.5, { mcid: 'mc-cap', streamOrder: 9 }),
+    // Table
+    mkSpan('Age  37.2 ± 10.6   n = 461', 312, 520, 380, 8.5, { mcid: 'mc-tbl', streamOrder: 10 }),
+  ];
+
+  const structTree: PdfStructNode = {
+    role: 'Document',
+    children: [
+      { role: 'Artifact', children: [{ type: 'content', id: 'mc-art' }] },
+      { role: 'Title', children: [{ type: 'content', id: 'mc-title' }] },
+      { role: 'H1', children: [{ type: 'content', id: 'mc-h1' }] },
+      { role: 'P', children: [{ type: 'content', id: 'mc-p1' }] },
+      {
+        role: 'Figure',
+        children: [
+          { type: 'content', id: 'mc-fig' },
+          { role: 'Caption', children: [{ type: 'content', id: 'mc-cap' }] },
+        ],
+      },
+      { role: 'Table', children: [{ type: 'content', id: 'mc-tbl' }] },
+    ],
+  };
+
+  const raw = mkPage(1, spans, emptyPrimitives(), structTree);
+  const res = extractBlocksFromStructTree(raw);
+  assert.ok(res, 'Expected valid StructTree extraction');
+  assert.equal(res.coverageRatio, 1);
+
+  assert.equal(res.blocks.find((b) => b.text.includes('Running Journal Header')), undefined, 'Artifact must be skipped');
+  const title = res.blocks.find((b) => b.role === 'title');
+  assert.ok(title && title.text.includes('Conventional MRI-Based'));
+  assert.equal(title.layoutSource, 'struct-tree');
+
+  const h1 = res.blocks.find((b) => b.role === 'heading1');
+  assert.equal(h1?.text, 'Methods');
+  assert.equal(h1?.inkHex, '#0a6e44');
+
+  const pChunks = res.blocks.filter((b) => b.role === 'body');
+  assert.equal(pChunks.length, 2, 'Cross-column <P> must split into two spatial blocks');
+  assert.ok(pChunks[0].text.includes('p_{FWE}'), `Expected subscript preserved: ${pChunks[0].text}`);
+  assert.equal(pChunks[0].continuedByBlockId, pChunks[1].id);
+  assert.equal(pChunks[1].continuationOfBlockId, pChunks[0].id);
+  assert.equal(pChunks[0].lineRects?.length, 1);
+
+  const figLabel = res.blocks.find((b) => b.role === 'figure_label');
+  assert.equal(figLabel?.translatable, false);
+  const caption = res.blocks.find((b) => b.role === 'caption');
+  assert.equal(caption?.translatable, true);
+  const tbl = res.blocks.find((b) => b.role === 'table_cell');
+  assert.equal(tbl?.translatable, false);
+
+  const pages = buildDocumentLayout([raw], []);
+  assert.equal(pages[0].hasStructTree, true);
+  assert.equal(pages[0].blocksVersion, BLOCKS_VERSION);
+});
+
+test('Layer 1 StructTree rejects degenerate whole-page <P> and falls back to Layer 2', () => {
+  const longText = 'This is a continuous academic sentence about neuroimaging findings. '.repeat(40);
+  const spans = Array.from({ length: 42 }, (_, i) =>
+    mkSpan(longText.slice(0, 62), 42, 540, 60 + i * 16, 9.5, { mcid: 'mc-all', streamOrder: i }),
+  );
+  const tree: PdfStructNode = {
+    role: 'Document',
+    children: [{ role: 'P', children: [{ type: 'content', id: 'mc-all' }] }],
+  };
+  assert.equal(extractBlocksFromStructTree(mkPage(1, spans, emptyPrimitives(), tree)), null);
+});
+
+test('Layer 2 Style Profiler + Band-First separates same-size colored headings and sans-serif subheadings from body', () => {
+  const spans: RichViewportSpan[] = [
+    // Full-width Glossary heading + body
+    mkSpan('Glossary', 42, 102, 70, 10, { fontName: 'OpenSans-Regular', fillRgb: [10, 110, 68] }),
+    mkSpan('BPF = brain parenchymal fraction; CDP = confirmed disability progression; DMN = default mode network; EDSS = Expanded Disability;', 42, 545, 92, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('FLAIR = fluid-attenuated inversion recovery; FWE = family-wise error; GM = gray matter; HC = healthy control; WM = white matter.', 42, 545, 106, 9.5, { fontName: 'Times-Roman' }),
+    // Two-column band below with same-size colored heading and sans-serif subheading
+    mkSpan('Clinical Correlates', 42, 150, 160, 9.5, { fontName: 'Times-Roman', fillRgb: [10, 110, 68] }),
+    mkSpan('Background and Objectives', 42, 185, 178, 9.5, { fontName: 'Helvetica' }),
+    mkSpan('We evaluated how disconnection relates to', 42, 280, 194, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('disability and cognition in a large cohort.', 42, 280, 208, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('All patients underwent standardized 3T MRI', 42, 280, 222, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('sequences across routine clinical visits.', 42, 280, 236, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('Right column summary explains that cortical', 312, 545, 160, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('hub disruption predicts long-term disability', 312, 545, 174, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('progression independent of lesion volume.', 312, 545, 188, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('Additional analyses confirmed robustness.', 312, 545, 202, 9.5, { fontName: 'Times-Roman' }),
+  ];
+
+  const profile = buildDocumentStyleProfile([{ spans }]);
+  assert.equal(profile.bodyFontName, 'Times-Roman');
+  assert.equal(profile.bodyColorBucket, 'dark');
+
+  const pages = buildDocumentLayout([mkPage(1, spans)], []);
+  assert.equal(pages[0].hasStructTree, false);
+  const blocks = pages[0].blocks ?? [];
+
+  const greenHeading = blocks.find((b) => b.text === 'Clinical Correlates');
+  assert.ok(greenHeading, 'Colored same-size heading must stay separate from body');
+  assert.ok(greenHeading.role?.startsWith('heading'), `Expected heading role, got ${greenHeading.role}`);
+  assert.equal(greenHeading.inkHex, '#0a6e44');
+
+  const sansSub = blocks.find((b) => b.text === 'Background and Objectives');
+  assert.ok(sansSub, 'Sans-serif same-size subheading must stay separate from body');
+
+  const leftBody = blocks.find((b) => b.text.includes('We evaluated how disconnection'));
+  assert.ok(leftBody, 'Left column body must exist');
+  assert.ok(!leftBody.text.includes('Background and Objectives'));
+  assert.equal(leftBody.lineRects?.length, 4);
+  assert.equal(leftBody.sourceLines?.length, 4);
+
+  const rightBody = blocks.find((b) => b.text.includes('Right column summary'));
+  assert.ok(rightBody);
+  assert.ok(blocks.indexOf(leftBody) < blocks.indexOf(rightBody), 'Left column must precede right column in reading order');
+});
+
+test('Layer 3 layout_audit validates input, parses JSON via runReaderAi, and applies safe splits/merges/roles/order', async () => {
+  const input = parseReaderAiInput({
+    mode: 'layout_audit',
+    paperTitle: 'Test Paper',
+    pageNumber: 1,
+    auditBlocks: [
+      { id: 'p1-b0', x: 70, y: 100, w: 400, h: 40, fs: 12, role: 'body', head: 'Results We studied 461 pwMS.', lines: ['Results', 'We studied 461 pwMS.'] },
+      { id: 'p1-b1', x: 70, y: 160, w: 400, h: 20, fs: 12, role: 'body', head: 'First part of paragraph' },
+      { id: 'p1-b2', x: 70, y: 185, w: 400, h: 20, fs: 12, role: 'body', head: 'second part of paragraph.' },
+    ],
+  });
+  assert.equal(input.mode, 'layout_audit');
+
+  const mockFetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              splits: [{ id: 'p1-b0', afterLine: 1, roles: ['heading2', 'body'] }],
+              merges: [['p1-b1', 'p1-b2']],
+              roles: {},
+              order: [],
+            }),
+          },
+        }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+
+  const apiRes = await runReaderAi(
+    { mode: 'layout_audit', paperTitle: 'Test Paper', pageNumber: 1, auditBlocks: input.auditBlocks },
+    'test-key',
+    'deepseek-chat',
+    mockFetch as unknown as typeof fetch,
+  );
+  const audit = apiRes.audit as ReturnType<typeof parseLayoutAuditJson>;
+  assert.equal(audit.splits.length, 1);
+  assert.equal(audit.merges.length, 1);
+
+  const page: PageTextData = {
+    pageNumber: 1,
+    text: '',
+    paragraphs: [],
+    hasStructTree: false,
+    visuals: [
+      { id: 'p1-v0', pageNumber: 1, kind: 'figure', rect: { x: 0.1, y: 0.50, w: 0.8, h: 0.18 }, label: 'Figure 1' },
+    ],
+    blocks: [
+      {
+        id: 'p1-b0',
+        pageNumber: 1,
+        index: 0,
+        text: 'Results We studied 461 pwMS.',
+        sourceLines: ['Results', 'We studied 461 pwMS.'],
+        lineRects: [
+          { x: 0.08, y: 0.10, w: 0.10, h: 0.02 },
+          { x: 0.08, y: 0.13, w: 0.60, h: 0.02 },
+        ],
+        rect: { x: 0.08, y: 0.10, w: 0.60, h: 0.05 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+        columnIndex: 0,
+      },
+      {
+        id: 'p1-b1',
+        pageNumber: 1,
+        index: 1,
+        text: 'First part of sentence',
+        rect: { x: 0.08, y: 0.20, w: 0.40, h: 0.03 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+        columnIndex: 0,
+      },
+      {
+        id: 'p1-b2',
+        pageNumber: 1,
+        index: 2,
+        text: 'second part of sentence.',
+        rect: { x: 0.08, y: 0.24, w: 0.40, h: 0.03 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+        columnIndex: 0,
+      },
+      // Blocks separated by Figure 1 — merge MUST be rejected!
+      {
+        id: 'p1-b3',
+        pageNumber: 1,
+        index: 3,
+        text: 'Above figure text',
+        rect: { x: 0.08, y: 0.44, w: 0.40, h: 0.03 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+        columnIndex: 0,
+      },
+      {
+        id: 'p1-b4',
+        pageNumber: 1,
+        index: 4,
+        text: 'Below figure text',
+        rect: { x: 0.08, y: 0.72, w: 0.40, h: 0.03 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+        columnIndex: 0,
+      },
+    ],
+  };
+
+  const payload = buildLayoutAuditPayload(page);
+  assert.deepEqual(payload[0].lines, ['Results', 'We studied 461 pwMS.']);
+
+  const updated = applyLayoutAuditResult(page, {
+    splits: [{ id: 'p1-b0', afterLine: 1, roles: ['heading2', 'body'] }],
+    merges: [['p1-b1', 'p1-b2'], ['p1-b3', 'p1-b4']],
+    roles: { 'p1-b4': 'caption' },
+    // Partial order list must NOT drop unmentioned blocks!
+    order: ['p1-b0a', 'p1-b0b'],
+  });
+
+  assert.equal(updated.aiAudited, true);
+  const blocks = updated.blocks ?? [];
+  assert.equal(blocks[0].text, 'Results');
+  assert.equal(blocks[0].role, 'heading2');
+  assert.equal(blocks[0].lineRects?.length, 1);
+  assert.equal(blocks[1].text, 'We studied 461 pwMS.');
+  assert.equal(blocks[1].role, 'body');
+  assert.ok(blocks.some((b) => b.text === 'First part of sentence second part of sentence.'));
+  assert.ok(blocks.some((b) => b.text === 'Above figure text'), 'Unsafe merge across figure must be rejected');
+  assert.ok(blocks.some((b) => b.text === 'Below figure text' && b.role === 'caption'), 'Role update must apply & no block dropped');
+  assert.equal(blocks.length, 5);
+});
+
+test('Layer 4 computeCollisionFreeBounds borrows open gap below block without overlapping lower blocks or visuals', () => {
+  const blocks: PageTextBlock[] = [
+    {
+      id: 'b0', pageNumber: 1, index: 0, text: 'Top', rect: { x: 0.08, y: 0.10, w: 0.40, h: 0.08 }, fontSize: 0.012, role: 'body',
+    },
+    {
+      id: 'b1', pageNumber: 1, index: 1, text: 'Bottom', rect: { x: 0.08, y: 0.28, w: 0.40, h: 0.10 }, fontSize: 0.012, role: 'body',
+    },
+    {
+      id: 'b2', pageNumber: 1, index: 2, text: 'Right col', rect: { x: 0.54, y: 0.12, w: 0.38, h: 0.30 }, fontSize: 0.012, role: 'body',
+    },
+  ];
+  const visuals: PageVisualAnchor[] = [
+    { id: 'v0', pageNumber: 1, kind: 'figure', rect: { x: 0.54, y: 0.50, w: 0.38, h: 0.20 }, label: 'Figure 1' },
+  ];
+  const bounds = computeCollisionFreeBounds(blocks, visuals);
+  assert.ok(Math.abs((bounds.get('b0') ?? 0) - 0.18) < 0.001, 'b0 should borrow whitespace down to b1.y=0.28');
+  assert.ok(Math.abs((bounds.get('b2') ?? 0) - (0.496 - 0.12)) < 0.001, 'b2 should stop 0.004 above Figure 1');
+});

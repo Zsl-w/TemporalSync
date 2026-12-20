@@ -2,7 +2,37 @@ export type PaperSourceType = 'local' | 'arxiv' | 'doi' | 'sample';
 
 export type CitationStyle = 'bibtex' | 'apa' | 'ieee' | 'gbt7714';
 
-export type ReaderAiMode = 'guide' | 'mindmap' | 'translate' | 'explain' | 'chat' | 'glossary';
+export type ReaderAiMode = 'guide' | 'mindmap' | 'translate' | 'explain' | 'chat' | 'glossary' | 'layout_audit';
+
+export interface LayoutAuditBlockInput {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  col?: number;
+  fs: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  role: string;
+  head: string;
+  tail?: string;
+  lines?: string[];
+}
+
+export interface LayoutAuditSplit {
+  id: string;
+  afterLine: number;
+  roles: [string, string];
+}
+
+export interface LayoutAuditResult {
+  merges: string[][];
+  splits: LayoutAuditSplit[];
+  roles: Record<string, string>;
+  order: string[];
+}
 
 export interface GlossaryTerm {
   en: string;
@@ -75,6 +105,8 @@ export interface ReaderAiInput {
   items?: TranslateParagraphItem[];
   domain?: string;
   glossary?: GlossaryTerm[];
+  auditBlocks?: LayoutAuditBlockInput[];
+  pageNumber?: number;
   history: ReaderChatTurn[];
 }
 
@@ -90,7 +122,7 @@ const ALLOWED_PDF_HOSTS = new Set([
 
 const ARXIV_ID_RE = /^(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?\/\d{7}(?:v\d+)?)$/i;
 const DOI_RE = /^10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+$/;
-const ALLOWED_MODES = new Set<ReaderAiMode>(['guide', 'mindmap', 'translate', 'explain', 'chat', 'glossary']);
+const ALLOWED_MODES = new Set<ReaderAiMode>(['guide', 'mindmap', 'translate', 'explain', 'chat', 'glossary', 'layout_audit']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -233,6 +265,51 @@ export function parseReaderAiInput(body: unknown): ReaderAiInput {
     }
   }
 
+  const auditBlocks: LayoutAuditBlockInput[] = [];
+  if (Array.isArray(body.auditBlocks)) {
+    const clampNum = (v: unknown, min: number, max: number, fallback: number): number => {
+      const n = typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      return Math.round(Math.min(max, Math.max(min, n)));
+    };
+    for (const entry of body.auditBlocks.slice(0, 80)) {
+      if (!isRecord(entry) || typeof entry.id !== 'string') continue;
+      const id = entry.id.trim().slice(0, 64);
+      if (!id) continue;
+      const head = normalizeString(entry.head, 160);
+      const tail = normalizeString(entry.tail, 80);
+      const role = normalizeString(entry.role, 32) || 'body';
+      const color = normalizeString(entry.color, 16);
+      const lines = Array.isArray(entry.lines)
+        ? entry.lines
+          .slice(0, 6)
+          .filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+          .map((l) => l.trim().slice(0, 120))
+        : [];
+      const col = typeof entry.col === 'number' && Number.isInteger(entry.col) && entry.col >= 0 && entry.col <= 8
+        ? entry.col
+        : undefined;
+      auditBlocks.push({
+        id,
+        x: clampNum(entry.x, 0, 1000, 0),
+        y: clampNum(entry.y, 0, 1000, 0),
+        w: clampNum(entry.w, 1, 1000, 100),
+        h: clampNum(entry.h, 1, 1000, 20),
+        ...(col !== undefined ? { col } : {}),
+        fs: clampNum(entry.fs, 1, 120, 12),
+        ...(entry.bold === true ? { bold: true } : {}),
+        ...(entry.italic === true ? { italic: true } : {}),
+        ...(color ? { color } : {}),
+        role,
+        head,
+        ...(tail ? { tail } : {}),
+        ...(lines.length ? { lines } : {}),
+      });
+    }
+  }
+  const pageNumber = typeof body.pageNumber === 'number' && Number.isInteger(body.pageNumber) && body.pageNumber >= 1 && body.pageNumber <= 9999
+    ? body.pageNumber
+    : undefined;
+
   if (mode === 'guide' || mode === 'mindmap' || mode === 'glossary') {
     if (!excerpt) throw new Error('Paper excerpt is required');
   } else if (mode === 'translate') {
@@ -241,6 +318,8 @@ export function parseReaderAiInput(body: unknown): ReaderAiInput {
     if (!selection) throw new Error('Selected text is required');
   } else if (mode === 'chat') {
     if (!question) throw new Error('Question is required');
+  } else if (mode === 'layout_audit') {
+    if (!auditBlocks.length) throw new Error('Audit blocks are required');
   }
 
   return {
@@ -253,8 +332,66 @@ export function parseReaderAiInput(body: unknown): ReaderAiInput {
     ...(items.length ? { items } : {}),
     ...(domain ? { domain } : {}),
     ...(glossary.length ? { glossary } : {}),
+    ...(auditBlocks.length ? { auditBlocks } : {}),
+    ...(pageNumber !== undefined ? { pageNumber } : {}),
     history,
   };
+}
+
+export function parseLayoutAuditJson(text: string): LayoutAuditResult {
+  const cleaned = stripJsonFence(text);
+  const parsed: unknown = JSON.parse(cleaned);
+  if (!isRecord(parsed)) {
+    return { merges: [], splits: [], roles: {}, order: [] };
+  }
+
+  const merges: string[][] = [];
+  if (Array.isArray(parsed.merges)) {
+    for (const group of parsed.merges.slice(0, 40)) {
+      if (!Array.isArray(group)) continue;
+      const ids = group
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => id.trim().slice(0, 64));
+      if (ids.length >= 2) merges.push(Array.from(new Set(ids)));
+    }
+  }
+
+  const splits: LayoutAuditSplit[] = [];
+  if (Array.isArray(parsed.splits)) {
+    for (const item of parsed.splits.slice(0, 40)) {
+      if (!isRecord(item) || typeof item.id !== 'string') continue;
+      const id = item.id.trim().slice(0, 64);
+      const afterLine = typeof item.afterLine === 'number' && Number.isInteger(item.afterLine) && item.afterLine >= 1
+        ? item.afterLine
+        : 0;
+      const rolesRaw = Array.isArray(item.roles) ? item.roles : [];
+      const r0 = typeof rolesRaw[0] === 'string' ? rolesRaw[0].trim().slice(0, 32) : 'heading2';
+      const r1 = typeof rolesRaw[1] === 'string' ? rolesRaw[1].trim().slice(0, 32) : 'body';
+      if (id && afterLine >= 1 && r0 && r1) {
+        splits.push({ id, afterLine, roles: [r0, r1] });
+      }
+    }
+  }
+
+  const roles: Record<string, string> = {};
+  if (isRecord(parsed.roles)) {
+    for (const [key, val] of Object.entries(parsed.roles).slice(0, 80)) {
+      if (typeof val === 'string' && key.trim() && val.trim()) {
+        roles[key.trim().slice(0, 64)] = val.trim().slice(0, 32);
+      }
+    }
+  }
+
+  const order: string[] = [];
+  if (Array.isArray(parsed.order)) {
+    for (const id of parsed.order.slice(0, 80)) {
+      if (typeof id === 'string' && id.trim() && !order.includes(id.trim())) {
+        order.push(id.trim().slice(0, 64));
+      }
+    }
+  }
+
+  return { merges, splits, roles, order };
 }
 
 export function parseGuideJson(text: string): ReaderGuide {

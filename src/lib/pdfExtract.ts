@@ -2,6 +2,16 @@ import * as pdfjsLib from 'pdfjs-dist';
 import type { NormalizedRect } from '../pages/PaperReader/types';
 import type { ViewportSpan } from './pdfLayout';
 
+export interface PdfStructLeaf {
+  type: string;
+  id: string;
+}
+
+export interface PdfStructNode {
+  role: string;
+  children: Array<PdfStructNode | PdfStructLeaf>;
+}
+
 export interface RichViewportSpan extends ViewportSpan {
   fontName: string;
   fontFamily: string;
@@ -10,6 +20,11 @@ export interface RichViewportSpan extends ViewportSpan {
   isMathFont: boolean;
   isMonoFont: boolean;
   rotationDeg: number;
+  mcid?: string;
+  isArtifact?: boolean;
+  hasEOL?: boolean;
+  streamOrder?: number;
+  fillRgb?: [number, number, number];
 }
 
 export interface HorizontalRule {
@@ -38,6 +53,7 @@ export interface RawPageExtract {
   height: number;
   spans: RichViewportSpan[];
   primitives: PageGraphicPrimitives;
+  structTree?: PdfStructNode | null;
 }
 
 const BOLD_FONT_RE = /(?:bold|black|heavy|demi|semibold|semi-bold|extrab|ultrab|cmbx|nimbusromno9l-medi|urwpalladiol-bold|[-_](?:med(?:i|ium)?|bd|bld)(?:\b|$)|(?:^|[^a-z])med(?:i|ium)?(?:[^a-z]|$))/i;
@@ -433,6 +449,29 @@ export function computeSpanVerticalBounds(
   };
 }
 
+function normalizeStructNode(raw: unknown): PdfStructNode | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const node = raw as { role?: unknown; children?: unknown };
+  if (typeof node.role !== 'string') return null;
+  const children: Array<PdfStructNode | PdfStructLeaf> = [];
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (!child || typeof child !== 'object') continue;
+      const c = child as { type?: unknown; id?: unknown; role?: unknown };
+      if (typeof c.role === 'string') {
+        const sub = normalizeStructNode(child);
+        if (sub) children.push(sub);
+      } else if (typeof c.id === 'string') {
+        children.push({
+          type: typeof c.type === 'string' ? c.type : 'content',
+          id: c.id,
+        });
+      }
+    }
+  }
+  return { role: node.role, children };
+}
+
 export async function extractPageSpansAndPrimitives(
   pdf: pdfjsLib.PDFDocumentProxy,
   pageNumber: number,
@@ -442,11 +481,34 @@ export async function extractPageSpansAndPrimitives(
   const width = Math.max(1, viewport.width);
   const height = Math.max(1, viewport.height);
 
-  const content = await page.getTextContent({ includeMarkedContent: false });
+  const [content, rawStructTree] = await Promise.all([
+    page.getTextContent({ includeMarkedContent: true }),
+    typeof page.getStructTree === 'function'
+      ? page.getStructTree().catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const structTree = normalizeStructNode(rawStructTree);
   const styles = (content.styles ?? {}) as Record<string, TextStyleLike>;
   const spans: RichViewportSpan[] = [];
+  const mcStack: { id?: string; isArtifact: boolean }[] = [];
+  let streamOrder = 0;
 
   for (const item of content.items) {
+    if ('type' in item) {
+      const mc = item as { type: string; id?: string; tag?: string };
+      if (mc.type === 'beginMarkedContentProps' || mc.type === 'beginMarkedContent') {
+        const parentArtifact = mcStack.some((m) => m.isArtifact);
+        const tag = typeof mc.tag === 'string' ? mc.tag : '';
+        mcStack.push({
+          id: typeof mc.id === 'string' && mc.id ? mc.id : undefined,
+          isArtifact: parentArtifact || tag === 'Artifact',
+        });
+      } else if (mc.type === 'endMarkedContent') {
+        mcStack.pop();
+      }
+      continue;
+    }
+
     if (!('str' in item) || !item.str.trim()) continue;
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
     const rotationDeg = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
@@ -463,6 +525,16 @@ export async function extractPageSpansAndPrimitives(
     const left = tx[4];
     const spanWidth = Math.max(item.width * viewport.scale, fontHeight * 0.32 * item.str.length);
 
+    let mcid: string | undefined;
+    for (let k = mcStack.length - 1; k >= 0; k--) {
+      if (mcStack[k].id) {
+        mcid = mcStack[k].id;
+        break;
+      }
+    }
+    const isArtifact = mcStack.some((m) => m.isArtifact);
+    const hasEOL = Boolean((item as { hasEOL?: boolean }).hasEOL);
+
     spans.push({
       str: item.str,
       left,
@@ -474,6 +546,10 @@ export async function extractPageSpansAndPrimitives(
       fontFamily,
       ...flags,
       rotationDeg,
+      ...(mcid ? { mcid } : {}),
+      ...(isArtifact ? { isArtifact } : {}),
+      ...(hasEOL ? { hasEOL } : {}),
+      streamOrder: streamOrder++,
     });
   }
 
@@ -482,6 +558,7 @@ export async function extractPageSpansAndPrimitives(
   const vRules: VerticalRule[] = [];
   const shadedBoxes: NormalizedRect[] = [];
   const vectorBoxes: NormalizedRect[] = [];
+  const textColorSamples: { x: number; y: number; rgb: [number, number, number] }[] = [];
 
   try {
     const ops = await page.getOperatorList();
@@ -489,8 +566,18 @@ export async function extractPageSpansAndPrimitives(
     const stack: { ctm: number[]; fillRgb: [number, number, number] | null }[] = [];
     let ctm = [1, 0, 0, 1, 0, 0];
     let fillRgb: [number, number, number] | null = [0, 0, 0];
+    let textMatrix = [1, 0, 0, 1, 0, 0];
+    let textLineMatrix = [1, 0, 0, 1, 0, 0];
+    let textLeading = 0;
     let pendingSubpaths: ParsedSubpath[] = [];
     let currentSubpath: ParsedSubpath | null = null;
+
+    const recordTextColor = (): void => {
+      if (!fillRgb) return;
+      const full = multiplyMatrices(viewport.transform, ctm);
+      const pt = applyMatrix(full, textMatrix[4], textMatrix[5]);
+      textColorSamples.push({ x: pt.x, y: pt.y, rgb: [fillRgb[0], fillRgb[1], fillRgb[2]] });
+    };
 
     const flushPending = (stroked: boolean, filled: boolean): void => {
       if (currentSubpath && currentSubpath.points.length) {
@@ -524,6 +611,38 @@ export async function extractPageSpansAndPrimitives(
         fillRgb = parseColorToRgb(args.slice(0, 4));
       } else if (fn === OPS.setFillTransparent) {
         fillRgb = null;
+      } else if (fn === OPS.beginText) {
+        textMatrix = [1, 0, 0, 1, 0, 0];
+        textLineMatrix = [1, 0, 0, 1, 0, 0];
+      } else if (fn === OPS.setTextMatrix && Array.isArray(args) && args.length >= 6) {
+        const m = args.slice(0, 6).map(Number);
+        textMatrix = m;
+        textLineMatrix = [...m];
+      } else if (fn === OPS.setLeading && Array.isArray(args) && args.length >= 1) {
+        textLeading = Number(args[0]) || 0;
+      } else if (fn === OPS.moveText && Array.isArray(args) && args.length >= 2) {
+        const tx = Number(args[0]) || 0;
+        const ty = Number(args[1]) || 0;
+        textLineMatrix = multiplyMatrices(textLineMatrix, [1, 0, 0, 1, tx, ty]);
+        textMatrix = [...textLineMatrix];
+      } else if (fn === OPS.setLeadingMoveText && Array.isArray(args) && args.length >= 2) {
+        const tx = Number(args[0]) || 0;
+        const ty = Number(args[1]) || 0;
+        textLeading = -ty;
+        textLineMatrix = multiplyMatrices(textLineMatrix, [1, 0, 0, 1, tx, ty]);
+        textMatrix = [...textLineMatrix];
+      } else if (fn === OPS.nextLine) {
+        textLineMatrix = multiplyMatrices(textLineMatrix, [1, 0, 0, 1, 0, -textLeading]);
+        textMatrix = [...textLineMatrix];
+      } else if (
+        fn === OPS.nextLineShowText ||
+        fn === OPS.nextLineSetSpacingShowText
+      ) {
+        textLineMatrix = multiplyMatrices(textLineMatrix, [1, 0, 0, 1, 0, -textLeading]);
+        textMatrix = [...textLineMatrix];
+        recordTextColor();
+      } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
+        recordTextColor();
       } else if (
         fn === OPS.paintImageXObject ||
         fn === OPS.paintInlineImageXObject ||
@@ -588,6 +707,31 @@ export async function extractPageSpansAndPrimitives(
     // Malformed PDF operator lists must never crash text extraction.
   }
 
+  // Match spans to the closest text fill color sample on the same baseline.
+  if (textColorSamples.length > 0) {
+    for (const span of spans) {
+      const baselineY = span.bottom - span.fontHeight * 0.26;
+      const yTol = Math.max(span.fontHeight * 0.7, 6);
+      const xTol = Math.max(span.fontHeight * 3, 36);
+      let bestRgb: [number, number, number] | undefined;
+      let bestDist = Infinity;
+      for (const sample of textColorSamples) {
+        const dy = Math.abs(sample.y - baselineY);
+        if (dy > yTol) continue;
+        const dx = Math.abs(sample.x - span.left);
+        if (dx > xTol) continue;
+        const dist = dy * 4 + dx;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestRgb = sample.rgb;
+        }
+      }
+      if (bestRgb) {
+        span.fillRgb = bestRgb;
+      }
+    }
+  }
+
   // Enrich font flags using page.commonObjs now that getOperatorList has resolved font descriptors.
   const commonObjs = page.commonObjs;
   if (commonObjs && typeof commonObjs.has === 'function') {
@@ -632,5 +776,6 @@ export async function extractPageSpansAndPrimitives(
       shadedBoxes,
       vectorBoxes,
     },
+    structTree,
   };
 }

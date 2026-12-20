@@ -235,6 +235,41 @@ export function computeAvailableWidthByBlock(
   return map;
 }
 
+export function computeCollisionFreeBounds(
+  blocks: PageTextBlock[],
+  visuals: PageVisualAnchor[],
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i];
+    let maxBottom = 0.97;
+
+    for (let j = 0; j < blocks.length; j++) {
+      if (i === j) continue;
+      const other = blocks[j];
+      if (other.role === 'skip') continue;
+      if (other.rect.y <= cur.rect.y + 0.002) continue;
+      const horizOverlap =
+        Math.min(cur.rect.x + cur.rect.w, other.rect.x + other.rect.w) - Math.max(cur.rect.x, other.rect.x);
+      if (horizOverlap > 0.015) {
+        maxBottom = Math.min(maxBottom, other.rect.y);
+      }
+    }
+
+    for (const visual of visuals) {
+      if (visual.rect.y <= cur.rect.y + 0.002) continue;
+      const horizOverlap =
+        Math.min(cur.rect.x + cur.rect.w, visual.rect.x + visual.rect.w) - Math.max(cur.rect.x, visual.rect.x);
+      if (horizOverlap > 0.015) {
+        maxBottom = Math.min(maxBottom, visual.rect.y - 0.004);
+      }
+    }
+
+    map.set(cur.id, Math.max(cur.rect.h, maxBottom - cur.rect.y));
+  }
+  return map;
+}
+
 interface AdaptiveTextOverlayProps {
   block: PageTextBlock;
   text: string;
@@ -287,6 +322,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
     const testScale = (s: number): boolean => {
       el.style.fontSize = `${(baseFontSizePx * s).toFixed(2)}px`;
       el.style.lineHeight = String(lineHeightForScale(s));
+      el.style.letterSpacing = s < 0.78 ? '-0.012em' : 'normal';
       return el.scrollHeight <= el.clientHeight + 1;
     };
 
@@ -382,6 +418,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
           fontFamily: BOLD_ROLES.has(role) ? ACADEMIC_HEADING_ZH_FONT : ACADEMIC_SERIF_ZH_FONT,
           fontSize: `${appliedFontSize}px`,
           lineHeight: appliedLineHeight,
+          letterSpacing: fitState.scale < 0.78 ? '-0.012em' : 'normal',
         }}
         className={[
           'relative w-full cursor-pointer overflow-hidden rounded-[2px] px-[3px] transition-shadow',
@@ -649,53 +686,38 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     [sheetSize.height, docMedianBodyFont],
   );
 
-  // Exclusion-aware maxHeight: clamp downward expansion against both lower blocks AND visual anchors.
-  const availableHeightByBlock = useMemo(() => {
-    const map = new Map<string, number>();
-    for (let i = 0; i < blocks.length; i++) {
-      const cur = blocks[i];
-      let maxBottom = 0.97;
-
-      for (let j = 0; j < blocks.length; j++) {
-        if (i === j) continue;
-        const other = blocks[j];
-        if (other.role === 'skip') continue;
-        if (other.rect.y <= cur.rect.y + 0.002) continue;
-        const horizOverlap =
-          Math.min(cur.rect.x + cur.rect.w, other.rect.x + other.rect.w) - Math.max(cur.rect.x, other.rect.x);
-        if (horizOverlap > 0.015) {
-          maxBottom = Math.min(maxBottom, other.rect.y);
-        }
-      }
-
-      for (const visual of visuals) {
-        if (visual.rect.y <= cur.rect.y + 0.002) continue;
-        const horizOverlap =
-          Math.min(cur.rect.x + cur.rect.w, visual.rect.x + visual.rect.w) - Math.max(cur.rect.x, visual.rect.x);
-        if (horizOverlap > 0.015) {
-          maxBottom = Math.min(maxBottom, visual.rect.y - 0.004);
-        }
-      }
-
-      map.set(cur.id, Math.max(cur.rect.h, maxBottom - cur.rect.y));
-    }
-    return map;
-  }, [blocks, visuals]);
+  // Collision-free vertical bounds: clamp downward expansion against lower blocks AND visual anchors.
+  const availableHeightByBlock = useMemo(
+    () => computeCollisionFreeBounds(blocks, visuals),
+    [blocks, visuals],
+  );
 
   const availableWidthByBlock = useMemo(
     () => computeAvailableWidthByBlock(blocks, visuals),
     [blocks, visuals],
   );
 
-  const translatableCount = useMemo(
-    () => visibleBlocks.filter((b) => !isBlockProtected(b, translationsByBlockId[b.id])).length,
+  const translatableBlocks = useMemo(
+    () => visibleBlocks.filter((b) => !isBlockProtected(b, translationsByBlockId[b.id])),
     [visibleBlocks, isBlockProtected, translationsByBlockId],
   );
+  const translatableCount = translatableBlocks.length;
 
-  const pageHasError = useMemo(
-    () => visibleBlocks.some((b) => translationsByBlockId[b.id]?.status === 'error'),
-    [visibleBlocks, translationsByBlockId],
+  const translatedDoneCount = useMemo(
+    () =>
+      translatableBlocks.filter((b) => {
+        const e = translationsByBlockId[b.id];
+        return e?.status === 'done' && Boolean(e.translation?.trim());
+      }).length,
+    [translatableBlocks, translationsByBlockId],
   );
+
+  const failedCount = useMemo(
+    () => translatableBlocks.filter((b) => translationsByBlockId[b.id]?.status === 'error').length,
+    [translatableBlocks, translationsByBlockId],
+  );
+
+  const pageHasError = failedCount > 0;
 
   return (
     <section
@@ -714,6 +736,20 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
         ].join(' ')}
       >
         <span className="px-1.5 font-mono text-[10px] font-semibold text-ts-muted">p.{pageNumber}</span>
+        {(translatedDoneCount > 0 || failedCount > 0) && translatableCount > 0 && (
+          <span
+            className={[
+              'rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold',
+              failedCount > 0
+                ? 'bg-rose-500/12 text-rose-600 dark:text-rose-300'
+                : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+            ].join(' ')}
+          >
+            {failedCount > 0
+              ? `${translatedDoneCount}/${translatableCount} · ${failedCount}失败`
+              : `${translatedDoneCount}/${translatableCount}`}
+          </span>
+        )}
         <button
           type="button"
           title="Open single PDF page"
@@ -837,22 +873,40 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
 
               if (zhText && !isQueuedOrTranslating && !isError) {
                 return (
-                  <AdaptiveTextOverlay
-                    key={block.id}
-                    block={block}
-                    text={zhText}
-                    boxRect={availableWidthByBlock.get(block.id)}
-                    baseFontSizePx={baseFontSizePx}
-                    originalHeightPx={block.rect.h * sheetSize.height}
-                    availableHeightPx={availableHeightPx}
-                    sheetWidth={sheetSize.width}
-                    sampled={sampled}
-                    isManualOverride={isManualOverride}
-                    isHighlighted={highlighted}
-                    onHoverBlock={onHoverBlock}
-                    onSelectBlock={onSelectBlock}
-                    onRestoreProtectedBlock={onRestoreProtectedBlock}
-                  />
+                  <React.Fragment key={block.id}>
+                    {block.lineRects && block.lineRects.length > 0 && (
+                      <div className="pointer-events-none absolute inset-0 z-[1]" aria-hidden="true">
+                        {block.lineRects.map((lr, lrIdx) => (
+                          <div
+                            key={`${block.id}-lr-${lrIdx}`}
+                            style={{
+                              left: `calc(${lr.x * 100}% - 1px)`,
+                              top: `calc(${lr.y * 100}% - 1px)`,
+                              width: `calc(${lr.w * 100}% + 2px)`,
+                              height: `calc(${lr.h * 100}% + 2px)`,
+                              backgroundColor: sampled.bgColor,
+                            }}
+                            className="absolute"
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <AdaptiveTextOverlay
+                      block={block}
+                      text={zhText}
+                      boxRect={availableWidthByBlock.get(block.id)}
+                      baseFontSizePx={baseFontSizePx}
+                      originalHeightPx={block.rect.h * sheetSize.height}
+                      availableHeightPx={availableHeightPx}
+                      sheetWidth={sheetSize.width}
+                      sampled={sampled}
+                      isManualOverride={isManualOverride}
+                      isHighlighted={highlighted}
+                      onHoverBlock={onHoverBlock}
+                      onSelectBlock={onSelectBlock}
+                      onRestoreProtectedBlock={onRestoreProtectedBlock}
+                    />
+                  </React.Fragment>
                 );
               }
 

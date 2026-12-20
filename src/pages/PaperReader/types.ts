@@ -67,6 +67,10 @@ export interface PageTextBlock {
   columnIndex?: number;
   continuationOfBlockId?: string;
   continuedByBlockId?: string;
+  lineRects?: NormalizedRect[];
+  sourceLines?: string[];
+  inkHex?: string;
+  layoutSource?: 'struct-tree' | 'geometric' | 'ai-audited';
 }
 
 export interface PageVisualAnchor {
@@ -85,6 +89,8 @@ export interface PageTextData {
   blocks?: PageTextBlock[];
   visuals?: PageVisualAnchor[];
   blocksVersion?: number;
+  hasStructTree?: boolean;
+  aiAudited?: boolean;
 }
 
 export interface OutlineNode {

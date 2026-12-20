@@ -9,9 +9,10 @@ import type {
   ProtectReason,
 } from '../pages/PaperReader/types';
 import type { RawPageExtract } from './pdfExtract';
+import { extractBlocksFromStructTree } from './pdfStructLayout';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 16;
+export const BLOCKS_VERSION = 17;
 
 export interface ViewportSpan {
   str: string;
@@ -27,6 +28,18 @@ export interface ViewportSpan {
   isMathFont?: boolean;
   isMonoFont?: boolean;
   rotationDeg?: number;
+  mcid?: string;
+  isArtifact?: boolean;
+  hasEOL?: boolean;
+  streamOrder?: number;
+  fillRgb?: [number, number, number];
+}
+
+export interface DocumentStyleProfile {
+  bodyFontSize: number;
+  bodyFontName: string;
+  bodyFontFamily: string;
+  bodyColorBucket: string;
 }
 
 interface LineSegment {
@@ -40,6 +53,9 @@ interface LineSegment {
   italicRatio: number;
   mathRatio: number;
   monoRatio: number;
+  chromaticRatio: number;
+  dominantFontName: string;
+  inkHex?: string;
   spans: ViewportSpan[];
   columnIndex?: number;
 }
@@ -151,6 +167,91 @@ export function detectColumnGutter(spans: ViewportSpan[], pageW: number, pageH: 
   return (bestStart + bestEnd) / 2;
 }
 
+function spanColorBucket(rgb?: [number, number, number]): string {
+  if (!rgb) return 'dark';
+  const max = Math.max(rgb[0], rgb[1], rgb[2]);
+  const min = Math.min(rgb[0], rgb[1], rgb[2]);
+  if (max - min < 28) return 'dark';
+  return `${Math.round(rgb[0] / 48)}-${Math.round(rgb[1] / 48)}-${Math.round(rgb[2] / 48)}`;
+}
+
+function rgbToHex(rgb: [number, number, number]): string {
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
+}
+
+export function buildDocumentStyleProfile(rawPages: { spans: ViewportSpan[] }[]): DocumentStyleProfile {
+  const buckets = new Map<string, {
+    weight: number;
+    fontSize: number;
+    fontName: string;
+    fontFamily: string;
+    colorBucket: string;
+  }>();
+
+  for (const page of rawPages) {
+    for (const s of page.spans) {
+      if (s.isArtifact) continue;
+      if (typeof s.rotationDeg === 'number' && Math.abs(s.rotationDeg) > 45) continue;
+      if (s.fontHeight < 6.5 || s.fontHeight > 14.5) continue;
+      const compact = s.str.replace(/\s+/g, '');
+      if (!compact) continue;
+      const roundedSize = Math.round(s.fontHeight * 2) / 2;
+      const fontName = s.fontName ?? '';
+      const fontFamily = s.fontFamily ?? '';
+      const colorBucket = spanColorBucket(s.fillRgb);
+      const key = `${fontName || fontFamily}|${roundedSize}|${s.isBold ? 1 : 0}|${s.isItalic ? 1 : 0}|${colorBucket}`;
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.weight += compact.length;
+      } else {
+        buckets.set(key, {
+          weight: compact.length,
+          fontSize: roundedSize,
+          fontName,
+          fontFamily,
+          colorBucket,
+        });
+      }
+    }
+  }
+
+  let best: { weight: number; fontSize: number; fontName: string; fontFamily: string; colorBucket: string } | undefined;
+  for (const b of buckets.values()) {
+    if (!best || b.weight > best.weight) best = b;
+  }
+
+  if (!best) {
+    return { bodyFontSize: 10, bodyFontName: '', bodyFontFamily: '', bodyColorBucket: 'dark' };
+  }
+  return {
+    bodyFontSize: best.fontSize,
+    bodyFontName: best.fontName,
+    bodyFontFamily: best.fontFamily,
+    bodyColorBucket: best.colorBucket,
+  };
+}
+
+function isLineDistinctFromBody(seg: LineSegment, profile?: DocumentStyleProfile): boolean {
+  if (!profile) return false;
+  const trimmed = seg.text.trim();
+  if (!trimmed || CAPTION_RE.test(trimmed)) return false;
+  if (seg.boldRatio >= 0.60) return true;
+  if (profile.bodyColorBucket === 'dark' && seg.chromaticRatio >= 0.60) return true;
+  if (seg.fontHeight >= profile.bodyFontSize * 1.08) return true;
+  if (
+    profile.bodyFontName &&
+    seg.dominantFontName &&
+    seg.dominantFontName !== profile.bodyFontName &&
+    seg.fontHeight >= profile.bodyFontSize * 0.94 &&
+    trimmed.length <= 125 &&
+    !/[.?!。！？]$/.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function buildSegment(spans: ViewportSpan[]): LineSegment {
   const ordered = [...spans].sort((a, b) => a.left - b.left);
   const maxSpanFont = Math.max(...ordered.map((s) => s.fontHeight));
@@ -211,6 +312,11 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
   let italicWeight = 0;
   let mathWeight = 0;
   let monoWeight = 0;
+  let chromaticWeight = 0;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  const fontCounts = new Map<string, number>();
 
   for (const s of ordered) {
     const compact = s.str.replace(/\s+/g, '');
@@ -220,9 +326,32 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     if (s.isItalic) italicWeight += w;
     if (s.isMathFont) mathWeight += w;
     if (s.isMonoFont) monoWeight += w;
+    if (s.fontName) {
+      fontCounts.set(s.fontName, (fontCounts.get(s.fontName) ?? 0) + w);
+    }
+    if (s.fillRgb && spanColorBucket(s.fillRgb) !== 'dark') {
+      chromaticWeight += w;
+      rSum += s.fillRgb[0] * w;
+      gSum += s.fillRgb[1] * w;
+      bSum += s.fillRgb[2] * w;
+    }
+  }
+
+  let dominantFontName = '';
+  let bestFontW = -1;
+  for (const [fn, fw] of fontCounts.entries()) {
+    if (fw > bestFontW) {
+      bestFontW = fw;
+      dominantFontName = fn;
+    }
   }
 
   const denom = Math.max(1, totalWeight);
+  const chromaticRatio = chromaticWeight / denom;
+  const inkHex = chromaticWeight > 0 && chromaticRatio >= 0.6
+    ? rgbToHex([rSum / chromaticWeight, gSum / chromaticWeight, bSum / chromaticWeight])
+    : undefined;
+
   return {
     left,
     right,
@@ -234,6 +363,9 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     italicRatio: italicWeight / denom,
     mathRatio: mathWeight / denom,
     monoRatio: monoWeight / denom,
+    chromaticRatio,
+    dominantFontName,
+    ...(inkHex ? { inkHex } : {}),
     spans: ordered,
   };
 }
@@ -750,6 +882,130 @@ function computeLineHeightRatio(lines: LineSegment[], fontHeight: number): numbe
   return Math.round(Math.min(2.5, Math.max(1.0, ratio)) * 100) / 100;
 }
 
+function segmentSpansBandFirst(
+  spans: ViewportSpan[],
+  pageW: number,
+  pageH: number,
+  fallbackGutterX: number | null,
+  spanningVisualRects: NormalizedRect[],
+): LayoutRegion[] {
+  const safeW = Math.max(1, pageW);
+  const safeH = Math.max(1, pageH);
+  const filtered = spans.filter((s) => {
+    if (s.isArtifact) return false;
+    if (!s.str.trim()) return false;
+    if (typeof s.rotationDeg === 'number' && Math.abs(s.rotationDeg) > 45) return false;
+    return true;
+  });
+  if (!filtered.length) return [];
+
+  // Build horizontal segments safely (guarded local-channel gutter checks prevent mid-line slicing)
+  const segments = buildLineSegments(filtered, fallbackGutterX);
+  if (!segments.length) return [];
+  const medianFont = computeMedian(segments.map((s) => s.fontHeight), 10);
+
+  // Detect candidate gutter X on this page first, then fall back to doc-level gutter
+  const candidateGutter = detectColumnGutter(filtered, safeW, safeH) ?? fallbackGutterX;
+  if (candidateGutter === null) {
+    return segmentRegionXYCut(segments, safeW, safeH, medianFont, spanningVisualRects);
+  }
+
+  // Group segments into vertical rows (by vertical center overlap)
+  const sortedSegs = [...segments].sort((a, b) => a.top - b.top || a.left - b.left);
+  const rows: LineSegment[][] = [];
+  for (const seg of sortedSegs) {
+    const cy = (seg.top + seg.bottom) / 2;
+    const last = rows[rows.length - 1];
+    if (last) {
+      const refTop = Math.min(...last.map((s) => s.top));
+      const refBottom = Math.max(...last.map((s) => s.bottom));
+      const refCy = (refTop + refBottom) / 2;
+      const maxF = Math.max(medianFont, seg.fontHeight);
+      if (Math.abs(cy - refCy) <= maxF * 0.65) {
+        last.push(seg);
+        continue;
+      }
+    }
+    rows.push([seg]);
+  }
+
+  // Classify each row as crossing candidate gutter (full-width) vs open (multi-col candidate)
+  const rowMeta = rows.map((rowSegs) => {
+    const crossesGutter = rowSegs.some((s) => s.left < candidateGutter - 2 && s.right > candidateGutter + 2);
+    const hasLeft = rowSegs.some((s) => s.right <= candidateGutter + 2);
+    const hasRight = rowSegs.some((s) => s.left >= candidateGutter - 2);
+    return { rowSegs, crossesGutter, bothSides: !crossesGutter && hasLeft && hasRight };
+  });
+
+  // Classify rows into true multi-column runs (>= 2 rows with spans on both sides of gutter)
+  // vs full-width bands (keeping short trailing lines like "WM = white matter." attached above!).
+  const rawBands: { isMultiCol: boolean; segments: LineSegment[] }[] = [];
+  let i = 0;
+  while (i < rowMeta.length) {
+    if (rowMeta[i].crossesGutter) {
+      const segs: LineSegment[] = [];
+      while (i < rowMeta.length && rowMeta[i].crossesGutter) {
+        segs.push(...rowMeta[i].rowSegs);
+        i++;
+      }
+      rawBands.push({ isMultiCol: false, segments: segs });
+      continue;
+    }
+
+    let j = i;
+    let bothCount = 0;
+    while (j < rowMeta.length && !rowMeta[j].crossesGutter) {
+      if (rowMeta[j].bothSides) bothCount++;
+      j++;
+    }
+    // Trim leading non-bothSides rows (e.g. a short trailing line of the preceding full-width paragraph)
+    // so they remain in the preceding full-width band instead of getting split into the multi-col band.
+    let multiStart = i;
+    if (bothCount >= 2) {
+      while (multiStart < j && !rowMeta[multiStart].bothSides) multiStart++;
+      if (multiStart > i) {
+        const prefixSegs: LineSegment[] = [];
+        for (let k = i; k < multiStart; k++) prefixSegs.push(...rowMeta[k].rowSegs);
+        rawBands.push({ isMultiCol: false, segments: prefixSegs });
+      }
+      const multiSegs: LineSegment[] = [];
+      for (let k = multiStart; k < j; k++) multiSegs.push(...rowMeta[k].rowSegs);
+      rawBands.push({ isMultiCol: true, segments: multiSegs });
+    } else {
+      const segs: LineSegment[] = [];
+      for (let k = i; k < j; k++) segs.push(...rowMeta[k].rowSegs);
+      rawBands.push({ isMultiCol: false, segments: segs });
+    }
+    i = j;
+  }
+
+  // Merge consecutive full-width bands so short trailing lines cluster with lines above
+  const bands: { isMultiCol: boolean; segments: LineSegment[] }[] = [];
+  for (const b of rawBands) {
+    const prev = bands[bands.length - 1];
+    if (prev && !prev.isMultiCol && !b.isMultiCol) {
+      prev.segments.push(...b.segments);
+    } else {
+      bands.push({ isMultiCol: b.isMultiCol, segments: [...b.segments] });
+    }
+  }
+
+  const regions: LayoutRegion[] = [];
+  for (const band of bands) {
+    if (!band.segments.length) continue;
+    if (band.isMultiCol) {
+      regions.push(...segmentRegionXYCut(band.segments, safeW, safeH, medianFont, spanningVisualRects));
+    } else {
+      const left = Math.min(...band.segments.map((s) => s.left));
+      const right = Math.max(...band.segments.map((s) => s.right));
+      const top = Math.min(...band.segments.map((s) => s.top));
+      const bottom = Math.max(...band.segments.map((s) => s.bottom));
+      regions.push({ segments: band.segments, left, right, top, bottom });
+    }
+  }
+  return regions;
+}
+
 function clusterRegionIntoBlocks(
   region: LayoutRegion,
   pageW: number,
@@ -757,6 +1013,7 @@ function clusterRegionIntoBlocks(
   pageNumber: number,
   startIndex: number,
   keepShortLabels: boolean,
+  styleProfile?: DocumentStyleProfile,
 ): PageTextBlock[] {
   const safeW = Math.max(1, pageW);
   const safeH = Math.max(1, pageH);
@@ -779,7 +1036,8 @@ function clusterRegionIntoBlocks(
 
   for (const seg of sorted) {
     const segTrim = seg.text.trim();
-    const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW);
+    const segDistinctStyle = isLineDistinctFromBody(seg, styleProfile);
+    const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW) || (segDistinctStyle && segTrim.length <= 115 && !/[.?!。！？]$/.test(segTrim));
     const segIsCaptionStart = CAPTION_RE.test(segTrim);
     const segIsBulletStart = BULLET_START_RE.test(segTrim);
     const segWidth = Math.max(1, seg.right - seg.left);
@@ -789,7 +1047,8 @@ function clusterRegionIntoBlocks(
       if (segIsCaptionStart || segIsBulletStart) break;
       const cluster = clusters[i];
       const firstLine = cluster.lines[0];
-      const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW);
+      const firstDistinctStyle = isLineDistinctFromBody(firstLine, styleProfile);
+      const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW) || (firstDistinctStyle && firstLine.text.trim().length <= 115 && !/[.?!。！？]$/.test(firstLine.text.trim()));
       const clusterIsCaption = CAPTION_RE.test(firstLine.text.trim());
       const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
       const verticalGap = seg.top - cluster.bottom;
@@ -929,6 +1188,18 @@ function clusterRegionIntoBlocks(
     const lineHeightRatio = computeLineHeightRatio(cluster.lines, cluster.fontHeight);
     const alignment = computeLineAlignment(cluster.lines, region.left, region.right);
 
+    const lineRects: NormalizedRect[] = cluster.lines.map((line) => {
+      const lpX = Math.max(0.003, (line.fontHeight / safeW) * 0.18);
+      const lpY = Math.max(0.0018, (line.fontHeight / safeH) * 0.14);
+      const lx = Math.max(0, line.left / safeW - lpX);
+      const ly = Math.max(0, line.top / safeH - lpY);
+      const lw = Math.min(1 - lx, (line.right - line.left) / safeW + lpX * 2);
+      const lh = Math.min(1 - ly, (line.bottom - line.top) / safeH + lpY * 2);
+      return { x: lx, y: ly, w: Math.max(0.002, lw), h: Math.max(0.002, lh) };
+    });
+    const sourceLines = cluster.lines.map((l) => l.text);
+    const inkHex = cluster.lines.find((l) => l.inkHex)?.inkHex;
+
     const idx = startIndex + blocks.length;
     blocks.push({
       id: `p${pageNumber}-b${idx}`,
@@ -936,12 +1207,16 @@ function clusterRegionIntoBlocks(
       index: idx,
       text: joined,
       rect: { x, y, w, h },
+      lineRects,
+      sourceLines,
       fontSize: cluster.fontHeight / safeH,
       fontWeight: avgBold >= 0.6 ? 'bold' : 'normal',
       fontStyle: avgItalic >= 0.6 ? 'italic' : 'normal',
       alignment,
       ...(lineHeightRatio !== undefined ? { lineHeightRatio } : {}),
       ...(cluster.columnIndex !== undefined ? { columnIndex: cluster.columnIndex } : {}),
+      ...(inkHex ? { inkHex } : {}),
+      layoutSource: 'geometric',
     });
   }
 
@@ -1146,12 +1421,12 @@ export function clusterViewportSpansToBlocks(
 
   const segments = buildLineSegments(spans, fallbackGutterX);
   if (!segments.length) return [];
-  const medianFont = computeMedian(segments.map((s) => s.fontHeight), 10);
-  const regions = segmentRegionXYCut(segments, safeW, safeH, medianFont, []);
+  const regions = segmentSpansBandFirst(spans, safeW, safeH, fallbackGutterX, []);
+  const styleProfile = buildDocumentStyleProfile([{ spans }]);
 
   const blocks: PageTextBlock[] = [];
   for (const region of regions) {
-    const regionBlocks = clusterRegionIntoBlocks(region, safeW, safeH, pageNumber, blocks.length, false);
+    const regionBlocks = clusterRegionIntoBlocks(region, safeW, safeH, pageNumber, blocks.length, false, styleProfile);
     blocks.push(...regionBlocks);
   }
   preventConsecutiveVerticalOverlap(blocks);
@@ -1161,8 +1436,11 @@ export function clusterViewportSpansToBlocks(
 export function buildDocumentLayout(rawPages: RawPageExtract[], outline: OutlineNode[]): PageTextData[] {
   if (!rawPages.length) return [];
 
-  // Phase 1: Per-page line building, recursive XY-Cut, and style-aware paragraph clustering
-  const pageDrafts: { raw: RawPageExtract; blocks: PageTextBlock[] }[] = [];
+  // Phase 0: Document-wide typographic style profile (font family, size, color)
+  const styleProfile = buildDocumentStyleProfile(rawPages);
+
+  // Phase 1: Layer 1 Native StructTree priority, with Layer 2 Band-First fallback + orphan recovery
+  const pageDrafts: { raw: RawPageExtract; blocks: PageTextBlock[]; hasStructTree: boolean }[] = [];
   const gutterRatios: number[] = [];
   for (const raw of rawPages) {
     const g = detectColumnGutter(raw.spans, Math.max(1, raw.width), Math.max(1, raw.height));
@@ -1177,8 +1455,6 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
     const safeW = Math.max(1, raw.width);
     const safeH = Math.max(1, raw.height);
     const fallbackGutterX = docGutterRatio && docGutterRatio > 0 ? docGutterRatio * safeW : null;
-    const segments = buildLineSegments(raw.spans, fallbackGutterX);
-    const medianFont = computeMedian(segments.map((s) => s.fontHeight), 10);
 
     // Exclude wide spanning images / shaded boxes when finding column cuts
     const spanningVisualRects = [
@@ -1186,13 +1462,41 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       ...raw.primitives.shadedBoxes,
     ].filter((r) => r.w >= 0.55);
 
-    const regions = segmentRegionXYCut(segments, safeW, safeH, medianFont, spanningVisualRects);
+    const structResult = extractBlocksFromStructTree(raw);
+    if (structResult) {
+      const merged = [...structResult.blocks];
+      if (structResult.orphanSpans.length > 0) {
+        const orphanRegions = segmentSpansBandFirst(
+          structResult.orphanSpans,
+          safeW,
+          safeH,
+          fallbackGutterX,
+          spanningVisualRects,
+        );
+        const orphanBlocks: PageTextBlock[] = [];
+        for (const region of orphanRegions) {
+          orphanBlocks.push(...clusterRegionIntoBlocks(region, safeW, safeH, raw.pageNumber, merged.length + orphanBlocks.length, true, styleProfile));
+        }
+        for (const ob of orphanBlocks) {
+          const overlapsExisting = merged.some((mb) => {
+            const { ratio, centerInside } = rectIntersectionRatioOfBlock(ob.rect, mb.rect);
+            return ratio >= 0.45 || centerInside;
+          });
+          if (!overlapsExisting) merged.push(ob);
+        }
+      }
+      preventConsecutiveVerticalOverlap(merged);
+      pageDrafts.push({ raw, blocks: merged, hasStructTree: true });
+      continue;
+    }
+
+    const regions = segmentSpansBandFirst(raw.spans, safeW, safeH, fallbackGutterX, spanningVisualRects);
     const blocks: PageTextBlock[] = [];
     for (const region of regions) {
-      blocks.push(...clusterRegionIntoBlocks(region, safeW, safeH, raw.pageNumber, blocks.length, true));
+      blocks.push(...clusterRegionIntoBlocks(region, safeW, safeH, raw.pageNumber, blocks.length, true, styleProfile));
     }
     preventConsecutiveVerticalOverlap(blocks);
-    pageDrafts.push({ raw, blocks });
+    pageDrafts.push({ raw, blocks, hasStructTree: false });
   }
 
   // Phase 2A: Document-wide body font median
@@ -1332,6 +1636,17 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         FOOTNOTE_START_RE.test(trimmed) &&
         trimmed.length >= 10;
 
+      const preserveStructRole =
+        block.layoutSource === 'struct-tree' &&
+        (block.role === 'title' ||
+          block.role === 'heading1' ||
+          block.role === 'heading2' ||
+          block.role === 'heading3' ||
+          block.role === 'caption' ||
+          block.role === 'table_cell' ||
+          block.role === 'formula' ||
+          block.role === 'reference');
+
       if (isPage1TitleCandidate) {
         role = 'title';
         seenTitle = true;
@@ -1358,6 +1673,10 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         role = 'author';
       } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 750) {
         role = 'header_footer';
+      } else if (preserveStructRole && block.role) {
+        role = block.role;
+        if (role === 'title') seenTitle = true;
+        if (role === 'heading1' || role === 'heading2' || role === 'heading3') seenFirstSection = true;
       } else if (maskedByVisual) {
         role = maskedByVisual;
       } else if (isCaption) {
@@ -1391,7 +1710,8 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         role = 'author';
       } else if (
         (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
-        (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
+        (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
+        (Boolean(block.inkHex) && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
       ) {
         role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
         seenFirstSection = true;
@@ -1440,6 +1760,12 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         const x2 = Math.max(prev.rect.x + prev.rect.w, block.rect.x + block.rect.w);
         const y2 = Math.max(prev.rect.y + prev.rect.h, block.rect.y + block.rect.h);
         prev.rect = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+        if (prev.lineRects && block.lineRects) {
+          prev.lineRects = [...prev.lineRects, ...block.lineRects];
+        }
+        if (prev.sourceLines && block.sourceLines) {
+          prev.sourceLines = [...prev.sourceLines, ...block.sourceLines];
+        }
         continue;
       }
       mergedBlocks.push(block);
@@ -1460,6 +1786,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       blocks: reindexed,
       visuals,
       blocksVersion: BLOCKS_VERSION,
+      hasStructTree: draft.hasStructTree,
     });
   }
 

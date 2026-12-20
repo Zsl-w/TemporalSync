@@ -1,6 +1,8 @@
 import { ReaderUnauthorizedError, setReaderUnlockHint } from '../lib/readerAuth';
 import type {
   GlossaryTerm,
+  LayoutAuditBlockInput,
+  LayoutAuditResult,
   MindMapNode,
   PaperGlossary,
   ReaderAiMode,
@@ -101,6 +103,8 @@ async function callReaderAi<T>(
     items?: TranslateParagraphItem[];
     domain?: string;
     glossary?: GlossaryTerm[];
+    auditBlocks?: LayoutAuditBlockInput[];
+    pageNumber?: number;
     history?: ReaderChatTurn[];
   },
   signal?: AbortSignal,
@@ -228,4 +232,22 @@ export async function requestPaperChat(
     history,
   });
   return res.answer;
+}
+
+export async function requestPageLayoutAudit(
+  paperTitle: string,
+  pageNumber: number,
+  auditBlocks: LayoutAuditBlockInput[],
+  signal?: AbortSignal,
+): Promise<LayoutAuditResult> {
+  const res = await callReaderAi<{ audit?: LayoutAuditResult }>(
+    {
+      mode: 'layout_audit',
+      paperTitle,
+      pageNumber,
+      auditBlocks,
+    },
+    signal,
+  );
+  return res.audit ?? { merges: [], splits: [], roles: {}, order: [] };
 }

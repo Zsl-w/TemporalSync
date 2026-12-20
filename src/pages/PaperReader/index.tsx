@@ -30,8 +30,13 @@ import {
   type ResilientTranslationTask,
 } from '../../lib/translationQueue';
 import {
+  applyLayoutAuditResult,
+  buildLayoutAuditPayload,
+} from '../../lib/layoutAudit';
+import {
   fetchRemotePdf,
   requestKeyedParagraphTranslationsDetailed,
+  requestPageLayoutAudit,
   requestPaperChat,
   requestPaperGlossary,
   requestPaperGuide,
@@ -986,19 +991,66 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   }, [activePaper, pagesText, persistArtifacts, updateTranslationsMap]);
 
+  const ensurePagesLayoutAudited = useCallback(async (targetPages: number[]): Promise<PageTextData[]> => {
+    const paper = activePaper;
+    if (!paper) return pagesText;
+    const toAudit = targetPages
+      .map((p) => pagesText.find((pg) => pg.pageNumber === p))
+      .filter((pg): pg is PageTextData =>
+        Boolean(pg && !pg.hasStructTree && !pg.aiAudited && (pg.blocks?.length ?? 0) >= 2),
+      );
+    if (!toAudit.length) return pagesText;
+
+    const updatedByPage = new Map<number, PageTextData>();
+    const queue = [...toAudit];
+    const workerCount = Math.min(3, queue.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+          const pg = queue.shift();
+          if (!pg) break;
+          if (activePaperIdRef.current !== paper.id) return;
+          try {
+            const payload = buildLayoutAuditPayload(pg);
+            if (payload.length < 2) continue;
+            const audit = await requestPageLayoutAudit(paper.title, pg.pageNumber, payload);
+            if (activePaperIdRef.current !== paper.id) return;
+            updatedByPage.set(pg.pageNumber, applyLayoutAuditResult(pg, audit));
+          } catch {
+            // Gracefully fall back to Layer 2 geometric layout on audit failure.
+          }
+        }
+      }),
+    );
+
+    if (!updatedByPage.size || activePaperIdRef.current !== paper.id) return pagesText;
+    const nextPages = pagesText.map((pg) => updatedByPage.get(pg.pageNumber) ?? pg);
+    setPagesText(nextPages);
+    try {
+      await savePaper({ ...paper, extractedPages: nextPages });
+    } catch {
+      // Ignore transient IndexedDB write failures.
+    }
+    return nextPages;
+  }, [activePaper, pagesText]);
+
   const runTranslationTasks = useCallback(async (
     targetPages: number[],
     trackFullProgress: boolean,
     forceRetranslate = false,
   ) => {
     if (!activePaper || !artifactsRef.current) return;
+    const effectivePages = await ensurePagesLayoutAudited(targetPages);
+    if (!activePaper || !artifactsRef.current) return;
+    const effectiveContext = buildBlocksContextMap(effectivePages);
+
     const tasks: ResilientTranslationTask[] = [];
     const blockLookup = new Map<string, PageTextBlock>();
     const pageBlockMap = new Map<number, PageTextBlock[]>();
     const currentEntries = translationsByBlockIdRef.current;
 
     for (const p of targetPages) {
-      const blocks = getTranslatableBlocksForPage(pagesText, outline, p);
+      const blocks = getTranslatableBlocksForPage(effectivePages, outline, p);
       if (!blocks.length) continue;
       pageBlockMap.set(p, blocks);
       for (const b of blocks) blockLookup.set(b.id, b);
@@ -1010,7 +1062,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
           return !(entry?.status === 'done' && entry.translation.trim());
         });
 
-      for (const batch of buildBlockBatches(pendingBlocks, 5, 3_200, allBlocksContext)) {
+      for (const batch of buildBlockBatches(pendingBlocks, 5, 3_200, effectiveContext)) {
         tasks.push({ pageNumber: p, items: batch });
       }
     }
@@ -1025,7 +1077,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       targetPages,
       pageBlockMap,
     });
-  }, [activePaper, pagesText, outline, allBlocksContext, runBlockTranslationQueue]);
+  }, [activePaper, outline, ensurePagesLayoutAudited, runBlockTranslationQueue]);
 
   const handleTranslateBilingualPage = useCallback(async (pageNumber: number) => {
     if (!activePaper || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
