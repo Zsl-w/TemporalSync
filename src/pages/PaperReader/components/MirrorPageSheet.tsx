@@ -1,0 +1,864 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUpRight,
+  Languages,
+  Loader2,
+  RotateCcw,
+  Undo2,
+  X,
+} from 'lucide-react';
+import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
+import { sampleRectBackground, type SampledColors } from '../../../lib/canvasColorSampler';
+import type {
+  BlockRole,
+  BlockTranslationEntry,
+  PageTextBlock,
+  PageTextData,
+} from '../types';
+
+export const UNIFORM_ZH_FONT =
+  '"PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
+
+const DEFAULT_SAMPLE: SampledColors = {
+  bgColor: '#ffffff',
+  textColor: '#0f172a',
+  isDark: false,
+};
+
+const MIN_ADAPTIVE_SCALE = 0.72;
+const MAX_ADAPTIVE_SCALE = 1.0;
+const MIN_LINE_HEIGHT = 1.16;
+const MAX_LINE_HEIGHT = 1.32;
+
+const BOLD_ROLES = new Set<BlockRole>([
+  'title',
+  'heading',
+  'heading1',
+  'heading2',
+  'heading3',
+  'appendix_heading',
+]);
+
+function roleFontMultiplier(role: PageTextBlock['role']): number {
+  switch (role) {
+    case 'title':
+      return 1.4;
+    case 'heading1':
+    case 'heading':
+    case 'appendix_heading':
+      return 1.2;
+    case 'heading2':
+      return 1.12;
+    case 'heading3':
+      return 1.06;
+    case 'caption':
+    case 'footnote':
+    case 'glossary':
+      return 0.88;
+    case 'abstract':
+    case 'body':
+    default:
+      return 1.0;
+  }
+}
+
+function lineHeightForScale(scale: number): number {
+  const ratio = (scale - MIN_ADAPTIVE_SCALE) / (MAX_ADAPTIVE_SCALE - MIN_ADAPTIVE_SCALE);
+  const clamped = Math.min(1, Math.max(0, ratio));
+  return Number((MIN_LINE_HEIGHT + clamped * (MAX_LINE_HEIGHT - MIN_LINE_HEIGHT)).toFixed(3));
+}
+
+function protectReasonLabel(reason: PageTextBlock['protectReason']): string {
+  switch (reason) {
+    case 'formula':
+      return '公式已保护';
+    case 'table':
+      return '表格已保护';
+    case 'figure_label':
+      return '图注标签';
+    case 'author':
+      return '作者信息';
+    case 'reference':
+      return '参考文献';
+    case 'metadata':
+      return '元数据';
+    default:
+      return '原样保留';
+  }
+}
+
+function alignmentClass(alignment: PageTextBlock['alignment'], role: BlockRole): string {
+  if (alignment === 'center') return 'text-center';
+  if (alignment === 'right') return 'text-right';
+  if (alignment === 'justify') return 'text-justify';
+  if (alignment === 'left') return 'text-left';
+  return role === 'body' || role === 'abstract' ? 'text-justify' : 'text-left';
+}
+
+export interface MirrorCanvasProps {
+  pdfDoc: PdfDocumentProxy;
+  pageNumber: number;
+  shouldRender: boolean;
+  onDimensions?: (dims: { width: number; height: number }) => void;
+  onCanvasReady?: (canvas: HTMLCanvasElement) => void;
+}
+
+export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
+  pdfDoc,
+  pageNumber,
+  shouldRender,
+  onDimensions,
+  onCanvasReady,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (!shouldRender) return;
+    let cancelled = false;
+    let renderTask: ReturnType<Awaited<ReturnType<PdfDocumentProxy['getPage']>>['render']> | null = null;
+
+    (async () => {
+      const page = await pdfDoc.getPage(pageNumber);
+      if (cancelled || !canvasRef.current) return;
+      const base = page.getViewport({ scale: 1 });
+      onDimensions?.({ width: base.width, height: base.height });
+
+      const targetScale = Math.min(2.2, Math.max(1.5, 1100 / base.width));
+      const viewport = page.getViewport({ scale: targetScale });
+      const canvas = canvasRef.current;
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      renderTask = page.render({ canvasContext: ctx, canvas, viewport });
+      await renderTask.promise;
+      if (!cancelled && canvasRef.current) {
+        onCanvasReady?.(canvasRef.current);
+      }
+    })().catch(() => {
+      // Ignore canceled renders on rapid scrolling or unmount.
+    });
+
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+    };
+  }, [pdfDoc, pageNumber, shouldRender, onDimensions, onCanvasReady]);
+
+  return <canvas ref={canvasRef} className="block h-full w-full" />;
+};
+
+interface AdaptiveTextOverlayProps {
+  block: PageTextBlock;
+  text: string;
+  baseFontSizePx: number;
+  originalHeightPx: number;
+  availableHeightPx: number;
+  sheetWidth: number;
+  sampled: SampledColors;
+  isManualOverride: boolean;
+  isHighlighted: boolean;
+  onHoverBlock: (id: string | null) => void;
+  onSelectBlock: (block: PageTextBlock) => void;
+  onRestoreProtectedBlock?: (block: PageTextBlock) => void;
+}
+
+const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
+  block,
+  text,
+  baseFontSizePx,
+  originalHeightPx,
+  availableHeightPx,
+  sheetWidth,
+  sampled,
+  isManualOverride,
+  isHighlighted,
+  onHoverBlock,
+  onSelectBlock,
+  onRestoreProtectedBlock,
+}) => {
+  const role = block.role ?? 'body';
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [fitState, setFitState] = useState<{ scale: number; overflowing: boolean }>({
+    scale: 1,
+    overflowing: false,
+  });
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [hoveredSelf, setHoveredSelf] = useState(false);
+
+  const isBold = block.fontWeight ? block.fontWeight === 'bold' : BOLD_ROLES.has(role);
+  const isItalic = block.fontStyle === 'italic';
+  const isBodyLike = role === 'body' || role === 'abstract';
+
+  // Binary search scale in [0.72, 1.0] synchronously before paint so zero clipping/flash.
+  useLayoutEffect(() => {
+    const el = boxRef.current;
+    if (!el || availableHeightPx <= 0 || baseFontSizePx <= 0) return;
+
+    const testScale = (s: number): boolean => {
+      el.style.fontSize = `${(baseFontSizePx * s).toFixed(2)}px`;
+      el.style.lineHeight = String(lineHeightForScale(s));
+      return el.scrollHeight <= el.clientHeight + 1;
+    };
+
+    let bestScale = MIN_ADAPTIVE_SCALE;
+    let isOverflowing = false;
+
+    if (testScale(MAX_ADAPTIVE_SCALE)) {
+      bestScale = MAX_ADAPTIVE_SCALE;
+    } else if (!testScale(MIN_ADAPTIVE_SCALE)) {
+      bestScale = MIN_ADAPTIVE_SCALE;
+      isOverflowing = true;
+    } else {
+      let low = MIN_ADAPTIVE_SCALE;
+      let high = MAX_ADAPTIVE_SCALE;
+      for (let i = 0; i < 8; i++) {
+        const mid = (low + high) / 2;
+        if (testScale(mid)) {
+          bestScale = mid;
+          low = mid;
+        } else {
+          high = mid;
+        }
+      }
+      // Apply settled scale immediately.
+      testScale(bestScale);
+    }
+
+    setFitState((prev) => {
+      if (Math.abs(prev.scale - bestScale) < 0.003 && prev.overflowing === isOverflowing) {
+        return prev;
+      }
+      return { scale: bestScale, overflowing: isOverflowing };
+    });
+  }, [text, baseFontSizePx, availableHeightPx, sheetWidth, block.rect.w, block.rect.h]);
+
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPopoverOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [popoverOpen]);
+
+  const showPopover = fitState.overflowing && (popoverOpen || hoveredSelf);
+  const openAbove = block.rect.y > 0.55;
+  const alignRight = block.rect.x + block.rect.w * 0.5 > 0.55;
+
+  const appliedFontSize = Number((baseFontSizePx * fitState.scale).toFixed(2));
+  const appliedLineHeight = lineHeightForScale(fitState.scale);
+
+  return (
+    <div
+      style={{
+        left: `${block.rect.x * 100}%`,
+        top: `${block.rect.y * 100}%`,
+        width: `${block.rect.w * 100}%`,
+      }}
+      className={['absolute', showPopover || isHighlighted ? 'z-20' : 'z-[2]'].join(' ')}
+      onMouseEnter={() => {
+        setHoveredSelf(true);
+        onHoverBlock(block.id);
+      }}
+      onMouseLeave={() => {
+        setHoveredSelf(false);
+        setPopoverOpen(false);
+        onHoverBlock(null);
+      }}
+    >
+      <div
+        ref={boxRef}
+        role="button"
+        tabIndex={0}
+        data-mirror-body={isBodyLike ? 'true' : undefined}
+        aria-label={`Translated paragraph ${block.index + 1} on page ${block.pageNumber}`}
+        onClick={() => onSelectBlock(block)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelectBlock(block);
+          }
+        }}
+        style={{
+          width: '100%',
+          minHeight: `${Math.max(10, Math.round(originalHeightPx))}px`,
+          height: 'auto',
+          maxHeight: `${Math.max(12, Math.round(availableHeightPx))}px`,
+          backgroundColor: sampled.bgColor,
+          color: sampled.textColor,
+          fontFamily: UNIFORM_ZH_FONT,
+          fontSize: `${appliedFontSize}px`,
+          lineHeight: appliedLineHeight,
+        }}
+        className={[
+          'relative w-full cursor-pointer overflow-hidden rounded-[2px] px-[3px] py-[1px] transition-shadow',
+          alignmentClass(block.alignment, role),
+          isBold ? 'font-semibold' : 'font-normal',
+          isItalic ? 'italic' : '',
+          isHighlighted
+            ? 'ring-2 ring-[var(--ts-accent)]'
+            : 'hover:ring-1 hover:ring-[var(--ts-accent)]/70',
+        ].join(' ')}
+      >
+        {text}
+
+        {isManualOverride && (
+          <span
+            className={[
+              'pointer-events-auto absolute right-0.5 top-0.5 inline-flex items-center gap-0.5 rounded px-1 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm',
+              sampled.isDark
+                ? 'bg-slate-900/80 text-sky-200 ring-1 ring-sky-400/35'
+                : 'bg-white/90 text-[var(--ts-accent)] ring-1 ring-[var(--ts-accent)]/25',
+            ].join(' ')}
+          >
+            <span>已译</span>
+            {onRestoreProtectedBlock && (hoveredSelf || isHighlighted) && (
+              <button
+                type="button"
+                title="还原原文"
+                aria-label="Restore original protected block"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRestoreProtectedBlock(block);
+                }}
+                className="ml-0.5 inline-flex items-center rounded p-px hover:bg-[var(--ts-accent)]/15"
+              >
+                <Undo2 size={9} />
+              </button>
+            )}
+          </span>
+        )}
+
+        {fitState.overflowing && (
+          <button
+            type="button"
+            aria-label="Expand full translation"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPopoverOpen((cur) => !cur);
+            }}
+            className={[
+              'absolute bottom-0.5 right-0.5 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
+              sampled.isDark
+                ? 'bg-slate-900/90 text-slate-100 ring-1 ring-white/25 hover:bg-slate-800'
+                : 'bg-white/95 text-slate-700 ring-1 ring-slate-900/15 hover:text-[var(--ts-accent)]',
+            ].join(' ')}
+          >
+            <span>⋯ 展开</span>
+          </button>
+        )}
+      </div>
+
+      {/* Floating full-text popover card for blocks that still overflow at 0.72x */}
+      {showPopover && (
+        <div
+          role="dialog"
+          aria-label="Full translation preview"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            backgroundColor: sampled.isDark ? 'rgba(15, 23, 42, 0.96)' : 'rgba(255, 255, 255, 0.98)',
+            color: sampled.textColor,
+            fontFamily: UNIFORM_ZH_FONT,
+            fontSize: `${Math.max(12, baseFontSizePx)}px`,
+            lineHeight: 1.5,
+            width: `min(${Math.max(260, Math.round(sheetWidth * 0.56))}px, ${Math.max(220, Math.round(sheetWidth - 20))}px)`,
+          }}
+          className={[
+            'absolute z-30 max-h-[300px] overflow-y-auto rounded-xl border border-ts-hairline/80 p-3 text-left font-normal shadow-xl backdrop-blur-md',
+            openAbove ? 'bottom-full mb-1.5' : 'top-full mt-1.5',
+            alignRight ? 'right-0' : 'left-0',
+          ].join(' ')}
+        >
+          <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-ts-hairline/50 pb-1 font-mono text-[10px] text-ts-muted">
+            <span>p.{block.pageNumber} ¶{block.index + 1} · 完整译文</span>
+            {popoverOpen && (
+              <button
+                type="button"
+                aria-label="Close preview"
+                onClick={() => setPopoverOpen(false)}
+                className="rounded p-0.5 hover:bg-ts-surface-elevated hover:text-ts-ink"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+          <p className="whitespace-pre-wrap break-words">{text}</p>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export interface MirrorPageSheetProps {
+  pdfDoc: PdfDocumentProxy;
+  pageNumber: number;
+  pageData?: PageTextData;
+  docMedianBodyFont: number;
+  translationsByBlockId: Record<string, BlockTranslationEntry>;
+  isTranslatingPage: boolean;
+  refStart?: { pageNumber: number; blockIndex: number } | null;
+  hoveredId: string | null;
+  activeBlockId: string | null;
+  onHoverBlock: (id: string | null) => void;
+  onSelectBlock: (block: PageTextBlock) => void;
+  onTranslatePage: (pageNumber: number) => void;
+  onRetryBlock?: (block: PageTextBlock) => void;
+  onTranslateProtectedBlock?: (block: PageTextBlock) => void;
+  onRestoreProtectedBlock?: (block: PageTextBlock) => void;
+  onJumpToPdfPage: (pageNumber: number) => void;
+  registerPageRef: (page: number, el: HTMLDivElement | null) => void;
+}
+
+export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
+  pdfDoc,
+  pageNumber,
+  pageData,
+  docMedianBodyFont,
+  translationsByBlockId,
+  isTranslatingPage,
+  refStart,
+  hoveredId,
+  activeBlockId,
+  onHoverBlock,
+  onSelectBlock,
+  onTranslatePage,
+  onRetryBlock,
+  onTranslateProtectedBlock,
+  onRestoreProtectedBlock,
+  onJumpToPdfPage,
+  registerPageRef,
+}) => {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const rightSheetRef = useRef<HTMLDivElement>(null);
+  const renderedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [shouldRender, setShouldRender] = useState(pageNumber <= 2);
+  const [pageRatio, setPageRatio] = useState<{ width: number; height: number }>({ width: 612, height: 792 });
+  const [sheetSize, setSheetSize] = useState<{ width: number; height: number }>({ width: 560, height: 720 });
+  const [sampledColors, setSampledColors] = useState<Record<string, SampledColors>>({});
+  const [canvasTick, setCanvasTick] = useState(0);
+
+  const blocks = useMemo<PageTextBlock[]>(() => pageData?.blocks ?? [], [pageData?.blocks]);
+  const visuals = useMemo(() => pageData?.visuals ?? [], [pageData?.visuals]);
+
+  useEffect(() => {
+    registerPageRef(pageNumber, rowRef.current);
+    return () => registerPageRef(pageNumber, null);
+  }, [pageNumber, registerPageRef]);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || shouldRender) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setShouldRender(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '600px 0px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [shouldRender]);
+
+  useEffect(() => {
+    const sheet = rightSheetRef.current;
+    if (!sheet) return;
+    const updateSize = () => {
+      if (sheet.clientWidth > 0 && sheet.clientHeight > 0) {
+        setSheetSize({ width: sheet.clientWidth, height: sheet.clientHeight });
+      }
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(sheet);
+    return () => ro.disconnect();
+  }, [pageRatio]);
+
+  const handleRightCanvasReady = useCallback((canvas: HTMLCanvasElement) => {
+    renderedCanvasRef.current = canvas;
+    setCanvasTick((n) => n + 1);
+  }, []);
+
+  // Sample outer-edge background color for every block once the right PDF canvas renders.
+  useEffect(() => {
+    const canvas = renderedCanvasRef.current;
+    if (!canvas || canvasTick === 0 || blocks.length === 0) return;
+
+    const nextColors: Record<string, SampledColors> = {};
+    for (const block of blocks) {
+      if (block.role === 'skip') continue;
+      nextColors[block.id] = sampleRectBackground(canvas, block.rect);
+    }
+    setSampledColors(nextColors);
+  }, [canvasTick, blocks]);
+
+  const isReferencesOnly = Boolean(
+    refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)),
+  );
+
+  const isBlockInRefStart = useCallback(
+    (block: PageTextBlock): boolean =>
+      Boolean(
+        refStart
+        && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && block.index >= refStart.blockIndex)),
+      ),
+    [pageNumber, refStart],
+  );
+
+  const isBlockProtected = useCallback(
+    (block: PageTextBlock, entry: BlockTranslationEntry | undefined): boolean => {
+      if (entry?.manualOverride) return false;
+      return block.translatable === false || isBlockInRefStart(block);
+    },
+    [isBlockInRefStart],
+  );
+
+  const visibleBlocks = useMemo(
+    () =>
+      blocks.filter((b) => {
+        if (b.role === 'skip') return false;
+        const entry = translationsByBlockId[b.id];
+        if (b.role === 'header_footer' && !entry?.manualOverride) return false;
+        return true;
+      }),
+    [blocks, translationsByBlockId],
+  );
+
+  const hasAnyTranslated = useMemo(
+    () => visibleBlocks.some((b) => Boolean(translationsByBlockId[b.id]?.translation?.trim())),
+    [visibleBlocks, translationsByBlockId],
+  );
+
+  const bodyPx = useMemo(
+    () => Number((sheetSize.height * docMedianBodyFont * 0.95).toFixed(2)),
+    [sheetSize.height, docMedianBodyFont],
+  );
+
+  // Exclusion-aware maxHeight: clamp downward expansion against both lower blocks AND visual anchors.
+  const availableHeightByBlock = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < blocks.length; i++) {
+      const cur = blocks[i];
+      let maxBottom = 0.97;
+
+      for (let j = 0; j < blocks.length; j++) {
+        if (i === j) continue;
+        const other = blocks[j];
+        if (other.role === 'skip') continue;
+        if (other.rect.y <= cur.rect.y + 0.002) continue;
+        const horizOverlap =
+          Math.min(cur.rect.x + cur.rect.w, other.rect.x + other.rect.w) - Math.max(cur.rect.x, other.rect.x);
+        if (horizOverlap > 0.015) {
+          maxBottom = Math.min(maxBottom, other.rect.y - 0.002);
+        }
+      }
+
+      for (const visual of visuals) {
+        if (visual.rect.y <= cur.rect.y + 0.002) continue;
+        const horizOverlap =
+          Math.min(cur.rect.x + cur.rect.w, visual.rect.x + visual.rect.w) - Math.max(cur.rect.x, visual.rect.x);
+        if (horizOverlap > 0.015) {
+          maxBottom = Math.min(maxBottom, visual.rect.y - 0.004);
+        }
+      }
+
+      map.set(cur.id, Math.max(cur.rect.h, maxBottom - cur.rect.y));
+    }
+    return map;
+  }, [blocks, visuals]);
+
+  const translatableCount = useMemo(
+    () => visibleBlocks.filter((b) => !isBlockProtected(b, translationsByBlockId[b.id])).length,
+    [visibleBlocks, isBlockProtected, translationsByBlockId],
+  );
+
+  return (
+    <section
+      ref={rowRef}
+      data-bilingual-page={pageNumber}
+      aria-label={`Bilingual page ${pageNumber}`}
+      className="mx-auto w-full space-y-2"
+    >
+      {/* Compact per-page header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-2 text-[11px] font-medium text-ts-muted">
+          <span className="font-mono font-semibold text-ts-ink">Page {pageNumber}</span>
+          <span>·</span>
+          <span className="font-mono text-[10px]">{translatableCount} translatable blocks</span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onJumpToPdfPage(pageNumber)}
+            className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] text-ts-muted hover:text-ts-ink"
+          >
+            <span>Single PDF</span>
+            <ArrowUpRight size={11} />
+          </button>
+          {isReferencesOnly ? (
+            <span className="inline-flex h-7 items-center rounded-full border border-ts-hairline/75 px-2.5 font-mono text-[10px] text-ts-muted">
+              References (skipped)
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={!pageData || translatableCount === 0 || isTranslatingPage}
+              onClick={() => onTranslatePage(pageNumber)}
+              className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-ts-ink disabled:opacity-50"
+            >
+              {isTranslatingPage ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <Languages size={11} className="text-[var(--ts-accent)]" />
+              )}
+              <span>{hasAnyTranslated ? `Re-translate p.${pageNumber}` : `Translate p.${pageNumber}`}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Side-by-side 1:1 layout-preserving sheets */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        {/* Left: Original PDF Sheet */}
+        <div
+          className="relative w-full overflow-hidden rounded-xl border border-ts-hairline/80 bg-white shadow-md"
+          style={{ aspectRatio: `${pageRatio.width} / ${pageRatio.height}` }}
+        >
+          <MirrorCanvas
+            pdfDoc={pdfDoc}
+            pageNumber={pageNumber}
+            shouldRender={shouldRender}
+            onDimensions={setPageRatio}
+          />
+          <div className="absolute inset-0 z-[2]">
+            {visibleBlocks.map((block) => {
+              const entry = translationsByBlockId[block.id];
+              const isProtected = isBlockProtected(block, entry);
+              const highlighted = hoveredId === block.id || activeBlockId === block.id;
+              return (
+                <button
+                  key={block.id}
+                  type="button"
+                  aria-label={`Original block ${block.index + 1} on page ${pageNumber}`}
+                  onMouseEnter={() => onHoverBlock(block.id)}
+                  onMouseLeave={() => onHoverBlock(null)}
+                  onClick={() => onSelectBlock(block)}
+                  style={{
+                    left: `${block.rect.x * 100}%`,
+                    top: `${block.rect.y * 100}%`,
+                    width: `${block.rect.w * 100}%`,
+                    height: `${block.rect.h * 100}%`,
+                  }}
+                  className={[
+                    'absolute rounded-[3px] transition-colors focus-visible:outline-none',
+                    highlighted
+                      ? isProtected
+                        ? 'bg-[var(--ts-accent-2)]/12 ring-1 ring-dashed ring-[var(--ts-accent-2)]'
+                        : 'bg-[var(--ts-accent)]/15 ring-2 ring-[var(--ts-accent)]'
+                      : 'hover:bg-[var(--ts-accent)]/10',
+                  ].join(' ')}
+                />
+              );
+            })}
+          </div>
+          <span className="pointer-events-none absolute bottom-2 left-2.5 z-[3] rounded-full bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white">
+            Original · p.{pageNumber}
+          </span>
+        </div>
+
+        {/* Right: 1:1 High-Fidelity Translated Mirror Sheet */}
+        <div
+          ref={rightSheetRef}
+          className="relative w-full rounded-xl border border-ts-hairline/80 bg-white shadow-md"
+          style={{ aspectRatio: `${pageRatio.width} / ${pageRatio.height}` }}
+        >
+          {/* Inner clipped PDF canvas preserves figures, tables, formulas, headers & rounded corners */}
+          <div className="h-full w-full overflow-hidden rounded-xl">
+            <MirrorCanvas
+              pdfDoc={pdfDoc}
+              pageNumber={pageNumber}
+              shouldRender={shouldRender}
+              onDimensions={setPageRatio}
+              onCanvasReady={handleRightCanvasReady}
+            />
+          </div>
+
+          <div className="absolute inset-0 z-[2]">
+            {visibleBlocks.map((block) => {
+              // STRICT blockId lookup — NO array index fallback
+              const entry = translationsByBlockId[block.id];
+              const isProtected = isBlockProtected(block, entry);
+              const isManualOverride = Boolean(entry?.manualOverride);
+              const zhText = entry?.translation?.trim() || '';
+              const highlighted = hoveredId === block.id || activeBlockId === block.id;
+              const isQueuedOrTranslating =
+                entry?.status === 'translating'
+                || entry?.status === 'queued'
+                || (!zhText && !isProtected && isTranslatingPage && entry?.status !== 'error');
+              const isError = entry?.status === 'error';
+
+              const sampled = sampledColors[block.id] ?? DEFAULT_SAMPLE;
+              const availableH = availableHeightByBlock.get(block.id) ?? block.rect.h;
+              const baseFontSizePx = Number((bodyPx * roleFontMultiplier(block.role)).toFixed(2));
+              const availableHeightPx = availableH * sheetSize.height;
+
+              if (zhText && !isQueuedOrTranslating && !isError) {
+                return (
+                  <AdaptiveTextOverlay
+                    key={block.id}
+                    block={block}
+                    text={zhText}
+                    baseFontSizePx={baseFontSizePx}
+                    originalHeightPx={block.rect.h * sheetSize.height}
+                    availableHeightPx={availableHeightPx}
+                    sheetWidth={sheetSize.width}
+                    sampled={sampled}
+                    isManualOverride={isManualOverride}
+                    isHighlighted={highlighted}
+                    onHoverBlock={onHoverBlock}
+                    onSelectBlock={onSelectBlock}
+                    onRestoreProtectedBlock={onRestoreProtectedBlock}
+                  />
+                );
+              }
+
+              if (isQueuedOrTranslating) {
+                return (
+                  <div
+                    key={block.id}
+                    aria-label={`Translating block ${block.index + 1} on page ${pageNumber}`}
+                    style={{
+                      left: `${block.rect.x * 100}%`,
+                      top: `${block.rect.y * 100}%`,
+                      width: `${block.rect.w * 100}%`,
+                      height: `${block.rect.h * 100}%`,
+                    }}
+                    className="pointer-events-none absolute z-[3] animate-pulse rounded-[3px] border border-[var(--ts-accent)]/20 bg-white/60 backdrop-blur-[1.5px]"
+                  />
+                );
+              }
+
+              if (isError) {
+                return (
+                  <div
+                    key={block.id}
+                    role="button"
+                    tabIndex={0}
+                    onMouseEnter={() => onHoverBlock(block.id)}
+                    onMouseLeave={() => onHoverBlock(null)}
+                    onClick={() => onSelectBlock(block)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectBlock(block);
+                      }
+                    }}
+                    style={{
+                      left: `${block.rect.x * 100}%`,
+                      top: `${block.rect.y * 100}%`,
+                      width: `${block.rect.w * 100}%`,
+                      minHeight: `${block.rect.h * 100}%`,
+                    }}
+                    className={[
+                      'absolute z-[4] flex cursor-pointer items-center justify-center rounded-[3px] border border-rose-500/55 bg-rose-50/85 px-1.5 py-0.5 backdrop-blur-[1px] transition-shadow',
+                      highlighted ? 'ring-2 ring-rose-500/60' : '',
+                    ].join(' ')}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRetryBlock?.(block);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full bg-white/95 px-2 py-0.5 font-sans text-[10px] font-medium text-rose-700 shadow-sm ring-1 ring-rose-300 hover:bg-rose-50"
+                    >
+                      <RotateCcw size={10} />
+                      <span>Retry</span>
+                    </button>
+                  </div>
+                );
+              }
+
+              if (isProtected) {
+                const reasonText = protectReasonLabel(block.protectReason ?? (isBlockInRefStart(block) ? 'reference' : undefined));
+                return (
+                  <button
+                    key={block.id}
+                    type="button"
+                    aria-label={`Protected block ${block.index + 1} (${reasonText}). Click to translate.`}
+                    onMouseEnter={() => onHoverBlock(block.id)}
+                    onMouseLeave={() => onHoverBlock(null)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onTranslateProtectedBlock) {
+                        onTranslateProtectedBlock(block);
+                      } else {
+                        onSelectBlock(block);
+                      }
+                    }}
+                    style={{
+                      left: `${block.rect.x * 100}%`,
+                      top: `${block.rect.y * 100}%`,
+                      width: `${block.rect.w * 100}%`,
+                      height: `${block.rect.h * 100}%`,
+                    }}
+                    className={[
+                      'group absolute rounded-[3px] bg-transparent transition-colors focus-visible:outline-none',
+                      highlighted
+                        ? 'z-[5] border border-dashed border-[var(--ts-accent)]/75 bg-[var(--ts-accent)]/[0.06]'
+                        : 'hover:z-[5] hover:border hover:border-dashed hover:border-[var(--ts-accent)]/70 hover:bg-[var(--ts-accent)]/[0.05]',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'pointer-events-none absolute -top-5 left-0 inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-slate-900/90 px-2 py-0.5 font-sans text-[9px] font-medium text-white shadow-sm transition-opacity',
+                        highlighted ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                      ].join(' ')}
+                    >
+                      <Languages size={9} />
+                      <span>点击单译</span>
+                      <span className="text-slate-300">· {reasonText}</span>
+                    </span>
+                  </button>
+                );
+              }
+
+              // Untranslated translatable block: transparent until hovered/selected.
+              return (
+                <button
+                  key={block.id}
+                  type="button"
+                  aria-label={`Untranslated block ${block.index + 1} on page ${pageNumber}`}
+                  onMouseEnter={() => onHoverBlock(block.id)}
+                  onMouseLeave={() => onHoverBlock(null)}
+                  onClick={() => onSelectBlock(block)}
+                  style={{
+                    left: `${block.rect.x * 100}%`,
+                    top: `${block.rect.y * 100}%`,
+                    width: `${block.rect.w * 100}%`,
+                    height: `${block.rect.h * 100}%`,
+                  }}
+                  className={[
+                    'absolute rounded-[3px] bg-transparent transition-colors focus-visible:outline-none',
+                    highlighted
+                      ? 'z-[4] ring-2 ring-[var(--ts-accent)]'
+                      : 'hover:bg-[var(--ts-accent)]/10 hover:ring-1 hover:ring-dashed hover:ring-[var(--ts-accent)]',
+                  ].join(' ')}
+                />
+              );
+            })}
+          </div>
+
+          <span className="pointer-events-none absolute bottom-2 right-2.5 z-[3] rounded-full bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white">
+            Mirror · p.{pageNumber}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+};
