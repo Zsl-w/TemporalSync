@@ -231,8 +231,8 @@ function isDisplayFormulaLine(line: NormalizedLine): boolean {
   const longAlphaWords = (line.text.match(/\b[A-Za-z]{4,}\b/g) ?? []).length;
 
   // Exclude ordinary prose sentences that happen to contain a few symbols.
+  if (!hasEqNumber && longAlphaWords >= 4 && line.mathFontRatio < 0.45) return false;
   if (!hasEqNumber && longAlphaWords >= 8 && line.mathFontRatio < 0.45) return false;
-  if (!hasEqNumber && longAlphaWords >= 5 && line.mathSymbolRatio < 0.14 && line.mathFontRatio < 0.45) return false;
 
   if (hasEqNumber && (line.mathFontRatio >= 0.12 || line.mathSymbolRatio >= 0.05 || (hasEquals && widthNorm < 0.85))) {
     return true;

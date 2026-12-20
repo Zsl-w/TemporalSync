@@ -56,8 +56,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 12 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 12);
+test('BLOCKS_VERSION is bumped to 13 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 13);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
@@ -573,4 +573,126 @@ test('computeAvailableWidthByBlock expands narrow headings to column width witho
   const clampedBox = clamped.get('p1-b0');
   assert.ok(clampedBox);
   assert.equal(clampedBox.x + clampedBox.w <= 0.35 - 0.005, true);
+});
+
+test('inline subscripts and statistical expressions stay inside one translatable Results body block', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Results', 45, 95, 380, 10, { isBold: true, fontName: 'Helvetica-Bold' }),
+    mkSpan('We studied 461 pwMS (age = 37.2 ± 10.6 years, F/M = 324/137), corresponding to 1,235 visits and', 45, 520, 398, 9),
+    // Lowered subscript FWE inside prose line
+    mkSpan('hubs, while morphometric similarity was extensively disrupted (p', 45, 330, 411, 9),
+    mkSpan('FWE', 331, 348, 415, 5.5),
+    mkSpan('< 0.01). EDSS was related', 350, 490, 411, 9),
+    mkSpan('to frontothalamic disconnection (p', 45, 195, 424, 9),
+    mkSpan('FWE', 196, 212, 428, 5.5),
+    mkSpan('< 0.01) and disrupted similarity around the left perisylvian', 214, 520, 424, 9),
+    mkSpan('disconnection predicted long-term CDP (accuracy = 59% [58-60], ρ = 0.07, p = 0.02 and p < 0.001).', 45, 515, 437, 9),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = page.blocks ?? [];
+  const resHeading = blocks.find((b) => b.text === 'Results');
+  const resBodies = blocks.filter((b) => b.text.includes('461 pwMS') || b.text.includes('EDSS was related') || b.text.includes('59%'));
+  assert.ok(resHeading);
+  assert.equal(resHeading.role, 'heading1');
+  assert.equal(resBodies.length, 1, 'Results paragraph with subscripts must remain one single block');
+  assert.equal(resBodies[0].role, 'body');
+  assert.equal(resBodies[0].translatable, true);
+  assert.equal(resBodies[0].text.includes('FWE'), true);
+  assert.equal(resBodies[0].text.includes('59%'), true);
+  assert.equal((page.visuals ?? []).some((v) => v.kind === 'formula'), false);
+});
+
+test('structured abstract subheading Background and Objectives stays separate from paragraph below', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Abstract', 45, 100, 200, 11, { isBold: true, fontName: 'Helvetica-Bold' }),
+    mkSpan('Background and Objectives', 45, 190, 220, 9.5, { fontName: 'Helvetica-Demi' }),
+    mkSpan('Although multiple sclerosis can be conceptualized as a network disorder, brain network analyses require advanced MRI.', 45, 520, 234, 9.5, { fontName: 'Times-Roman' }),
+    mkSpan('Using conventional MRI, we assessed cross-sectional and longitudinal structural disconnection in people with MS.', 45, 510, 247, 9.5, { fontName: 'Times-Roman' }),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = page.blocks ?? [];
+  const bg = blocks.find((b) => b.text === 'Background and Objectives');
+  const body = blocks.find((b) => b.text.includes('Although multiple sclerosis'));
+  assert.ok(bg && body);
+  assert.equal(bg.role, 'heading1');
+  assert.equal(body.translatable, true);
+  assert.equal(blocks.some((b) => b.text.includes('Background and Objectives') && b.text.includes('Although multiple')), false);
+});
+
+test('Neurology page-1 15-author list, Correspondence, affiliations, Open Access badge, and copyright are protected', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('RESEARCH ARTICLE   OPEN ACCESS', 45, 220, 35, 7.5, { isBold: true }),
+    mkSpan('Conventional MRI-Based Structural Disconnection and Morphometric Similarity', 45, 420, 75, 18, { isBold: true }),
+    mkSpan('Networks and Their Clinical Correlates in Multiple Sclerosis', 45, 390, 98, 18, { isBold: true }),
+    // Long multi-author list (>350 chars with numeric superscripts)
+    mkSpan('Mario Tranfa, 1,2 Maria Petracca, 3,4 Marcello Moccia, 4,5 Alessandra Scaravilli, 1 Frederik Barkhof, 2,6,7,8', 45, 405, 140, 8),
+    mkSpan('Vincenzo Brescia Morra, 9 Antonio Carotenuto, 9 Sara Collorone, 6 Andrea Elefante, 1 Fabrizia Falco, 9', 45, 405, 150, 8),
+    mkSpan('Roberta Lanzillo, 9 Luigi Lorenzini, 7 Menno M. Schoonheim, 10 Ahmed T. Toosy, 6 Arturo Brunetti, 1', 45, 405, 160, 8),
+    mkSpan('Sirio Cocozza, 1 Mario Quarantelli, 11 and Giuseppe Pontillo 1,2,8,10', 45, 360, 170, 8),
+    // Correspondence without colon + email
+    mkSpan('Correspondence', 440, 520, 140, 8, { isBold: true }),
+    mkSpan('Dr. Pontillo', 440, 495, 150, 7.5),
+    mkSpan('g.pontillo@ucl.ac.uk', 440, 535, 160, 7.5),
+    // Journal DOI line
+    mkSpan('Neurology® 2025;104:e213349. doi:10.1212/WNL.0000000000213349', 45, 310, 195, 7.5),
+    // Body prose so doc median font = 9.5
+    mkSpan('We evaluated structural disconnection and morphometric similarity networks across a large longitudinal cohort of multiple sclerosis patients.', 45, 530, 310, 9.5),
+    mkSpan('Both metrics showed progressive worsening over time and predicted confirmed disability progression independently of lesion volume.', 45, 530, 323, 9.5),
+    // Bottom 11-institution affiliations block
+    mkSpan('1Department of Advanced Biomedical Sciences, University Federico II, Naples, Italy; 2Department of Radiology and Nuclear Medicine, MS Center Amsterdam,', 45, 540, 680, 6.5),
+    mkSpan('Amsterdam UMC, Vrije Universiteit Amsterdam, The Netherlands; 3Department of Human Neurosciences, Sapienza University of Rome, Italy; 4Institute of', 45, 540, 689, 6.5),
+    mkSpan('Biostructure and Bioimaging, National Research Council, Naples, Italy; 5Queen Square MS Centre, Department of Neuroinflammation, UCL, London, UK.', 45, 540, 698, 6.5),
+    // APC + CC-BY + Wolters Kluwer copyright
+    mkSpan('The Article Processing Charge was funded by UCL.', 45, 250, 725, 6.5),
+    mkSpan('This is an open access article distributed under the terms of the Creative Commons Attribution License 4.0 (CCBY).', 45, 500, 740, 6.5),
+    mkSpan('Copyright © 2025 The Author(s). Published by Wolters Kluwer Health, Inc. on behalf of the American Academy of Neurology.', 45, 520, 755, 6.5),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = page.blocks ?? [];
+  const mustProtect = [
+    'Mario Tranfa',
+    'g.pontillo@ucl.ac.uk',
+    '10.1212/WNL',
+    'Department of Advanced Biomedical Sciences',
+    'Article Processing Charge',
+    'Creative Commons Attribution',
+    'Wolters Kluwer Health',
+  ];
+  for (const needle of mustProtect) {
+    const found = blocks.find((b) => b.text.includes(needle));
+    assert.ok(found, `expected block containing "${needle}"`);
+    assert.equal(found.translatable, false, `block "${needle}" must be protected`);
+  }
+  const badge = blocks.find((b) => b.text.includes('RESEARCH ARTICLE'));
+  if (badge) assert.equal(badge.translatable, false, 'OPEN ACCESS badge must be protected');
+});
+
+test('computeAvailableWidthByBlock keeps multi-line title at its original width instead of expanding into sidebar', () => {
+  const blocks = [
+    {
+      id: 'p1-b0',
+      pageNumber: 1,
+      index: 0,
+      text: 'Conventional MRI-Based Structural Disconnection and Morphometric Similarity Networks',
+      rect: { x: 0.06, y: 0.09, w: 0.62, h: 0.07 },
+      fontSize: 0.022,
+      role: 'title' as const,
+    },
+    {
+      id: 'p1-b1',
+      pageNumber: 1,
+      index: 1,
+      text: 'Main body prose spanning full page width below the header.',
+      rect: { x: 0.06, y: 0.30, w: 0.88, h: 0.12 },
+      fontSize: 0.011,
+      role: 'body' as const,
+    },
+  ];
+  const widths = computeAvailableWidthByBlock(blocks, []);
+  const titleBox = widths.get('p1-b0');
+  assert.ok(titleBox);
+  assert.equal(titleBox.w, 0.62, 'title must preserve original width');
 });

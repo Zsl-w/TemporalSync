@@ -151,7 +151,6 @@ export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
 };
 
 const EXPANDABLE_HEADING_ROLES = new Set<BlockRole>([
-  'title',
   'heading',
   'heading1',
   'heading2',
@@ -168,7 +167,7 @@ export function computeAvailableWidthByBlock(
   for (let i = 0; i < blocks.length; i++) {
     const cur = blocks[i];
     const role = cur.role ?? 'body';
-    if (!EXPANDABLE_HEADING_ROLES.has(role)) {
+    if (!EXPANDABLE_HEADING_ROLES.has(role) || cur.rect.w >= 0.32) {
       map.set(cur.id, { x: cur.rect.x, w: cur.rect.w });
       continue;
     }
@@ -180,7 +179,7 @@ export function computeAvailableWidthByBlock(
       if (cur.columnIndex !== undefined && b.columnIndex !== undefined) {
         return b.columnIndex === cur.columnIndex;
       }
-      return Math.abs(b.rect.x - cur.rect.x) <= 0.12 && b.rect.w <= 0.65;
+      return Math.abs(b.rect.x - cur.rect.x) <= 0.06 && b.rect.w <= 0.55;
     });
 
     const colMinLeft = peers.length
@@ -814,11 +813,13 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
               const sampled = sampledColors[block.id] ?? DEFAULT_SAMPLE;
               const availableH = availableHeightByBlock.get(block.id) ?? block.rect.h;
               const roleBasePx = bodyPx * roleFontMultiplier(block.role);
-              const cappedSmallRolePx =
-                (block.role === 'footnote' || block.role === 'caption') && block.fontSize > 0
-                  ? Math.min(roleBasePx, sheetSize.height * block.fontSize * 1.04)
-                  : roleBasePx;
-              const baseFontSizePx = Number(cappedSmallRolePx.toFixed(2));
+              const scaledRolePx =
+                block.role === 'title' && block.fontSize > 0
+                  ? Math.max(bodyPx * 1.4, Math.min(bodyPx * 2.0, sheetSize.height * block.fontSize * 0.88))
+                  : (block.role === 'footnote' || block.role === 'caption') && block.fontSize > 0
+                    ? Math.min(roleBasePx, sheetSize.height * block.fontSize * 1.04)
+                    : roleBasePx;
+              const baseFontSizePx = Number(scaledRolePx.toFixed(2));
               const availableHeightPx = availableH * sheetSize.height;
 
               if (zhText && !isQueuedOrTranslating && !isError) {

@@ -11,7 +11,7 @@ import type {
 import type { RawPageExtract } from './pdfExtract';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 12;
+export const BLOCKS_VERSION = 13;
 
 export interface ViewportSpan {
   str: string;
@@ -65,7 +65,7 @@ interface ParagraphCluster {
   columnIndex?: number;
 }
 
-const SECTION_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*|[IVX]{1,4}\.\s*)?(?:abstract|introduction|background|related\s+work|methods?|methodology|materials?\s+and\s+methods?|experiments?|experimental\s+setup|results?|discussion|conclusions?|limitations?|ethics(?:\s+statement)?|data\s+availability|code\s+availability|acknowledg?ments?|author\s+contributions?|funding|glossary|references|bibliography|works\s+cited|literature\s+cited|参考文献|摘要|引言|绪论|方法|实验|结果|讨论|结论|致谢)\s*:?\s*$/i;
+const SECTION_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*|[IVX]{1,4}\.\s*)?(?:abstract|introduction|background|background\s+and\s+objectives?|objectives?|purpose|study\s+design|setting|participants?|patients?\s+and\s+methods?|interventions?|main\s+outcomes?\s+and\s+measures?|related\s+work|methods?|methodology|materials?\s+and\s+methods?|experiments?|experimental\s+setup|results?|discussion|conclusions?|significance|summary|highlights|key\s+points|clinical\s+implications|limitations?|trial\s+registration|study\s+funding|disclosures?|conflicts?\s+of\s+interest|competing\s+interests?|ethics(?:\s+(?:statement|approval))?|data\s+availability|code\s+availability|acknowledg?ments?|author\s+contributions?|funding|glossary|references|bibliography|works\s+cited|literature\s+cited|参考文献|摘要|引言|绪论|方法|实验|结果|讨论|结论|致谢)\s*:?\s*$/i;
 
 const APPENDIX_HEADING_RE = /^(?:appendix(?:\s+[a-z0-9]+)?|supplementary(?:\s+(?:information|materials?|data|note|notes|methods?|text|figures?|tables?))?|supporting\s+information|附录(?:\s*[a-z0-9一二三四五]+)?)(?:\s*[:.\-–—]\s*.*|\s+[A-Z0-9].*)?$/i;
 
@@ -74,8 +74,10 @@ const NUMBERED_H2_RE = /^(?:\d+\.\d+\.?\s+|[IVX]{1,4}\.[A-Z0-9]\.?\s+|[A-Z]\.\d+
 const NUMBERED_H1_RE = /^(?:\d+\.?\s+|[IVX]{1,4}\.\s+)[A-Z][^\n]{1,95}$/;
 
 const SKIP_STRIP_RE = /^(?:contents lists available at|journal homepage:|elsevier\b|plos one\s*\||received\s+\d+|accepted\s+\d+|available online\s+\d+|\*?\s*corresponding author|e-?mail address:|1568-9972\/|https?:\/\/(?:dx\.)?doi\.org\/|arxiv:\d{4}\.\d+|article info$|keywords?:?$|equally contributing|©\s*\d{4})/i;
-const CORRESPONDENCE_RE = /(?:^\*?\s*corresponding\s+author\b|^(?:e-?mail\s+address|correspondence)\s*:|^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+\s+)?equally\s+contributing\b)/i;
-const PUBLISHER_METADATA_RE = /(?:^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*10\.)|\breceived\s+\d+\s+[a-z]+\s+\d{4}\b|\bavailable\s+online\s+\d+\s+[a-z]+\s+\d{4}\b|\bpublished\s+by\s+(?:elsevier|springer|wiley|nature|oxford|taylor\s*&\s*francis|sage|ieee|acm|plos)\b|\bopen\s+access\s+article\s+under\s+the\s+cc\s+by\b|\b\d{4}-\d{3}[\dx]\s*\/\s*©|\b©\s*\d{4}\s+the\s+authors\b)/i;
+const CORRESPONDENCE_RE = /(?:^correspondence\b|^\*?\s*corresponding\s+author\b|^(?:e-?mail\s+address)\s*:|^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+\s+)?equally\s+contributing\b)/i;
+const EMAIL_ADDRESS_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
+const PUBLISHER_METADATA_RE = /(?:^(?:research\s+article|original\s+article|review\s+article|brief\s+report|clinical\s+trial|case\s+report|open\s+access)(?:\s*[|·•/]?\s*(?:open\s+access|research\s+article|review\s+article))?$|^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*10\.)|\bdoi\s*:\s*10\.\d{4,9}\/|\breceived\s+\d+\s+[a-z]+\s+\d{4}\b|\bavailable\s+online\s+\d+\s+[a-z]+\s+\d{4}\b|\bpublished\s+by\s+(?:elsevier|springer|wiley|nature|oxford|taylor\s*&\s*francis|sage|ieee|acm|plos|wolters\s+kluwer|lippincott|american\s+academy|bmj|jama|massachusetts\s+medical)\b|\bon\s+behalf\s+of\s+the\b|\bcreative\s+commons\s+attribution\b|\bcc\s*by(?:-[a-z]+)*\b|\barticle\s+processing\s+charge\b|\bcopyright\s*©|\bopen\s+access\s+article\s+under\s+the\s+cc\s+by\b|\b\d{4}-\d{3}[\dx]\s*\/\s*©|\b©\s*\d{4}\s+the\s+authors\b)/i;
+const INSTITUTION_KEYWORD_RE = /\b(?:department\s+of|university|institute|hospital|medical\s+center|medical\s+centre|school\s+of|faculty\s+of|college\s+of|center\s+for|centre\s+for|clinic|laboratory|laboratories)\b/gi;
 const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
 const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
 const PURE_PAGE_NUMBER_RE = /^(?:page\s*)?\d{1,4}(?:\s*(?:\/|of)\s*\d{1,4})?$/i;
@@ -151,14 +153,43 @@ export function detectColumnGutter(spans: ViewportSpan[], pageW: number, pageH: 
 
 function buildSegment(spans: ViewportSpan[]): LineSegment {
   const ordered = [...spans].sort((a, b) => a.left - b.left);
-  const text = ordered.map((s) => s.str).join(' ').replace(/\s+/g, ' ').trim();
+  const maxSpanFont = Math.max(...ordered.map((s) => s.fontHeight));
+  const dominant = ordered.filter((s) => s.fontHeight >= maxSpanFont * 0.80);
+  const fontBasis = dominant.length ? dominant : ordered;
+
+  let fontBasisWeight = 0;
+  let fontBasisSum = 0;
+  for (const s of fontBasis) {
+    const w = Math.max(1, s.str.replace(/\s+/g, '').length);
+    fontBasisWeight += w;
+    fontBasisSum += s.fontHeight * w;
+  }
+  const fontHeight = fontBasisSum / Math.max(1, fontBasisWeight);
+
+  let text = '';
+  for (let i = 0; i < ordered.length; i++) {
+    const cur = ordered[i];
+    const part = cur.str.trim();
+    if (!part) continue;
+    if (!text) {
+      text = part;
+      continue;
+    }
+    const prev = ordered[i - 1];
+    const gap = cur.left - prev.right;
+    const isScriptPair = cur.fontHeight <= fontHeight * 0.80 || prev.fontHeight <= fontHeight * 0.80;
+    const noSpacePunct = /^[,.;:!?)\]]/.test(part);
+    const shouldInsertSpace = !noSpacePunct && (isScriptPair ? gap > fontHeight * 0.14 : gap > -fontHeight * 0.05);
+    text += shouldInsertSpace ? ` ${part}` : part;
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+
   const left = Math.min(...ordered.map((s) => s.left));
   const right = Math.max(...ordered.map((s) => s.right));
   const top = Math.min(...ordered.map((s) => s.top));
   const bottom = Math.max(...ordered.map((s) => s.bottom));
 
   let totalWeight = 0;
-  let fontSum = 0;
   let boldWeight = 0;
   let italicWeight = 0;
   let mathWeight = 0;
@@ -168,7 +199,6 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     const compact = s.str.replace(/\s+/g, '');
     const w = Math.max(1, compact.length);
     totalWeight += w;
-    fontSum += s.fontHeight * w;
     if (s.isBold) boldWeight += w;
     if (s.isItalic) italicWeight += w;
     if (s.isMathFont) mathWeight += w;
@@ -181,7 +211,7 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     right,
     top,
     bottom,
-    fontHeight: fontSum / denom,
+    fontHeight,
     text,
     boldRatio: boldWeight / denom,
     italicRatio: italicWeight / denom,
@@ -189,6 +219,14 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     monoRatio: monoWeight / denom,
     spans: ordered,
   };
+}
+
+interface RowBucket {
+  spans: ViewportSpan[];
+  mainTop: number;
+  mainBottom: number;
+  mainCy: number;
+  mainFont: number;
 }
 
 function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null): LineSegment[] {
@@ -199,20 +237,77 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
   });
   if (!filtered.length) return [];
 
-  const byTop = [...filtered].sort((a, b) => a.top - b.top || a.left - b.left);
-  const rows: ViewportSpan[][] = [];
-  for (const span of byTop) {
-    const lastRow = rows[rows.length - 1];
-    if (lastRow) {
-      const ref = lastRow[0];
-      const tol = Math.max(ref.fontHeight, span.fontHeight) * 0.45;
-      if (Math.abs(ref.bottom - span.bottom) <= tol || Math.abs(ref.top - span.top) <= tol) {
-        lastRow.push(span);
-        continue;
+  // Transitive sort by vertical center; promotes larger body spans when a raised superscript starts a row.
+  const byCenter = [...filtered].sort((a, b) => {
+    const cyA = (a.top + a.bottom) / 2;
+    const cyB = (b.top + b.bottom) / 2;
+    if (cyA !== cyB) return cyA - cyB;
+    return a.left - b.left;
+  });
+
+  const rowBuckets: RowBucket[] = [];
+  for (const span of byCenter) {
+    const cy = (span.top + span.bottom) / 2;
+    const spanH = Math.max(1, span.bottom - span.top);
+    let bestRow: RowBucket | null = null;
+    let bestDist = Infinity;
+
+    for (let i = rowBuckets.length - 1; i >= 0; i--) {
+      const row = rowBuckets[i];
+      const maxF = Math.max(row.mainFont, span.fontHeight);
+      const dist = Math.abs(cy - row.mainCy);
+      if (dist > maxF * 1.15) continue;
+
+      const rowH = Math.max(1, row.mainBottom - row.mainTop);
+      const vOverlap = Math.min(row.mainBottom, span.bottom) - Math.max(row.mainTop, span.top);
+      const isSubOrSuperOfRow =
+        span.fontHeight <= row.mainFont * 0.80 &&
+        span.str.trim().length <= 16 &&
+        cy >= row.mainTop - row.mainFont * 0.45 &&
+        cy <= row.mainBottom + row.mainFont * 0.50;
+      const isBodyPromoter =
+        span.fontHeight > row.mainFont * 1.25 &&
+        row.spans.every((r) => r.str.trim().length <= 16) &&
+        row.mainCy >= span.top - span.fontHeight * 0.45 &&
+        row.mainCy <= span.bottom + span.fontHeight * 0.50;
+      const isNormalMatch =
+        span.fontHeight > row.mainFont * 0.80 &&
+        (dist <= maxF * 0.48 || vOverlap >= 0.45 * Math.min(spanH, rowH));
+
+      if ((isNormalMatch || isSubOrSuperOfRow || isBodyPromoter) && dist < bestDist) {
+        bestDist = dist;
+        bestRow = row;
       }
     }
-    rows.push([span]);
+
+    if (bestRow) {
+      const isPromoter =
+        span.fontHeight > bestRow.mainFont * 1.25 &&
+        bestRow.spans.every((r) => r.str.trim().length <= 16);
+      bestRow.spans.push(span);
+      if (isPromoter) {
+        bestRow.mainTop = span.top;
+        bestRow.mainBottom = span.bottom;
+        bestRow.mainCy = cy;
+        bestRow.mainFont = span.fontHeight;
+      } else if (span.fontHeight >= bestRow.mainFont * 0.82) {
+        bestRow.mainTop = Math.min(bestRow.mainTop, span.top);
+        bestRow.mainBottom = Math.max(bestRow.mainBottom, span.bottom);
+        bestRow.mainCy = (bestRow.mainTop + bestRow.mainBottom) / 2;
+        bestRow.mainFont = Math.max(bestRow.mainFont, span.fontHeight);
+      }
+    } else {
+      rowBuckets.push({
+        spans: [span],
+        mainTop: span.top,
+        mainBottom: span.bottom,
+        mainCy: cy,
+        mainFont: span.fontHeight,
+      });
+    }
   }
+
+  const rows = rowBuckets.map((r) => r.spans);
 
   const sortedRows = rows.map((row) => [...row].sort((a, b) => a.left - b.left));
   const rowCenterYs = sortedRows.map((row) => {
@@ -245,6 +340,23 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     if (totalNearby === 1) {
       return crossing === 0 && bothSides === 1 && gap >= Math.max(minFont * 2.2, 18);
     }
+    // Also detect multi-row contiguous column channels (ignoring full-width headers/abstracts above or below).
+    let contiguous = 1;
+    const isOpenChannelRow = (rj: number): boolean => {
+      if (Math.abs(rowCenterYs[rj] - refY) > 220) return false;
+      const other = sortedRows[rj];
+      let hasLeft = false;
+      let hasRight = false;
+      for (const s of other) {
+        if (s.left < mid && s.right > mid) return false;
+        if (s.right <= mid + 2) hasLeft = true;
+        if (s.left >= mid - 2) hasRight = true;
+      }
+      return hasLeft && hasRight;
+    };
+    for (let rj = rowIdx - 1; rj >= 0 && isOpenChannelRow(rj); rj--) contiguous++;
+    for (let rj = rowIdx + 1; rj < sortedRows.length && isOpenChannelRow(rj); rj++) contiguous++;
+    if (contiguous >= 3) return true;
     return totalNearby >= 2 && crossing <= Math.max(0, Math.floor(totalNearby * 0.12)) && bothSides >= 2;
   };
 
@@ -255,17 +367,17 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     for (const span of sorted) {
       const prev = group[group.length - 1];
       if (prev) {
-        const minFont = Math.min(prev.fontHeight, span.fontHeight);
+        const rowFont = Math.max(prev.fontHeight, span.fontHeight);
         const gap = span.left - prev.right;
-        const softThreshold = Math.max(minFont * 1.15, 9);
-        const hardThreshold = Math.max(minFont * 3.0, 24);
+        const softThreshold = Math.max(rowFont * 1.15, 9);
+        const hardThreshold = Math.max(rowFont * 4.5, 42);
         const crossesFallbackGutter =
           fallbackGutterX !== null && prev.right <= fallbackGutterX + 2 && span.left >= fallbackGutterX - 2;
         const mid = (prev.right + span.left) / 2;
         const shouldSplit =
           crossesFallbackGutter ||
           gap > hardThreshold ||
-          (gap > softThreshold && alignsWithVerticalChannel(ri, mid, gap, minFont));
+          (gap > softThreshold && alignsWithVerticalChannel(ri, mid, gap, rowFont));
         if (shouldSplit) {
           const seg = buildSegment(group);
           if (seg.text) segments.push(seg);
@@ -692,6 +804,22 @@ function clusterRegionIntoBlocks(
       if (!clusterIsCaption && clusterBold >= 0.7 && seg.boldRatio < 0.35) continue;
       if (!clusterIsCaption && clusterBold < 0.35 && seg.boldRatio >= 0.7 && segWidth < regionW * 0.85) continue;
 
+      // Keep short different-font standalone subheadings (e.g. "Background and Objectives") separate from body.
+      const firstFontName = firstLine.spans[0]?.fontName;
+      const segFontName = seg.spans[0]?.fontName;
+      if (
+        !clusterIsCaption &&
+        cluster.lines.length === 1 &&
+        firstLine.text.trim().length <= 70 &&
+        clusterWidth < regionW * 0.68 &&
+        !/[.?!,;:]$/.test(prevLineText) &&
+        firstFontName &&
+        segFontName &&
+        firstFontName !== segFontName
+      ) {
+        continue;
+      }
+
       if (overlapRatio < 0.35 && !leftAligned) continue;
 
       const indentedStart = seg.left - cluster.left > maxFont * 0.85 && cluster.lines.length >= 1;
@@ -774,6 +902,10 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
       const next = blocks[j];
       const horizOverlap = Math.min(cur.rect.x + cur.rect.w, next.rect.x + next.rect.w) - Math.max(cur.rect.x, next.rect.x);
       if (horizOverlap <= 0.02) continue;
+      // Do not let a tiny contained fragment inside a larger block chop the larger block in half.
+      if (next.rect.y + next.rect.h < cur.rect.y + cur.rect.h - 0.004 && next.rect.w < cur.rect.w * 0.65) {
+        continue;
+      }
       if (next.rect.y > cur.rect.y) {
         const maxBottom = next.rect.y;
         if (cur.rect.y + cur.rect.h > maxBottom) {
@@ -828,17 +960,31 @@ function normalizeHeaderFooterKey(text: string): string {
 }
 
 function isAuthorLikeBlock(trimmed: string): boolean {
-  if (trimmed.length > 360) return false;
+  if (trimmed.length > 1200) return false;
   if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
   if (AFFILIATION_HINT_RE.test(trimmed)) return true;
   if (/[*†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(trimmed) && /[A-Z][a-z]+/.test(trimmed)) return true;
-  // Comma-separated author names without sentence-ending prose punctuation
-  if (!/[.?!。！？]\s*$/.test(trimmed)) {
+  // Multi-author lists with numeric superscripts (e.g. "Alice Smith, 1,2 Bob Jones, 3 ... and Carol Lee 1,4")
+  // Ignore single-letter middle initials (e.g. "Menno M. Schoonheim") when counting sentence breaks.
+  const periodSentences = (trimmed.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
+  if (periodSentences < 2 && !/[.?!。！？]\s*$/.test(trimmed)) {
     const capTokens = trimmed.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
     const commas = (trimmed.match(/,/g) ?? []).length;
+    if (commas >= 2 && capTokens.length >= 4 && (/\d/.test(trimmed) || /\band\s+[A-Z][a-z]+/.test(trimmed))) {
+      return true;
+    }
     if (commas >= 1 && capTokens.length >= 2 && trimmed.length < 220) return true;
   }
   return false;
+}
+
+function isAffiliationListBlock(trimmed: string): boolean {
+  if (trimmed.length < 40 || trimmed.length > 3500) return false;
+  const instMatches = trimmed.match(INSTITUTION_KEYWORD_RE)?.length ?? 0;
+  if (instMatches < 2) return false;
+  const semicolons = (trimmed.match(/;/g) ?? []).length;
+  const numberedMarkers = (trimmed.match(/(?:^|[;\s])\d{1,2}\s*[A-Z]/g) ?? []).length;
+  return semicolons >= 2 || numberedMarkers >= 2;
 }
 
 function rectIntersectionRatioOfBlock(blockRect: NormalizedRect, anchorRect: NormalizedRect): {
@@ -1123,9 +1269,14 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         role = 'header_footer';
       } else if (SKIP_STRIP_RE.test(trimmed) && trimmed.length < 180) {
         role = 'header_footer';
-      } else if (CORRESPONDENCE_RE.test(trimmed) && trimmed.length < 650) {
+      } else if (
+        (CORRESPONDENCE_RE.test(trimmed) && trimmed.length < 650) ||
+        (raw.pageNumber === 1 && trimmed.length < 260 && EMAIL_ADDRESS_RE.test(trimmed))
+      ) {
         role = 'author';
-      } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 650) {
+      } else if (raw.pageNumber === 1 && isAffiliationListBlock(trimmed)) {
+        role = 'author';
+      } else if (PUBLISHER_METADATA_RE.test(trimmed) && trimmed.length < 750) {
         role = 'header_footer';
       } else if (maskedByVisual) {
         role = maskedByVisual;
