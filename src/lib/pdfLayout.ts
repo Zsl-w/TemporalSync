@@ -1,7 +1,17 @@
 import { stitchSelectedText } from '../../shared/reader-validation';
-import type { BlockRole, OutlineNode, PageTextBlock, PageTextData } from '../pages/PaperReader/types';
+import type {
+  BlockRole,
+  NormalizedRect,
+  OutlineNode,
+  PageTextBlock,
+  PageTextData,
+  PageVisualAnchor,
+  ProtectReason,
+} from '../pages/PaperReader/types';
+import type { RawPageExtract } from './pdfExtract';
+import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 7;
+export const BLOCKS_VERSION = 10;
 
 export interface ViewportSpan {
   str: string;
@@ -10,9 +20,14 @@ export interface ViewportSpan {
   top: number;
   bottom: number;
   fontHeight: number;
+  fontName?: string;
+  fontFamily?: string;
+  isBold?: boolean;
+  isItalic?: boolean;
+  isMathFont?: boolean;
+  isMonoFont?: boolean;
+  rotationDeg?: number;
 }
-
-type ColumnZone = 'left' | 'right' | 'full';
 
 interface LineSegment {
   left: number;
@@ -21,7 +36,21 @@ interface LineSegment {
   bottom: number;
   fontHeight: number;
   text: string;
-  zone: ColumnZone;
+  boldRatio: number;
+  italicRatio: number;
+  mathRatio: number;
+  monoRatio: number;
+  spans: ViewportSpan[];
+  columnIndex?: number;
+}
+
+interface LayoutRegion {
+  segments: LineSegment[];
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  columnIndex?: number;
 }
 
 interface ParagraphCluster {
@@ -30,10 +59,59 @@ interface ParagraphCluster {
   top: number;
   bottom: number;
   fontHeight: number;
-  zone: ColumnZone;
-  lines: string[];
+  lines: LineSegment[];
   lastLineRight: number;
   lastLineEndedSentence: boolean;
+  columnIndex?: number;
+}
+
+const SECTION_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*|[IVX]{1,4}\.\s*)?(?:abstract|introduction|background|related\s+work|methods?|methodology|materials?\s+and\s+methods?|experiments?|experimental\s+setup|results?|discussion|conclusions?|limitations?|ethics(?:\s+statement)?|data\s+availability|code\s+availability|acknowledg?ments?|author\s+contributions?|funding|glossary|references|bibliography|works\s+cited|literature\s+cited|参考文献|摘要|引言|绪论|方法|实验|结果|讨论|结论|致谢)\s*:?\s*$/i;
+
+const APPENDIX_HEADING_RE = /^(?:appendix(?:\s+[a-z0-9]+)?|supplementary(?:\s+(?:information|materials?|data|note|notes|methods?|text|figures?|tables?))?|supporting\s+information|附录(?:\s*[a-z0-9一二三四五]+)?)(?:\s*[:.\-–—]\s*.*|\s+[A-Z0-9].*)?$/i;
+
+const NUMBERED_H3_RE = /^(?:\d+\.\d+\.\d+(?:\.\d+)*\.?\s+|[A-Z]\.\d+\.\d+\.?\s+)[A-Za-z][^\n]{1,95}$/;
+const NUMBERED_H2_RE = /^(?:\d+\.\d+\.?\s+|[IVX]{1,4}\.[A-Z0-9]\.?\s+|[A-Z]\.\d+\.?\s+)[A-Za-z][^\n]{1,95}$/;
+const NUMBERED_H1_RE = /^(?:\d+\.?\s+|[IVX]{1,4}\.\s+)[A-Z][^\n]{1,95}$/;
+
+const SKIP_STRIP_RE = /^(?:contents lists available at|journal homepage:|elsevier\b|plos one\s*\||received\s+\d+|accepted\s+\d+|available online\s+\d+|\*?\s*corresponding author|e-?mail address:|1568-9972\/|https?:\/\/(?:dx\.)?doi\.org\/|arxiv:\d{4}\.\d+|article info$|keywords?:?$|equally contributing|©\s*\d{4})/i;
+const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
+const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
+const PURE_PAGE_NUMBER_RE = /^(?:page\s*)?\d{1,4}(?:\s*(?:\/|of)\s*\d{1,4})?$/i;
+const FOOTNOTE_START_RE = /^(?:[\d*†‡§¹²³⁴⁵⁶⁷⁸⁹]+[\s.)]|[a-z]\))\s*\S+/i;
+const AFFILIATION_HINT_RE = /(?:university|institute|department|hospital|college|school\s+of|laboratory|laboratories|center\s+for|centre\s+for|faculty\s+of|academy|research|google|microsoft|meta\s+ai|openai|deepmind|inc\.|corp\.|ltd\.|china|usa|united\s+states|united\s+kingdom|germany|france|japan|canada|australia|@)/i;
+const CONTINUATION_PHRASE_RE = /^(?:and|or|but|however|therefore|thus|moreover|furthermore|which|that|where|while|with|from|into|than|as\s+well|in\s+addition|for\s+example|e\.g\.|i\.e\.)\b/i;
+const MATH_SYMBOL_RE = /[=∑∫√≤≥∈∀∂→←↔⇒⇔±×÷≈∝∞∏≠⊂⊆⊃⊇∪∩∇λμσθαβγδεφωρπΔΣΩΠ·′∗⟨⟩‖∥]/g;
+const EQ_NUMBER_RE = /\((?:\d+(?:\.\d+)?|[A-Za-z]\.?\d+)\)\s*$/;
+
+const PROTECTED_ROLES = new Set<BlockRole>([
+  'author',
+  'header_footer',
+  'formula',
+  'table_cell',
+  'figure_label',
+  'reference',
+  'skip',
+]);
+
+function roleToProtectReason(role: BlockRole): ProtectReason | undefined {
+  switch (role) {
+    case 'author':
+      return 'author';
+    case 'header_footer':
+      return 'header_footer';
+    case 'formula':
+      return 'formula';
+    case 'table_cell':
+      return 'table';
+    case 'figure_label':
+      return 'figure_label';
+    case 'reference':
+      return 'reference';
+    case 'skip':
+      return 'metadata';
+    default:
+      return undefined;
+  }
 }
 
 export function detectColumnGutter(spans: ViewportSpan[], pageW: number, pageH: number): number | null {
@@ -69,104 +147,461 @@ export function detectColumnGutter(spans: ViewportSpan[], pageW: number, pageH: 
   return (bestStart + bestEnd) / 2;
 }
 
-function classifyZone(left: number, right: number, gutterX: number | null): ColumnZone {
-  if (gutterX === null) return 'full';
-  if (right <= gutterX + 4) return 'left';
-  if (left >= gutterX - 4) return 'right';
-  return 'full';
+function buildSegment(spans: ViewportSpan[]): LineSegment {
+  const ordered = [...spans].sort((a, b) => a.left - b.left);
+  const text = ordered.map((s) => s.str).join(' ').replace(/\s+/g, ' ').trim();
+  const left = Math.min(...ordered.map((s) => s.left));
+  const right = Math.max(...ordered.map((s) => s.right));
+  const top = Math.min(...ordered.map((s) => s.top));
+  const bottom = Math.max(...ordered.map((s) => s.bottom));
+
+  let totalWeight = 0;
+  let fontSum = 0;
+  let boldWeight = 0;
+  let italicWeight = 0;
+  let mathWeight = 0;
+  let monoWeight = 0;
+
+  for (const s of ordered) {
+    const compact = s.str.replace(/\s+/g, '');
+    const w = Math.max(1, compact.length);
+    totalWeight += w;
+    fontSum += s.fontHeight * w;
+    if (s.isBold) boldWeight += w;
+    if (s.isItalic) italicWeight += w;
+    if (s.isMathFont) mathWeight += w;
+    if (s.isMonoFont) monoWeight += w;
+  }
+
+  const denom = Math.max(1, totalWeight);
+  return {
+    left,
+    right,
+    top,
+    bottom,
+    fontHeight: fontSum / denom,
+    text,
+    boldRatio: boldWeight / denom,
+    italicRatio: italicWeight / denom,
+    mathRatio: mathWeight / denom,
+    monoRatio: monoWeight / denom,
+    spans: ordered,
+  };
 }
 
-function buildSegment(spans: ViewportSpan[], gutterX: number | null): LineSegment {
-  const text = spans.map((s) => s.str).join(' ').replace(/\s+/g, ' ').trim();
-  const left = Math.min(...spans.map((s) => s.left));
-  const right = Math.max(...spans.map((s) => s.right));
-  const top = Math.min(...spans.map((s) => s.top));
-  const bottom = Math.max(...spans.map((s) => s.bottom));
-  const fontHeight = spans.reduce((sum, s) => sum + s.fontHeight, 0) / spans.length;
-  return { left, right, top, bottom, fontHeight, text, zone: classifyZone(left, right, gutterX) };
-}
+function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null): LineSegment[] {
+  const filtered = spans.filter((s) => {
+    if (!s.str.trim()) return false;
+    if (typeof s.rotationDeg === 'number' && Math.abs(s.rotationDeg) > 45) return false;
+    return true;
+  });
+  if (!filtered.length) return [];
 
-function splitRowIntoSegments(row: ViewportSpan[], gutterX: number | null): LineSegment[] {
-  const sorted = [...row].sort((a, b) => a.left - b.left);
-  const segments: LineSegment[] = [];
-  let group: ViewportSpan[] = [];
-
-  for (const span of sorted) {
-    const prev = group[group.length - 1];
-    if (prev) {
-      const minFont = Math.min(prev.fontHeight, span.fontHeight);
-      const gapThreshold = Math.max(minFont * 1.15, 9);
-      const crossesGutter = gutterX !== null && prev.right <= gutterX + 2 && span.left >= gutterX - 2;
-      if (span.left - prev.right > gapThreshold || crossesGutter) {
-        segments.push(buildSegment(group, gutterX));
-        group = [span];
+  const byTop = [...filtered].sort((a, b) => a.top - b.top || a.left - b.left);
+  const rows: ViewportSpan[][] = [];
+  for (const span of byTop) {
+    const lastRow = rows[rows.length - 1];
+    if (lastRow) {
+      const ref = lastRow[0];
+      const tol = Math.max(ref.fontHeight, span.fontHeight) * 0.45;
+      if (Math.abs(ref.bottom - span.bottom) <= tol || Math.abs(ref.top - span.top) <= tol) {
+        lastRow.push(span);
         continue;
       }
     }
-    group.push(span);
+    rows.push([span]);
   }
-  if (group.length) segments.push(buildSegment(group, gutterX));
+
+  const segments: LineSegment[] = [];
+  for (const row of rows) {
+    const sorted = [...row].sort((a, b) => a.left - b.left);
+    let group: ViewportSpan[] = [];
+    for (const span of sorted) {
+      const prev = group[group.length - 1];
+      if (prev) {
+        const minFont = Math.min(prev.fontHeight, span.fontHeight);
+        const gapThreshold = Math.max(minFont * 1.15, 9);
+        const crossesFallbackGutter =
+          fallbackGutterX !== null && prev.right <= fallbackGutterX + 2 && span.left >= fallbackGutterX - 2;
+        if (span.left - prev.right > gapThreshold || crossesFallbackGutter) {
+          const seg = buildSegment(group);
+          if (seg.text) segments.push(seg);
+          group = [span];
+          continue;
+        }
+      }
+      group.push(span);
+    }
+    if (group.length) {
+      const seg = buildSegment(group);
+      if (seg.text) segments.push(seg);
+    }
+  }
+
   return segments;
 }
 
-const SECTION_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:abstract|introduction|background|methods?|methodology|materials?\s+and\s+methods?|results?|discussion|conclusions?|acknowledg?ments?|funding|glossary|references|bibliography|works\s+cited|literature\s+cited|appendix(?:\s+[a-z0-9]+)?|参考文献|摘要|引言|结论|致谢)\s*:?\s*$/i;
+function computeMedian(values: number[], fallback: number): number {
+  if (!values.length) return fallback;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function findVerticalValleys(
+  segments: LineSegment[],
+  regionLeft: number,
+  regionRight: number,
+  minColWidth: number,
+  minValleyWidth: number,
+  maxCross = 0,
+): { start: number; end: number; mid: number }[] {
+  const startX = Math.floor(regionLeft + minColWidth);
+  const endX = Math.ceil(regionRight - minColWidth);
+  if (endX <= startX) return [];
+
+  const valleys: { start: number; end: number; mid: number }[] = [];
+  let curStart = -1;
+  let curEnd = -1;
+  const step = 2;
+
+  for (let x = startX; x <= endX; x += step) {
+    let cross = 0;
+    for (const seg of segments) {
+      if (seg.left < x && seg.right > x) {
+        cross++;
+        if (cross > maxCross) break;
+      }
+    }
+    if (cross <= maxCross) {
+      if (curStart === -1) curStart = x;
+      curEnd = x;
+    } else if (curStart !== -1) {
+      if (curEnd - curStart >= minValleyWidth) {
+        valleys.push({ start: curStart, end: curEnd, mid: (curStart + curEnd) / 2 });
+      }
+      curStart = -1;
+      curEnd = -1;
+    }
+  }
+  if (curStart !== -1 && curEnd - curStart >= minValleyWidth) {
+    valleys.push({ start: curStart, end: curEnd, mid: (curStart + curEnd) / 2 });
+  }
+  return valleys;
+}
+
+function findHorizontalValleys(
+  segments: LineSegment[],
+  minGap: number,
+): { start: number; end: number; mid: number; gap: number }[] {
+  if (segments.length < 2) return [];
+  const intervals = segments
+    .map((s) => ({ top: s.top, bottom: s.bottom }))
+    .sort((a, b) => a.top - b.top);
+
+  const merged: { top: number; bottom: number }[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.top <= last.bottom) {
+      last.bottom = Math.max(last.bottom, iv.bottom);
+    } else {
+      merged.push({ ...iv });
+    }
+  }
+
+  const valleys: { start: number; end: number; mid: number; gap: number }[] = [];
+  for (let i = 0; i < merged.length - 1; i++) {
+    const gap = merged[i + 1].top - merged[i].bottom;
+    if (gap >= minGap) {
+      valleys.push({
+        start: merged[i].bottom,
+        end: merged[i + 1].top,
+        mid: (merged[i].bottom + merged[i + 1].top) / 2,
+        gap,
+      });
+    }
+  }
+  return valleys;
+}
+
+function regionHasCleanColumnSplit(
+  segments: LineSegment[],
+  minColWidth: number,
+  minValleyWidth: number,
+): boolean {
+  if (segments.length < 4) return false;
+  const left = Math.min(...segments.map((s) => s.left));
+  const right = Math.max(...segments.map((s) => s.right));
+  const valleys = findVerticalValleys(segments, left, right, minColWidth, minValleyWidth, 0);
+  if (!valleys.length) return false;
+  const leftSide = segments.filter((s) => (s.left + s.right) / 2 < valleys[0].mid);
+  const rightSide = segments.filter((s) => (s.left + s.right) / 2 >= valleys[0].mid);
+  return leftSide.length >= 2 && rightSide.length >= 2;
+}
+
+function segmentRegionXYCut(
+  segments: LineSegment[],
+  pageW: number,
+  pageH: number,
+  medianFont: number,
+  spanningVisualRects: NormalizedRect[],
+  depth = 0,
+): LayoutRegion[] {
+  if (!segments.length) return [];
+  const left = Math.min(...segments.map((s) => s.left));
+  const right = Math.max(...segments.map((s) => s.right));
+  const top = Math.min(...segments.map((s) => s.top));
+  const bottom = Math.max(...segments.map((s) => s.bottom));
+  const regionW = right - left;
+
+  if (segments.length <= 2 || depth >= 6) {
+    return [{ segments, left, right, top, bottom }];
+  }
+
+  // Exclude full-width spanning figures/tables when testing column cuts
+  const cutCandidates = segments.filter((seg) => {
+    const cx = (seg.left + seg.right) / 2 / Math.max(1, pageW);
+    const cy = (seg.top + seg.bottom) / 2 / Math.max(1, pageH);
+    return !spanningVisualRects.some((r) => cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h);
+  });
+
+  const minColWidth = Math.max(50, regionW * 0.14);
+  const minValleyWidth = Math.max(6, medianFont * 0.65);
+
+  // 1. Try clean simultaneous V-cut (handles 2-col, 3-col, asymmetric left sidebar + wide body)
+  const vValleys = findVerticalValleys(cutCandidates, left, right, minColWidth, minValleyWidth, 0);
+  if (vValleys.length >= 1 && regionW > minColWidth * 2.1) {
+    const buckets: LineSegment[][] = Array.from({ length: vValleys.length + 1 }, () => []);
+    let spanningCount = 0;
+
+    for (const seg of segments) {
+      const crossesAny = vValleys.some((v) => seg.left < v.mid - 2 && seg.right > v.mid + 2);
+      if (crossesAny) {
+        spanningCount++;
+        continue;
+      }
+      const center = (seg.left + seg.right) / 2;
+      let colIdx = vValleys.findIndex((v) => center < v.mid);
+      if (colIdx === -1) colIdx = vValleys.length;
+      buckets[colIdx].push(seg);
+    }
+
+    const nonEmpty = buckets.filter((b) => b.length > 0);
+    // Require genuine multi-column balance (at least 2 cols with >= 2 lines each, and no spanning text inside)
+    const substantiveCols = buckets.filter((b) => b.length >= 2);
+    if (spanningCount === 0 && nonEmpty.length >= 2 && substantiveCols.length >= 2) {
+      // Ensure columns actually overlap vertically (otherwise it's a single-column staggered layout)
+      const colRanges = nonEmpty.map((b) => ({
+        top: Math.min(...b.map((s) => s.top)),
+        bottom: Math.max(...b.map((s) => s.bottom)),
+      }));
+      let hasVerticalOverlap = false;
+      for (let i = 0; i < colRanges.length; i++) {
+        for (let j = i + 1; j < colRanges.length; j++) {
+          const ov = Math.min(colRanges[i].bottom, colRanges[j].bottom) - Math.max(colRanges[i].top, colRanges[j].top);
+          if (ov > 0) hasVerticalOverlap = true;
+        }
+      }
+      if (hasVerticalOverlap) {
+        const result: LayoutRegion[] = [];
+        for (let colIdx = 0; colIdx < buckets.length; colIdx++) {
+          const colSegs = buckets[colIdx];
+          if (!colSegs.length) continue;
+          const subRegions = segmentRegionXYCut(colSegs, pageW, pageH, medianFont, spanningVisualRects, depth + 1);
+          for (const sr of subRegions) {
+            sr.columnIndex = sr.columnIndex !== undefined ? sr.columnIndex : colIdx;
+            sr.segments.forEach((s) => {
+              s.columnIndex = sr.columnIndex;
+            });
+            result.push(sr);
+          }
+        }
+        return result;
+      }
+    }
+  }
+
+  // 2. Try H-cut: prefer gutter-transition splits (separating spanning title/table/abstract from multi-col body),
+  //    or major horizontal whitespace bands.
+  const hValleys = findHorizontalValleys(segments, Math.max(medianFont * 0.75, 5));
+  if (hValleys.length >= 1) {
+    let bestValley: { start: number; end: number; mid: number; gap: number } | null = null;
+    let bestScore = -1;
+
+    for (const v of hValleys) {
+      const above = segments.filter((s) => s.bottom <= v.mid + 1);
+      const below = segments.filter((s) => s.top >= v.mid - 1);
+      if (!above.length || !below.length) continue;
+
+      const aboveHasCols = regionHasCleanColumnSplit(above, minColWidth, minValleyWidth);
+      const belowHasCols = regionHasCleanColumnSplit(below, minColWidth, minValleyWidth);
+      const isTransition = aboveHasCols !== belowHasCols;
+      const isMajorGap = v.gap >= Math.max(medianFont * 1.4, 14);
+
+      if (!isTransition && !isMajorGap) continue;
+      // Score strongly favors transitions between full-width and multi-column bands, then larger gaps.
+      const score = (isTransition ? 10_000 : 0) + v.gap;
+      if (score > bestScore) {
+        bestScore = score;
+        bestValley = v;
+      }
+    }
+
+    if (bestValley) {
+      const above = segments.filter((s) => s.bottom <= bestValley.mid + 1);
+      const below = segments.filter((s) => s.top >= bestValley.mid - 1);
+      if (above.length && below.length) {
+        return [
+          ...segmentRegionXYCut(above, pageW, pageH, medianFont, spanningVisualRects, depth + 1),
+          ...segmentRegionXYCut(below, pageW, pageH, medianFont, spanningVisualRects, depth + 1),
+        ];
+      }
+    }
+  }
+
+  return [{ segments, left, right, top, bottom }];
+}
+
+function isHeadingLikeLine(seg: LineSegment, regionWidth: number, pageW: number): boolean {
+  const trimmed = seg.text.trim();
+  if (!trimmed) return false;
+  if (CAPTION_RE.test(trimmed)) return false;
+  if (SECTION_HEADING_RE.test(trimmed)) return true;
+  if (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed)) return true;
+  if (NUMBERED_H3_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) return true;
+  if (NUMBERED_H2_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) return true;
+  if (NUMBERED_H1_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) return true;
+
+  const segWidth = seg.right - seg.left;
+  const effectiveRegionW = Math.max(regionWidth, pageW * 0.25);
+  if (
+    seg.boldRatio >= 0.7 &&
+    trimmed.length <= 115 &&
+    !/[.?!。！？]$/.test(trimmed) &&
+    (segWidth < effectiveRegionW * 0.85 || trimmed.length <= 72)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function isProseOrHeading(text: string): boolean {
   const trimmed = text.trim();
   if (SECTION_HEADING_RE.test(trimmed)) return true;
+  if (APPENDIX_HEADING_RE.test(trimmed)) return true;
   if (trimmed.length >= 20) return true;
   if (/^\d+(?:\.\d+)*\.?\s+[A-Za-z]/.test(trimmed) && trimmed.length >= 6) return true;
+  if (EQ_NUMBER_RE.test(trimmed) && (MATH_SYMBOL_RE.test(trimmed) || /[=<>]/.test(trimmed))) return true;
   const words = trimmed.split(/\s+/).filter(Boolean);
   return words.length >= 2 && /[A-Za-z]{3,}/.test(trimmed) && !/^[\d.,%<>=\s+-]+$/.test(trimmed);
 }
 
-export function clusterViewportSpansToBlocks(
-  spans: ViewportSpan[],
+function isProseOrLabel(text: string): boolean {
+  if (isProseOrHeading(text)) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (PURE_PAGE_NUMBER_RE.test(trimmed)) return true;
+  return trimmed.length >= 2 && trimmed.length < 20;
+}
+
+function computeLineAlignment(
+  lines: LineSegment[],
+  regionLeft: number,
+  regionRight: number,
+): 'left' | 'center' | 'right' | 'justify' {
+  const regionW = Math.max(1, regionRight - regionLeft);
+  if (lines.length >= 3) {
+    const lefts = lines.map((l) => l.left);
+    const rights = lines.slice(0, -1).map((l) => l.right);
+    const leftSpread = Math.max(...lefts) - Math.min(...lefts);
+    const rightSpread = Math.max(...rights) - Math.min(...rights);
+    const avgFill = rights.reduce((s, r, i) => s + (r - lefts[i]), 0) / Math.max(1, rights.length) / regionW;
+    if (leftSpread <= 6 && rightSpread <= 8 && avgFill >= 0.78) return 'justify';
+  }
+  const blockLeft = Math.min(...lines.map((l) => l.left));
+  const blockRight = Math.max(...lines.map((l) => l.right));
+  const blockW = blockRight - blockLeft;
+  if (blockW < regionW * 0.85) {
+    const leftMargin = blockLeft - regionLeft;
+    const rightMargin = regionRight - blockRight;
+    if (leftMargin > regionW * 0.08 && rightMargin > regionW * 0.08 && Math.abs(leftMargin - rightMargin) <= regionW * 0.08) {
+      return 'center';
+    }
+    if (rightMargin <= 12 && leftMargin > regionW * 0.35) return 'right';
+  }
+  return 'left';
+}
+
+function computeLineHeightRatio(lines: LineSegment[], fontHeight: number): number | undefined {
+  if (lines.length < 2 || fontHeight <= 0) return undefined;
+  const deltas: number[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const d = lines[i].bottom - lines[i - 1].bottom;
+    if (d > fontHeight * 0.8 && d < fontHeight * 2.8) deltas.push(d);
+  }
+  if (!deltas.length) return undefined;
+  const ratio = computeMedian(deltas, fontHeight * 1.2) / fontHeight;
+  return Math.round(Math.min(2.5, Math.max(1.0, ratio)) * 100) / 100;
+}
+
+function clusterRegionIntoBlocks(
+  region: LayoutRegion,
   pageW: number,
   pageH: number,
   pageNumber: number,
-  fallbackGutterRatio?: number | null,
+  startIndex: number,
+  keepShortLabels: boolean,
 ): PageTextBlock[] {
-  if (!spans.length) return [];
   const safeW = Math.max(1, pageW);
   const safeH = Math.max(1, pageH);
-  const detectedGutter = detectColumnGutter(spans, safeW, safeH);
-  const gutterX = detectedGutter ?? (fallbackGutterRatio && fallbackGutterRatio > 0 ? fallbackGutterRatio * safeW : null);
+  const sorted = [...region.segments].sort((a, b) => a.top - b.top || a.left - b.left);
+  if (!sorted.length) return [];
 
-  const byTop = [...spans].sort((a, b) => a.top - b.top || a.left - b.left);
-  const rows: ViewportSpan[][] = [];
-  for (const span of byTop) {
-    const lastRow = rows[rows.length - 1];
-    if (lastRow && Math.abs(lastRow[0].top - span.top) <= Math.max(lastRow[0].fontHeight, span.fontHeight) * 0.48) {
-      lastRow.push(span);
-    } else {
-      rows.push([span]);
-    }
+  const regionW = Math.max(1, region.right - region.left);
+  const positiveGaps: number[] = [];
+  const fonts = sorted.map((s) => s.fontHeight);
+  const medianFont = computeMedian(fonts, 10);
+
+  for (let i = 1; i < sorted.length; i++) {
+    const gap = sorted[i].top - sorted[i - 1].bottom;
+    if (gap > 0 && gap <= medianFont * 2.5) positiveGaps.push(gap);
   }
+  const hasReliableGap = positiveGaps.length >= 3;
+  const medianLineGap = computeMedian(positiveGaps, medianFont * 0.45);
 
-  const segments = rows.flatMap((row) => splitRowIntoSegments(row, gutterX)).filter((s) => s.text.length > 0);
   const clusters: ParagraphCluster[] = [];
 
-  for (const seg of segments) {
+  for (const seg of sorted) {
+    const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW);
+    const segIsCaptionStart = CAPTION_RE.test(seg.text.trim());
     const segWidth = Math.max(1, seg.right - seg.left);
     let target: ParagraphCluster | undefined;
-    let bestScore = Infinity;
 
     for (let i = clusters.length - 1; i >= 0; i--) {
-      if (SECTION_HEADING_RE.test(seg.text)) break;
+      if (segHeadingLike || segIsCaptionStart) break;
       const cluster = clusters[i];
-      const sameOrFullShortEnd = seg.zone === cluster.zone ||
-        (cluster.zone === 'full' && seg.zone === 'left' && Math.abs(seg.left - cluster.left) <= 24);
-      if (!sameOrFullShortEnd) continue;
+      const firstLine = cluster.lines[0];
+      const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW);
+      const clusterIsCaption = CAPTION_RE.test(firstLine.text.trim());
 
-      // Keep section headings separate from body paragraphs even when font sizes are close.
-      if (cluster.lines.length === 1 && SECTION_HEADING_RE.test(cluster.lines[0]) &&
-        cluster.fontHeight > seg.fontHeight * 1.04) continue;
+      // HARD-SEPARATE bold/numbered/keyword headings from body lines below!
+      if (clusterHeadingLike && !clusterIsCaption) continue;
 
       const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
       const verticalGap = seg.top - cluster.bottom;
-      if (verticalGap > maxFont * 0.9 || verticalGap < -maxFont * 0.5) continue;
-      if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.35) continue;
+      const maxVerticalGap = hasReliableGap
+        ? Math.max(medianLineGap * 1.38, maxFont * 0.35)
+        : Math.max(medianLineGap * 1.38, maxFont * 0.9);
+      if (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5) continue;
+
+      // Tighten font-size merge tolerance to 0.12
+      if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.12) continue;
+
+      // Break if transitioning from normal body into predominantly bold heading-like line or vice versa
+      const clusterBold =
+        cluster.lines.reduce((s, l) => s + l.boldRatio * Math.max(1, l.text.length), 0) /
+        Math.max(1, cluster.lines.reduce((s, l) => s + Math.max(1, l.text.length), 0));
+      if (!clusterIsCaption && clusterBold >= 0.7 && seg.boldRatio < 0.35) continue;
+      if (!clusterIsCaption && clusterBold < 0.35 && seg.boldRatio >= 0.7 && segWidth < regionW * 0.85) continue;
 
       const clusterWidth = Math.max(1, cluster.right - cluster.left);
       const overlap = Math.min(seg.right, cluster.right) - Math.max(seg.left, cluster.left);
@@ -175,14 +610,15 @@ export function clusterViewportSpansToBlocks(
       if (overlapRatio < 0.35 && !leftAligned) continue;
 
       const indentedStart = seg.left - cluster.left > maxFont * 0.85 && cluster.lines.length >= 1;
-      const shortPrevLine = cluster.lines.length >= 2 && cluster.lastLineEndedSentence &&
-        cluster.lastLineRight < cluster.right - clusterWidth * 0.2;
+      const shortPrevLine =
+        cluster.lines.length >= 1 &&
+        cluster.lastLineEndedSentence &&
+        cluster.lastLineRight < Math.max(cluster.right, region.right) - Math.max(clusterWidth, regionW) * 0.2;
       if (indentedStart || shortPrevLine) continue;
 
-      if (verticalGap < bestScore) {
-        bestScore = verticalGap;
-        target = cluster;
-      }
+      // Only merge into the immediately compatible preceding cluster
+      target = cluster;
+      break;
     }
 
     const endedSentence = /[.!?:;。！？]$/.test(seg.text);
@@ -190,7 +626,7 @@ export function clusterViewportSpansToBlocks(
       target.left = Math.min(target.left, seg.left);
       target.right = Math.max(target.right, seg.right);
       target.bottom = Math.max(target.bottom, seg.bottom);
-      target.lines.push(seg.text);
+      target.lines.push(seg);
       target.lastLineRight = seg.right;
       target.lastLineEndedSentence = endedSentence;
     } else {
@@ -200,81 +636,69 @@ export function clusterViewportSpansToBlocks(
         top: seg.top,
         bottom: seg.bottom,
         fontHeight: seg.fontHeight,
-        zone: seg.zone,
-        lines: [seg.text],
+        lines: [seg],
         lastLineRight: seg.right,
         lastLineEndedSentence: endedSentence,
+        columnIndex: region.columnIndex,
       });
     }
   }
 
-  // Promote solo left-aligned headings/lines above the 2-column region to 'full' so top-to-bottom order holds.
-  const rightClusters = clusters.filter((c) => c.zone === 'right');
-  const trueTwoColLeft = new Set(
-    clusters.filter((c) => c.zone === 'left' && rightClusters.some(
-      (r) => r.top <= c.bottom + 80 && r.bottom >= c.top - 80,
-    )),
-  );
-  for (const c of clusters) {
-    if (c.zone === 'left' && !trueTwoColLeft.has(c)) c.zone = 'full';
-  }
+  const blocks: PageTextBlock[] = [];
+  for (const cluster of clusters) {
+    const joined = stitchSelectedText(cluster.lines.map((l) => l.text).join('\n'));
+    if (!(keepShortLabels ? isProseOrLabel(joined) : isProseOrHeading(joined))) continue;
 
-  // Order blocks in natural academic reading order: top full-width -> left col -> right col -> bottom full-width.
-  const colClusters = clusters.filter((c) => c.zone === 'left' || c.zone === 'right');
-  const firstColTop = colClusters.length ? Math.min(...colClusters.map((c) => c.top)) : Infinity;
-  const topFull = clusters.filter((c) => c.zone === 'full' && c.top < firstColTop).sort((a, b) => a.top - b.top);
-  const leftCol = clusters.filter((c) => c.zone === 'left').sort((a, b) => a.top - b.top);
-  const rightCol = clusters.filter((c) => c.zone === 'right').sort((a, b) => a.top - b.top);
-  const bottomFull = clusters.filter((c) => c.zone === 'full' && c.top >= firstColTop).sort((a, b) => a.top - b.top);
-  const ordered = [...topFull, ...leftCol, ...rightCol, ...bottomFull];
-
-  const zoneBlocks: { zone: ColumnZone; block: PageTextBlock }[] = [];
-  for (const cluster of ordered) {
-    const joined = stitchSelectedText(cluster.lines.join('\n'));
-    if (!isProseOrHeading(joined)) continue;
     const padX = 0.003;
     const padY = 0.0015;
     const x = Math.max(0, cluster.left / safeW - padX);
     const y = Math.max(0, cluster.top / safeH - padY);
     const w = Math.min(1 - x, (cluster.right - cluster.left) / safeW + padX * 2);
     const h = Math.min(1 - y, (cluster.bottom - cluster.top) / safeH + padY * 2);
-    if (w <= 0.02 || h <= 0.006) continue;
+    if (w <= 0.008 || h <= 0.005) continue;
 
-    zoneBlocks.push({
-      zone: cluster.zone,
-      block: {
-        id: `p${pageNumber}-b${zoneBlocks.length}`,
-        pageNumber,
-        index: zoneBlocks.length,
-        text: joined,
-        rect: { x, y, w, h },
-        fontSize: cluster.fontHeight / safeH,
-      },
+    const charTotal = Math.max(1, cluster.lines.reduce((s, l) => s + Math.max(1, l.text.length), 0));
+    const avgBold = cluster.lines.reduce((s, l) => s + l.boldRatio * Math.max(1, l.text.length), 0) / charTotal;
+    const avgItalic = cluster.lines.reduce((s, l) => s + l.italicRatio * Math.max(1, l.text.length), 0) / charTotal;
+    const lineHeightRatio = computeLineHeightRatio(cluster.lines, cluster.fontHeight);
+    const alignment = computeLineAlignment(cluster.lines, region.left, region.right);
+
+    const idx = startIndex + blocks.length;
+    blocks.push({
+      id: `p${pageNumber}-b${idx}`,
+      pageNumber,
+      index: idx,
+      text: joined,
+      rect: { x, y, w, h },
+      fontSize: cluster.fontHeight / safeH,
+      fontWeight: avgBold >= 0.6 ? 'bold' : 'normal',
+      fontStyle: avgItalic >= 0.6 ? 'italic' : 'normal',
+      alignment,
+      ...(lineHeightRatio !== undefined ? { lineHeightRatio } : {}),
+      ...(cluster.columnIndex !== undefined ? { columnIndex: cluster.columnIndex } : {}),
     });
   }
 
-  // Prevent vertical overlap only between consecutive blocks that actually overlap horizontally.
-  for (let i = 0; i < zoneBlocks.length; i++) {
-    const cur = zoneBlocks[i].block;
-    for (let j = i + 1; j < zoneBlocks.length; j++) {
-      const next = zoneBlocks[j].block;
+  return blocks;
+}
+
+function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i];
+    for (let j = i + 1; j < blocks.length; j++) {
+      const next = blocks[j];
       const horizOverlap = Math.min(cur.rect.x + cur.rect.w, next.rect.x + next.rect.w) - Math.max(cur.rect.x, next.rect.x);
       if (horizOverlap <= 0.02) continue;
       if (next.rect.y > cur.rect.y) {
         const maxBottom = next.rect.y - 0.0015;
         if (cur.rect.y + cur.rect.h > maxBottom) {
-          cur.rect.h = Math.max(0.006, maxBottom - cur.rect.y);
+          cur.rect.h = Math.max(0.005, maxBottom - cur.rect.y);
         }
         break;
       }
     }
   }
-
-  return assignBlockRoles(zoneBlocks.map((item) => item.block), pageNumber);
 }
-
-const SKIP_STRIP_RE = /^(?:contents lists available at|journal homepage:|elsevier\b|plos one\s*\||received\s+\d+|accepted\s+\d+|available online\s+\d+|\*?\s*corresponding author|e-?mail address:|1568-9972\/|https?:\/\/(?:dx\.)?doi\.org\/|arxiv:\d{4}\.\d+|article info$|keywords?:?$|equally contributing|©\s*\d{4})/i;
-const CAPTION_RE = /^(?:fig(?:ure|\.)?|table|scheme|box|chart)\s*\d+[a-z]?(?:\s*[:.\-–]|\s+[A-Z])/i;
 
 function isNumericTableCell(trimmed: string): boolean {
   if (trimmed.length >= 100) return false;
@@ -290,7 +714,63 @@ function isNumericTableCell(trimmed: string): boolean {
   return false;
 }
 
-function assignBlockRoles(blocks: PageTextBlock[], pageNumber: number): PageTextBlock[] {
+function isFormulaText(trimmed: string): boolean {
+  if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
+  const compact = trimmed.replace(/\s+/g, '');
+  if (compact.length < 3) return false;
+  const symbolMatches = compact.match(MATH_SYMBOL_RE)?.length ?? 0;
+  const ratio = symbolMatches / compact.length;
+  const hasEqNum = EQ_NUMBER_RE.test(trimmed);
+  const longWords = (trimmed.match(/\b[A-Za-z]{4,}\b/g) ?? []).length;
+  if (hasEqNum && (ratio >= 0.06 || /[=<>≈≤≥]/.test(trimmed)) && longWords < 8) return true;
+  if (ratio >= 0.16 && /[=≈≤≥<>→]/.test(trimmed) && longWords < 6) return true;
+  return false;
+}
+
+function classifyHeadingLevel(trimmed: string, fontSize: number, docMedianFont: number): BlockRole {
+  if (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed)) {
+    return 'appendix_heading';
+  }
+  if (NUMBERED_H3_RE.test(trimmed)) return 'heading3';
+  if (NUMBERED_H2_RE.test(trimmed)) return 'heading2';
+  if (NUMBERED_H1_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return 'heading1';
+  if (fontSize >= docMedianFont * 1.18) return 'heading1';
+  return 'heading2';
+}
+
+function normalizeHeaderFooterKey(text: string): string {
+  return text.toLowerCase().replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function isAuthorLikeBlock(trimmed: string): boolean {
+  if (trimmed.length > 360) return false;
+  if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
+  if (AFFILIATION_HINT_RE.test(trimmed)) return true;
+  if (/[*†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(trimmed) && /[A-Z][a-z]+/.test(trimmed)) return true;
+  // Comma-separated author names without sentence-ending prose punctuation
+  if (!/[.?!。！？]\s*$/.test(trimmed)) {
+    const capTokens = trimmed.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
+    const commas = (trimmed.match(/,/g) ?? []).length;
+    if (commas >= 1 && capTokens.length >= 2 && trimmed.length < 220) return true;
+  }
+  return false;
+}
+
+function rectIntersectionRatioOfBlock(blockRect: NormalizedRect, anchorRect: NormalizedRect): {
+  ratio: number;
+  centerInside: boolean;
+} {
+  const ix = Math.min(blockRect.x + blockRect.w, anchorRect.x + anchorRect.w) - Math.max(blockRect.x, anchorRect.x);
+  const iy = Math.min(blockRect.y + blockRect.h, anchorRect.y + anchorRect.h) - Math.max(blockRect.y, anchorRect.y);
+  const inter = ix > 0 && iy > 0 ? ix * iy : 0;
+  const area = Math.max(blockRect.w * blockRect.h, 1e-6);
+  const cx = blockRect.x + blockRect.w / 2;
+  const cy = blockRect.y + blockRect.h / 2;
+  const centerInside = cx >= anchorRect.x && cx <= anchorRect.x + anchorRect.w && cy >= anchorRect.y && cy <= anchorRect.y + anchorRect.h;
+  return { ratio: inter / area, centerInside };
+}
+
+function assignLegacySinglePageRoles(blocks: PageTextBlock[], pageNumber: number): PageTextBlock[] {
   const bodyFonts = blocks.filter((b) => b.text.length >= 40).map((b) => b.fontSize).sort((a, b) => a - b);
   const medianFont = bodyFonts.length ? bodyFonts[Math.floor(bodyFonts.length / 2)] : 0.011;
 
@@ -321,7 +801,10 @@ function assignBlockRoles(blocks: PageTextBlock[], pageNumber: number): PageText
       role = 'title';
     } else if (
       SECTION_HEADING_RE.test(trimmed) ||
-      /^\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{2,90}$/.test(trimmed) ||
+      NUMBERED_H1_RE.test(trimmed) ||
+      NUMBERED_H2_RE.test(trimmed) ||
+      NUMBERED_H3_RE.test(trimmed) ||
+      (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed)) ||
       (block.fontSize >= medianFont * 1.08 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed))
     ) {
       role = 'heading';
@@ -335,7 +818,392 @@ function assignBlockRoles(blocks: PageTextBlock[], pageNumber: number): PageText
   });
 }
 
-const REFERENCES_HEADING_RE = /^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|works cited|literature cited|参考文献)(?:\s*:?\s*$|\s+(?:\[1\]|1\.))/i;
+function applyTranslatableFlag(block: PageTextBlock, role: BlockRole): PageTextBlock {
+  const isProtected = PROTECTED_ROLES.has(role);
+  const protectReason = isProtected ? roleToProtectReason(role) : undefined;
+  return {
+    ...block,
+    role,
+    translatable: !isProtected,
+    ...(protectReason ? { protectReason } : { protectReason: undefined }),
+  };
+}
+
+export function clusterViewportSpansToBlocks(
+  spans: ViewportSpan[],
+  pageW: number,
+  pageH: number,
+  pageNumber: number,
+  fallbackGutterRatio?: number | null,
+): PageTextBlock[] {
+  if (!spans.length) return [];
+  const safeW = Math.max(1, pageW);
+  const safeH = Math.max(1, pageH);
+  const detectedGutter = detectColumnGutter(spans, safeW, safeH);
+  const fallbackGutterX =
+    detectedGutter ?? (fallbackGutterRatio && fallbackGutterRatio > 0 ? fallbackGutterRatio * safeW : null);
+
+  const segments = buildLineSegments(spans, fallbackGutterX);
+  if (!segments.length) return [];
+  const medianFont = computeMedian(segments.map((s) => s.fontHeight), 10);
+  const regions = segmentRegionXYCut(segments, safeW, safeH, medianFont, []);
+
+  const blocks: PageTextBlock[] = [];
+  for (const region of regions) {
+    const regionBlocks = clusterRegionIntoBlocks(region, safeW, safeH, pageNumber, blocks.length, false);
+    blocks.push(...regionBlocks);
+  }
+  preventConsecutiveVerticalOverlap(blocks);
+  return assignLegacySinglePageRoles(blocks, pageNumber);
+}
+
+export function buildDocumentLayout(rawPages: RawPageExtract[], outline: OutlineNode[]): PageTextData[] {
+  if (!rawPages.length) return [];
+
+  // Phase 1: Per-page line building, recursive XY-Cut, and style-aware paragraph clustering
+  const pageDrafts: { raw: RawPageExtract; blocks: PageTextBlock[] }[] = [];
+  const gutterRatios: number[] = [];
+  for (const raw of rawPages) {
+    const g = detectColumnGutter(raw.spans, Math.max(1, raw.width), Math.max(1, raw.height));
+    if (g !== null) gutterRatios.push(g / Math.max(1, raw.width));
+  }
+  const docGutterRatio =
+    gutterRatios.length >= 2 || gutterRatios.length >= Math.ceil(rawPages.length * 0.3)
+      ? computeMedian(gutterRatios, 0)
+      : null;
+
+  for (const raw of rawPages) {
+    const safeW = Math.max(1, raw.width);
+    const safeH = Math.max(1, raw.height);
+    const fallbackGutterX = docGutterRatio && docGutterRatio > 0 ? docGutterRatio * safeW : null;
+    const segments = buildLineSegments(raw.spans, fallbackGutterX);
+    const medianFont = computeMedian(segments.map((s) => s.fontHeight), 10);
+
+    // Exclude wide spanning images / shaded boxes when finding column cuts
+    const spanningVisualRects = [
+      ...raw.primitives.imageRects,
+      ...raw.primitives.shadedBoxes,
+    ].filter((r) => r.w >= 0.55);
+
+    const regions = segmentRegionXYCut(segments, safeW, safeH, medianFont, spanningVisualRects);
+    const blocks: PageTextBlock[] = [];
+    for (const region of regions) {
+      blocks.push(...clusterRegionIntoBlocks(region, safeW, safeH, raw.pageNumber, blocks.length, true));
+    }
+    preventConsecutiveVerticalOverlap(blocks);
+    pageDrafts.push({ raw, blocks });
+  }
+
+  // Phase 2A: Document-wide body font median
+  const allLongBlockFonts = pageDrafts
+    .flatMap((d) => d.blocks)
+    .filter((b) => b.text.trim().length >= 60)
+    .map((b) => b.fontSize);
+  const docMedianFont = computeMedian(allLongBlockFonts, 0.011);
+
+  // Phase 2B: Repeated header/footer detection across >= 3 distinct pages
+  const edgeTextPages = new Map<string, Set<number>>();
+  for (const draft of pageDrafts) {
+    for (const b of draft.blocks) {
+      const trimmed = b.text.trim();
+      const inEdgeBand = b.rect.y < 0.07 || b.rect.y + b.rect.h > 0.93;
+      if (!inEdgeBand || trimmed.length >= 150) continue;
+      const key = normalizeHeaderFooterKey(trimmed);
+      if (!key) continue;
+      let pages = edgeTextPages.get(key);
+      if (!pages) {
+        pages = new Set<number>();
+        edgeTextPages.set(key, pages);
+      }
+      pages.add(draft.raw.pageNumber);
+    }
+  }
+
+  // Phase 2C: Per-page visual anchors + semantic role classification
+  const pages: PageTextData[] = [];
+  for (const draft of pageDrafts) {
+    const { raw } = draft;
+    const blocks = draft.blocks;
+    const lowerFootnoteRules = raw.primitives.hRules.filter((r) => r.y >= 0.72 && r.y <= 0.92 && r.x2 - r.x1 >= 0.08);
+    const lowestRuleY = lowerFootnoteRules.length ? Math.min(...lowerFootnoteRules.map((r) => r.y)) : Infinity;
+
+    // Pre-mark captions so visual anchor detection uses them accurately
+    const preAnnotated = blocks.map((b) =>
+      CAPTION_RE.test(b.text.trim()) ? { ...b, role: 'caption' as BlockRole } : b,
+    );
+    const visuals: PageVisualAnchor[] = detectVisualAnchorsFromPrimitives(
+      raw.pageNumber,
+      raw.width,
+      raw.height,
+      raw.spans,
+      preAnnotated,
+      raw.primitives,
+    );
+
+    // Identify page-1 title candidates BEFORE role pass so page-1 title is never killed as header
+    const page1TitleFont =
+      raw.pageNumber === 1
+        ? Math.max(
+            0,
+            ...blocks
+              .filter((b) => {
+                const t = b.text.trim();
+                const repeatCount = edgeTextPages.get(normalizeHeaderFooterKey(t))?.size ?? 0;
+                return (
+                  b.rect.y < 0.45 &&
+                  b.fontSize >= docMedianFont * 1.25 &&
+                  t.length >= 10 &&
+                  repeatCount < 3 &&
+                  !SKIP_STRIP_RE.test(t) &&
+                  !SECTION_HEADING_RE.test(t) &&
+                  !CAPTION_RE.test(t)
+                );
+              })
+              .map((b) => b.fontSize),
+          )
+        : 0;
+
+    let seenTitle = false;
+    let seenFirstSection = false;
+    let prevRole: BlockRole | null = null;
+    let prevText = '';
+    const classified: PageTextBlock[] = [];
+
+    for (const block of blocks) {
+      const trimmed = block.text.trim();
+      const inEdgeBand = block.rect.y < 0.07 || block.rect.y + block.rect.h > 0.93;
+      const edgeKey = normalizeHeaderFooterKey(trimmed);
+      const repeatCount = edgeKey ? (edgeTextPages.get(edgeKey)?.size ?? 0) : 0;
+      const isRepeatedEdge = inEdgeBand && repeatCount >= 3;
+      const isPurePageNum = PURE_PAGE_NUMBER_RE.test(trimmed) && (inEdgeBand || trimmed.length <= 4);
+      const isPage1TitleCandidate =
+        raw.pageNumber === 1 &&
+        page1TitleFont >= docMedianFont * 1.25 &&
+        block.rect.y < 0.45 &&
+        block.fontSize >= page1TitleFont * 0.88 &&
+        !isRepeatedEdge &&
+        !SKIP_STRIP_RE.test(trimmed) &&
+        !SECTION_HEADING_RE.test(trimmed) &&
+        !CAPTION_RE.test(trimmed) &&
+        trimmed.length >= 10;
+
+      // Check visual anchor masking (skip captions so captions stay translatable!)
+      const isCaption = CAPTION_RE.test(trimmed);
+      let maskedByVisual: BlockRole | null = null;
+      if (!isCaption && !isPage1TitleCandidate) {
+        for (const v of visuals) {
+          const { ratio, centerInside } = rectIntersectionRatioOfBlock(block.rect, v.rect);
+          if (ratio >= 0.45 || centerInside) {
+            if (v.kind === 'table') {
+              maskedByVisual = 'table_cell';
+              break;
+            }
+            if (v.kind === 'formula') {
+              maskedByVisual = 'formula';
+              break;
+            }
+            if (v.kind === 'figure' && trimmed.length <= 80) {
+              maskedByVisual = 'figure_label';
+              break;
+            }
+          }
+        }
+      }
+
+      let role: BlockRole = 'body';
+
+      if (isPage1TitleCandidate) {
+        role = 'title';
+        seenTitle = true;
+      } else if (isRepeatedEdge || isPurePageNum || (inEdgeBand && SKIP_STRIP_RE.test(trimmed))) {
+        role = 'header_footer';
+      } else if (SKIP_STRIP_RE.test(trimmed) && trimmed.length < 180) {
+        role = 'header_footer';
+      } else if (maskedByVisual) {
+        role = maskedByVisual;
+      } else if (isCaption) {
+        role = 'caption';
+      } else if (isFormulaText(trimmed)) {
+        role = 'formula';
+      } else if (
+        APPENDIX_HEADING_RE.test(trimmed) &&
+        trimmed.length <= 100 &&
+        !/[.?!。！？]$/.test(trimmed)
+      ) {
+        role = 'appendix_heading';
+        seenFirstSection = true;
+      } else if (
+        SECTION_HEADING_RE.test(trimmed) ||
+        NUMBERED_H3_RE.test(trimmed) ||
+        NUMBERED_H2_RE.test(trimmed) ||
+        NUMBERED_H1_RE.test(trimmed) ||
+        (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
+        (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
+      ) {
+        role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
+        seenFirstSection = true;
+      } else if (
+        raw.pageNumber === 1 &&
+        seenTitle &&
+        !seenFirstSection &&
+        block.rect.y < 0.55 &&
+        isAuthorLikeBlock(trimmed)
+      ) {
+        role = 'author';
+      } else if (isNumericTableCell(trimmed)) {
+        role = 'table_cell';
+      } else if (
+        /^glossary\s*:?\s*$/i.test(prevText) ||
+        (trimmed.match(/[A-Z0-9]{2,}\s*=\s*[^;]{2,}/g) ?? []).length >= 3
+      ) {
+        role = 'glossary';
+      } else if (
+        (prevRole === 'heading1' || prevRole === 'heading2' || prevRole === 'heading') &&
+        /^abstract\s*:?\s*$/i.test(prevText)
+      ) {
+        role = 'abstract';
+      } else if (
+        /^abstract\s*[:.]\s+\S+/i.test(trimmed) &&
+        raw.pageNumber <= 2
+      ) {
+        role = 'abstract';
+        seenFirstSection = true;
+      } else if (
+        ((block.rect.y >= 0.78 && block.fontSize <= docMedianFont * 0.9) || block.rect.y >= lowestRuleY) &&
+        FOOTNOTE_START_RE.test(trimmed) &&
+        trimmed.length >= 10
+      ) {
+        role = 'footnote';
+      } else if (!isProseOrHeading(trimmed)) {
+        role = 'skip';
+      }
+
+      prevRole = role;
+      prevText = trimmed;
+      classified.push(applyTranslatableFlag(block, role));
+    }
+
+    // Merge consecutive page-1 title blocks when vertically adjacent
+    const mergedBlocks: PageTextBlock[] = [];
+    for (const block of classified) {
+      const prev = mergedBlocks[mergedBlocks.length - 1];
+      if (
+        raw.pageNumber === 1 &&
+        prev &&
+        prev.role === 'title' &&
+        block.role === 'title' &&
+        block.rect.y - (prev.rect.y + prev.rect.h) <= Math.max(prev.fontSize, block.fontSize) * 1.5
+      ) {
+        prev.text = stitchSelectedText(`${prev.text}\n${block.text}`);
+        const x1 = Math.min(prev.rect.x, block.rect.x);
+        const y1 = Math.min(prev.rect.y, block.rect.y);
+        const x2 = Math.max(prev.rect.x + prev.rect.w, block.rect.x + block.rect.w);
+        const y2 = Math.max(prev.rect.y + prev.rect.h, block.rect.y + block.rect.h);
+        prev.rect = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+        continue;
+      }
+      mergedBlocks.push(block);
+    }
+
+    // Re-index blocks cleanly after title merge
+    const reindexed = mergedBlocks.map((b, idx) => ({
+      ...b,
+      id: `p${raw.pageNumber}-b${idx}`,
+      index: idx,
+    }));
+
+    const paragraphs = reindexed.map((b) => b.text);
+    pages.push({
+      pageNumber: raw.pageNumber,
+      text: paragraphs.join('\n\n'),
+      paragraphs,
+      blocks: reindexed,
+      visuals,
+      blocksVersion: BLOCKS_VERSION,
+    });
+  }
+
+  // Phase 2D: References + Appendix resumption across document
+  const refStart = findReferencesStart(pages, outline);
+  if (refStart) {
+    let inReferences = false;
+    for (const page of pages) {
+      const blocks = page.blocks ?? [];
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (!inReferences) {
+          if (page.pageNumber === refStart.pageNumber && i === refStart.blockIndex) {
+            inReferences = true;
+          } else {
+            continue;
+          }
+        }
+
+        const trimmed = b.text.trim();
+        // Resume translatable=true when entering Appendix / Supplementary section!
+        const isAppendixHeading =
+          b.role === 'appendix_heading' ||
+          (APPENDIX_HEADING_RE.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed));
+
+        if (isAppendixHeading) {
+          inReferences = false;
+          blocks[i] = applyTranslatableFlag(b, 'appendix_heading');
+          continue;
+        }
+
+        if (b.role !== 'header_footer' && b.role !== 'formula' && b.role !== 'table_cell' && b.role !== 'figure_label') {
+          blocks[i] = applyTranslatableFlag(b, 'reference');
+        }
+      }
+    }
+  }
+
+  // Phase 2E: Cross-column / cross-page continuation linking
+  interface FlatRef {
+    block: PageTextBlock;
+    order: number;
+  }
+  const flatBlocks: FlatRef[] = [];
+  let seq = 0;
+  for (const page of pages) {
+    for (const b of page.blocks ?? []) {
+      flatBlocks.push({ block: b, order: seq++ });
+    }
+  }
+
+  const bodyRefs = flatBlocks.filter((f) => f.block.role === 'body' && f.block.translatable !== false);
+  for (let i = 0; i < bodyRefs.length - 1; i++) {
+    const prevRef = bodyRefs[i];
+    const nextRef = bodyRefs[i + 1];
+    const prev = prevRef.block;
+    const next = nextRef.block;
+
+    if (next.pageNumber - prev.pageNumber > 1) continue;
+    const prevText = prev.text.trim();
+    const nextText = next.text.trim();
+    if (!prevText || !nextText) continue;
+
+    // Must NOT end with terminal punctuation
+    if (/[.?!。！？:;]\s*$/.test(prevText)) continue;
+
+    // Next must start with lowercase letter, continuation phrase, or prev ends with hyphenation
+    const startsContinuation =
+      /^[a-z]/.test(nextText) ||
+      CONTINUATION_PHRASE_RE.test(nextText) ||
+      /[A-Za-z]-\s*$/.test(prevText);
+    if (!startsContinuation) continue;
+
+    const acrossPage = next.pageNumber !== prev.pageNumber;
+    const acrossColumn = prev.columnIndex !== next.columnIndex;
+    const hasInterveningProtected = nextRef.order - prevRef.order > 1;
+    if (!acrossPage && !acrossColumn && !hasInterveningProtected) continue;
+
+    prev.continuedByBlockId = next.id;
+    next.continuationOfBlockId = prev.id;
+  }
+
+  return pages;
+}
 
 function flattenOutline(nodes: OutlineNode[]): OutlineNode[] {
   const result: OutlineNode[] = [];
@@ -356,9 +1224,10 @@ export function findReferencesStart(
   for (const page of pagesText) {
     if (page.pageNumber < minPreferredPage) continue;
     const blocks = page.blocks ?? [];
-    const idx = blocks.findIndex((b) =>
-      REFERENCES_HEADING_RE.test(b.text.trim()) ||
-      /(?:^|\n)\s*(?:references|bibliography|参考文献)\s*(?:\[1\]|1\.)/i.test(b.text),
+    const idx = blocks.findIndex(
+      (b) =>
+        REFERENCES_HEADING_RE.test(b.text.trim()) ||
+        /(?:^|\n)\s*(?:references|bibliography|参考文献)\s*(?:\[1\]|1\.)/i.test(b.text),
     );
     if (idx !== -1) return { pageNumber: page.pageNumber, blockIndex: idx };
   }
@@ -367,14 +1236,19 @@ export function findReferencesStart(
     if (item.page && REFERENCES_HEADING_RE.test(item.title.trim())) {
       const targetPage = pagesText.find((p) => p.pageNumber === item.page);
       const blocks = targetPage?.blocks ?? [];
-      const idx = blocks.findIndex((b) =>
-        REFERENCES_HEADING_RE.test(b.text.trim()) || /^(?:\[1\]\s+|1\.\s+[A-Z])/.test(b.text.trim()),
+      const idx = blocks.findIndex(
+        (b) => REFERENCES_HEADING_RE.test(b.text.trim()) || /^(?:\[1\]\s+|1\.\s+[A-Z])/.test(b.text.trim()),
       );
       return { pageNumber: item.page, blockIndex: idx !== -1 ? idx : 0 };
     }
   }
 
   return null;
+}
+
+function isLegacyBlockTranslatable(block: PageTextBlock): boolean {
+  if (block.role && PROTECTED_ROLES.has(block.role)) return false;
+  return true;
 }
 
 export function getTranslatableBlocksForPage(
@@ -386,14 +1260,33 @@ export function getTranslatableBlocksForPage(
   const blocks = pageData?.blocks ?? [];
   if (!blocks.length) return [];
 
-  const refStart = findReferencesStart(pagesText, outline);
-  const beforeRefs = !refStart
-    ? blocks
-    : pageNumber > refStart.pageNumber
-      ? []
-      : pageNumber === refStart.pageNumber
-        ? blocks.slice(0, refStart.blockIndex)
-        : blocks;
+  // V2 layout blocks carry explicit translatable booleans (already respecting Appendix resumption).
+  if (blocks.some((b) => typeof b.translatable === 'boolean')) {
+    return blocks.filter((b) => b.translatable !== false);
+  }
 
-  return beforeRefs.filter((b) => b.role !== 'skip');
+  // Legacy fallback for blocks without explicit translatable flag
+  const refStart = findReferencesStart(pagesText, outline);
+  if (!refStart) return blocks.filter(isLegacyBlockTranslatable);
+
+  // Check if an Appendix heading resumed translatable content at or before this page
+  let inRefs = false;
+  const result: PageTextBlock[] = [];
+  for (const page of pagesText) {
+    if (page.pageNumber > pageNumber) break;
+    const pBlocks = page.blocks ?? [];
+    for (let i = 0; i < pBlocks.length; i++) {
+      const b = pBlocks[i];
+      if (!inRefs && page.pageNumber === refStart.pageNumber && i === refStart.blockIndex) {
+        inRefs = true;
+      }
+      if (inRefs && (b.role === 'appendix_heading' || APPENDIX_HEADING_RE.test(b.text.trim()))) {
+        inRefs = false;
+      }
+      if (page.pageNumber === pageNumber && !inRefs && isLegacyBlockTranslatable(b)) {
+        result.push(b);
+      }
+    }
+  }
+  return result;
 }

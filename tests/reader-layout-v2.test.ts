@@ -1,0 +1,420 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  classifyFontFlags,
+  type PageGraphicPrimitives,
+  type RawPageExtract,
+  type RichViewportSpan,
+} from '../src/lib/pdfExtract';
+import {
+  BLOCKS_VERSION,
+  buildDocumentLayout,
+  clusterViewportSpansToBlocks,
+  getTranslatableBlocksForPage,
+} from '../src/lib/pdfLayout';
+import { detectVisualAnchorsFromPrimitives } from '../src/lib/pdfVisuals';
+
+const PAGE_W = 595;
+const PAGE_H = 842;
+
+function emptyPrimitives(): PageGraphicPrimitives {
+  return { imageRects: [], hRules: [], vRules: [], shadedBoxes: [] };
+}
+
+function mkSpan(
+  str: string,
+  left: number,
+  right: number,
+  top: number,
+  fontHeight = 10,
+  opts: Partial<RichViewportSpan> = {},
+): RichViewportSpan {
+  return {
+    str,
+    left,
+    right,
+    top,
+    bottom: top + fontHeight,
+    fontHeight,
+    fontName: opts.fontName ?? 'Times-Roman',
+    fontFamily: opts.fontFamily ?? 'serif',
+    isBold: opts.isBold ?? false,
+    isItalic: opts.isItalic ?? false,
+    isMathFont: opts.isMathFont ?? false,
+    isMonoFont: opts.isMonoFont ?? false,
+    rotationDeg: opts.rotationDeg ?? 0,
+  };
+}
+
+function mkPage(
+  pageNumber: number,
+  spans: RichViewportSpan[],
+  primitives: PageGraphicPrimitives = emptyPrimitives(),
+): RawPageExtract {
+  return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
+}
+
+test('BLOCKS_VERSION is bumped to 10 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 10);
+  assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
+  assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
+  assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
+  assert.equal(classifyFontFlags('CMTI10', 'serif').isItalic, true);
+  assert.equal(classifyFontFlags('CMMI10', 'serif').isMathFont, true);
+  assert.equal(classifyFontFlags('CMSY10', 'serif').isMathFont, true);
+  assert.equal(classifyFontFlags('CambriaMath', 'math').isMathFont, true);
+  assert.equal(classifyFontFlags('CMTT10', 'monospace').isMonoFont, true);
+  assert.equal(classifyFontFlags('Courier', '').isMonoFont, true);
+});
+
+test('bold same-size and near-size numbered headings never merge into body paragraphs', () => {
+  const spans: RichViewportSpan[] = [
+    // Long body text so document median font is 10
+    mkSpan('We evaluate the proposed transformer architecture on standard machine translation benchmarks with strong results.', 50, 540, 80, 10),
+    mkSpan('The encoder maps an input sequence of symbol representations to a sequence of continuous representations.', 50, 540, 94, 10),
+    mkSpan('Given the representations, the decoder generates an output sequence of symbols one element at a time.', 50, 540, 108, 10),
+
+    // Same-size bold heading immediately above body with tiny 3px vertical gap
+    mkSpan('2. Model Architecture', 50, 190, 130, 10, { isBold: true, fontName: 'CMBX10' }),
+    mkSpan('Most competitive neural sequence transduction models have an encoder-decoder structure.', 50, 535, 143, 10),
+
+    // Near-size numbered heading (10.5 vs 10) immediately above body with tiny 3px gap
+    mkSpan('2.1 Encoder and Decoder Stacks', 50, 230, 168, 10.5, { isBold: true, fontName: 'NimbusRomNo9L-Medi' }),
+    mkSpan('The encoder is composed of a stack of six identical layers with multi-head self-attention.', 50, 535, 181.5, 10),
+
+    // Subsection 2.1.1 heading
+    mkSpan('2.1.1 Scaled Dot-Product Attention', 50, 240, 206, 10, { isBold: true, fontName: 'CMBX10' }),
+    mkSpan('We compute the dot products of the query with all keys and divide each by the square root of dimension.', 50, 540, 219, 10),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(2, spans)], []);
+  const blocks = page.blocks ?? [];
+
+  const h1 = blocks.find((b) => b.text === '2. Model Architecture');
+  const h2 = blocks.find((b) => b.text === '2.1 Encoder and Decoder Stacks');
+  const h3 = blocks.find((b) => b.text === '2.1.1 Scaled Dot-Product Attention');
+
+  assert.ok(h1, 'h1 heading should be isolated');
+  assert.ok(h2, 'h2 heading should be isolated');
+  assert.ok(h3, 'h3 heading should be isolated');
+  assert.equal(h1.role, 'heading1');
+  assert.equal(h2.role, 'heading2');
+  assert.equal(h3.role, 'heading3');
+  assert.equal(h1.fontWeight, 'bold');
+  assert.equal(h1.translatable, true);
+  assert.equal(h2.translatable, true);
+  assert.equal(h3.translatable, true);
+  assert.equal(blocks.some((b) => b.text.includes('2. Model Architecture') && b.text.includes('Most competitive')), false);
+  assert.equal(blocks.some((b) => b.text.includes('2.1 Encoder') && b.text.includes('identical layers')), false);
+});
+
+test('recursive XY-Cut segments 2-column, 3-column, and asymmetric left-sidebar layouts in reading order', () => {
+  // Case A: 2-column page with full-width spanning title above
+  const twoCol: RichViewportSpan[] = [
+    mkSpan('Full Width Spanning Header Line About Neural Architectures', 50, 540, 60, 14, { isBold: true }),
+    mkSpan('Abstract summary spanning across both columns of the academic paper page.', 50, 540, 86, 10),
+  ];
+  for (let i = 0; i < 6; i++) {
+    const y = 130 + i * 14;
+    twoCol.push(mkSpan(`LeftCol line ${i + 1} discussing attention mechanisms.`, 50, 280, y, 9));
+    twoCol.push(mkSpan(`RightCol line ${i + 1} describing layer normalization.`, 310, 540, y, 9));
+  }
+  const [p2Col] = buildDocumentLayout([mkPage(2, twoCol)], []);
+  const b2 = p2Col.blocks ?? [];
+  const headIdx = b2.findIndex((b) => b.text.includes('Full Width Spanning'));
+  const leftIdx = b2.findIndex((b) => b.text.includes('LeftCol line'));
+  const rightIdx = b2.findIndex((b) => b.text.includes('RightCol line'));
+  assert.equal(headIdx < leftIdx && leftIdx < rightIdx, true);
+  assert.equal(b2[leftIdx].columnIndex, 0);
+  assert.equal(b2[rightIdx].columnIndex, 1);
+
+  // Case B: 3-column page
+  const threeCol: RichViewportSpan[] = [];
+  for (let i = 0; i < 6; i++) {
+    const y = 100 + i * 14;
+    threeCol.push(mkSpan(`ColOne line ${i + 1} text content.`, 40, 190, y, 8.5));
+    threeCol.push(mkSpan(`ColTwo line ${i + 1} text content.`, 215, 365, y, 8.5));
+    threeCol.push(mkSpan(`ColThree line ${i + 1} text content.`, 390, 545, y, 8.5));
+  }
+  const [p3Col] = buildDocumentLayout([mkPage(3, threeCol)], []);
+  const b3 = p3Col.blocks ?? [];
+  const c1 = b3.find((b) => b.text.includes('ColOne'));
+  const c2 = b3.find((b) => b.text.includes('ColTwo'));
+  const c3 = b3.find((b) => b.text.includes('ColThree'));
+  assert.ok(c1 && c2 && c3);
+  assert.equal(c1.index < c2.index && c2.index < c3.index, true);
+  assert.equal(c1.columnIndex, 0);
+  assert.equal(c2.columnIndex, 1);
+  assert.equal(c3.columnIndex, 2);
+
+  // Case C: Asymmetric PLOS/Nature left sidebar + wide body
+  const asym: RichViewportSpan[] = [];
+  for (let i = 0; i < 6; i++) {
+    const y = 120 + i * 14;
+    asym.push(mkSpan(`Sidebar note ${i + 1} meta info.`, 35, 135, y, 8));
+    asym.push(mkSpan(`Main wide body paragraph line ${i + 1} detailing longitudinal cohort findings.`, 165, 555, y, 9.5));
+  }
+  const asymBlocks = clusterViewportSpansToBlocks(asym, PAGE_W, PAGE_H, 1);
+  const sideBlock = asymBlocks.find((b) => b.text.includes('Sidebar note'));
+  const mainBlock = asymBlocks.find((b) => b.text.includes('Main wide body'));
+  assert.ok(sideBlock && mainBlock);
+  assert.equal(sideBlock.index < mainBlock.index, true);
+  assert.equal(sideBlock.columnIndex, 0);
+  assert.equal(mainBlock.columnIndex, 1);
+  assert.equal(asymBlocks.some((b) => b.text.includes('Sidebar note') && b.text.includes('Main wide body')), false);
+});
+
+test('booktabs table rules and Table 1 caption protect table_cell while keeping caption translatable', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Table 1. Performance comparison on WMT 2014 English-to-German translation.', 50, 480, 100, 9.5, { isBold: true }),
+    // Table rows inside booktabs rules y=125..220 (normalized ~0.148..0.261)
+    mkSpan('Model', 60, 110, 135, 8.5, { isBold: true }),
+    mkSpan('BLEU', 250, 290, 135, 8.5, { isBold: true }),
+    mkSpan('FLOPs', 420, 470, 135, 8.5, { isBold: true }),
+    mkSpan('Transformer (base)', 60, 160, 165, 8.5),
+    mkSpan('27.3', 250, 280, 165, 8.5),
+    mkSpan('3.3e18', 420, 460, 165, 8.5),
+    mkSpan('Transformer (big)', 60, 155, 190, 8.5),
+    mkSpan('28.4', 250, 280, 190, 8.5),
+    mkSpan('2.3e19', 420, 460, 190, 8.5),
+    // Body paragraph below table
+    mkSpan('As shown in the table above, the big Transformer model establishes a new state-of-the-art BLEU score.', 50, 540, 260, 10),
+  ];
+
+  const primitives: PageGraphicPrimitives = {
+    imageRects: [],
+    hRules: [
+      { y: 125 / PAGE_H, x1: 50 / PAGE_W, x2: 520 / PAGE_W },
+      { y: 152 / PAGE_H, x1: 50 / PAGE_W, x2: 520 / PAGE_W },
+      { y: 215 / PAGE_H, x1: 50 / PAGE_W, x2: 520 / PAGE_W },
+    ],
+    vRules: [],
+    shadedBoxes: [],
+  };
+
+  const [page] = buildDocumentLayout([mkPage(4, spans, primitives)], []);
+  const tableAnchor = (page.visuals ?? []).find((v) => v.kind === 'table');
+  assert.ok(tableAnchor, 'expected table visual anchor');
+  assert.equal(tableAnchor.label, 'Table 1');
+
+  const blocks = page.blocks ?? [];
+  const cap = blocks.find((b) => b.text.startsWith('Table 1.'));
+  assert.ok(cap);
+  assert.equal(cap.role, 'caption');
+  assert.equal(cap.translatable, true);
+
+  const cellBlocks = blocks.filter((b) => b.text.includes('Transformer (base)') || b.text.includes('27.3') || b.text.includes('28.4'));
+  assert.equal(cellBlocks.length >= 1, true);
+  for (const c of cellBlocks) {
+    assert.equal(c.role, 'table_cell');
+    assert.equal(c.protectReason, 'table');
+    assert.equal(c.translatable, false);
+  }
+
+  const prose = blocks.find((b) => b.text.includes('state-of-the-art BLEU'));
+  assert.ok(prose);
+  assert.equal(prose.role, 'body');
+  assert.equal(prose.translatable, true);
+});
+
+test('display math line with math font and trailing (1) is detected as formula anchor and protected block', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('We compute the attention function on a set of queries simultaneously, packed together into a matrix Q.', 50, 540, 120, 10),
+    mkSpan('Attention(Q, K, V) =', 160, 265, 160, 10, { isMathFont: true, fontName: 'CMMI10' }),
+    mkSpan('softmax(QKᵀ / √d)V', 270, 385, 160, 10, { isMathFont: true, fontName: 'CMSY10' }),
+    mkSpan('(1)', 515, 535, 160, 10),
+    mkSpan('We suspect that for large values of the key dimension, dot products grow large in magnitude.', 50, 540, 205, 10),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(3, spans)], []);
+  const formulaAnchor = (page.visuals ?? []).find((v) => v.kind === 'formula');
+  assert.ok(formulaAnchor, 'expected formula visual anchor');
+  assert.equal(formulaAnchor.label, '(1)');
+
+  const blocks = page.blocks ?? [];
+  const formulaBlock = blocks.find((b) => b.text.includes('Attention(Q, K, V)'));
+  assert.ok(formulaBlock);
+  assert.equal(formulaBlock.role, 'formula');
+  assert.equal(formulaBlock.protectReason, 'formula');
+  assert.equal(formulaBlock.translatable, false);
+
+  // Also test pure detectVisualAnchorsFromPrimitives helper directly
+  const directAnchors = detectVisualAnchorsFromPrimitives(3, PAGE_W, PAGE_H, spans, blocks, emptyPrimitives());
+  assert.equal(directAnchors.some((a) => a.kind === 'formula'), true);
+});
+
+test('figure internal short labels are protected as figure_label while Figure 1 caption stays translatable', () => {
+  const imageRect = { x: 0.12, y: 0.12, w: 0.76, h: 0.30 };
+  const spans: RichViewportSpan[] = [
+    mkSpan('Encoder Block', 120, 195, 160, 8),
+    mkSpan('Multi-Head', 250, 310, 210, 8),
+    mkSpan('Softmax', 380, 425, 260, 8),
+    mkSpan('Figure 1. The Transformer model architecture showing encoder and decoder stacks with residual connections.', 60, 530, 380, 9),
+    mkSpan('Each layer in the encoder has two sub-layers consisting of multi-head attention and feed-forward networks.', 50, 540, 430, 10),
+  ];
+
+  const primitives: PageGraphicPrimitives = {
+    imageRects: [imageRect],
+    hRules: [],
+    vRules: [],
+    shadedBoxes: [],
+  };
+
+  const [page] = buildDocumentLayout([mkPage(3, spans, primitives)], []);
+  const figAnchor = (page.visuals ?? []).find((v) => v.kind === 'figure');
+  assert.ok(figAnchor, 'expected figure anchor');
+  assert.equal(figAnchor.label, 'Figure 1');
+
+  const blocks = page.blocks ?? [];
+  const labelBlocks = blocks.filter((b) => ['Encoder Block', 'Multi-Head', 'Softmax'].includes(b.text.trim()));
+  assert.equal(labelBlocks.length, 3);
+  for (const lb of labelBlocks) {
+    assert.equal(lb.role, 'figure_label');
+    assert.equal(lb.protectReason, 'figure_label');
+    assert.equal(lb.translatable, false);
+  }
+
+  const cap = blocks.find((b) => b.text.startsWith('Figure 1.'));
+  assert.ok(cap);
+  assert.equal(cap.role, 'caption');
+  assert.equal(cap.translatable, true);
+});
+
+test('repeated header/footer across >= 3 pages is marked header_footer while page-1 top title is preserved', () => {
+  const pages: RawPageExtract[] = [
+    mkPage(1, [
+      // Large page-1 title near top Y (within top 7%!)
+      mkSpan('Attention Is All You Need for Sequence Modeling', 50, 520, 34, 18, { isBold: true }),
+      mkSpan('Ashish Vaswani*, Noam Shazeer*, Niki Parmar*', 60, 420, 74, 10),
+      mkSpan('Google Brain Research', 60, 210, 92, 9),
+      mkSpan('Abstract', 50, 110, 130, 11, { isBold: true }),
+      mkSpan('The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.', 50, 540, 152, 10),
+      mkSpan('Journal of Neural Modeling Vol. 1', 180, 410, 808, 8),
+    ]),
+    mkPage(2, [
+      mkSpan('Attention Is All You Need — Running Header', 150, 430, 24, 8),
+      mkSpan('In this work we propose the Transformer, a model architecture eschewing recurrence entirely.', 50, 540, 110, 10),
+      mkSpan('Journal of Neural Modeling Vol. 2', 180, 410, 808, 8),
+    ]),
+    mkPage(3, [
+      mkSpan('Attention Is All You Need — Running Header', 150, 430, 24, 8),
+      mkSpan('Most competitive neural sequence transduction models have an encoder-decoder structure.', 50, 540, 110, 10),
+      mkSpan('Journal of Neural Modeling Vol. 3', 180, 410, 808, 8),
+    ]),
+    mkPage(4, [
+      mkSpan('Attention Is All You Need — Running Header', 150, 430, 24, 8),
+      mkSpan('We trained our models on the standard WMT 2014 English-German dataset with great efficiency.', 50, 540, 110, 10),
+      mkSpan('Journal of Neural Modeling Vol. 4', 180, 410, 808, 8),
+    ]),
+  ];
+
+  const layout = buildDocumentLayout(pages, []);
+
+  // Page 1 title MUST NOT be killed even though y < 0.07
+  const p1Title = layout[0].blocks?.find((b) => b.text.includes('Attention Is All You Need for Sequence'));
+  assert.ok(p1Title);
+  assert.equal(p1Title.role, 'title');
+  assert.equal(p1Title.translatable, true);
+
+  // Page 1 author block MUST be protected
+  const p1Author = layout[0].blocks?.find((b) => b.text.includes('Ashish Vaswani'));
+  assert.ok(p1Author);
+  assert.equal(p1Author.role, 'author');
+  assert.equal(p1Author.protectReason, 'author');
+  assert.equal(p1Author.translatable, false);
+
+  // Repeated header on pages 2-4 and footer on pages 1-4 MUST be header_footer
+  for (const pIdx of [1, 2, 3]) {
+    const hdr = layout[pIdx].blocks?.find((b) => b.text.includes('Running Header'));
+    assert.ok(hdr, `missing header on page ${pIdx + 1}`);
+    assert.equal(hdr.role, 'header_footer');
+    assert.equal(hdr.translatable, false);
+  }
+  for (const p of layout) {
+    const ftr = p.blocks?.find((b) => b.text.includes('Journal of Neural Modeling'));
+    assert.ok(ftr, `missing footer on page ${p.pageNumber}`);
+    assert.equal(ftr.role, 'header_footer');
+    assert.equal(ftr.translatable, false);
+  }
+});
+
+test('References marks bibliography protected while subsequent Appendix A resumes translatable=true', () => {
+  const pages: RawPageExtract[] = [
+    mkPage(1, [
+      mkSpan('1. Introduction', 50, 160, 100, 11, { isBold: true }),
+      mkSpan('Recurrent models typically factor computation along the symbol positions of the input sequences.', 50, 540, 125, 10),
+    ]),
+    mkPage(2, [
+      mkSpan('References', 50, 130, 100, 11, { isBold: true }),
+      mkSpan('[1] Bahdanau et al. Neural machine translation by jointly learning to align and translate. 2014.', 50, 540, 130, 9.5),
+      mkSpan('[2] Hochreiter and Schmidhuber. Long short-term memory. Neural Computation. 1997.', 50, 540, 160, 9.5),
+    ]),
+    mkPage(3, [
+      mkSpan('[3] Sutskever et al. Sequence to sequence learning with neural networks. NeurIPS 2014.', 50, 540, 100, 9.5),
+      mkSpan('Appendix A Implementation Details', 50, 290, 160, 11, { isBold: true }),
+      mkSpan('In this appendix we provide detailed hyperparameter settings and training schedules for reproducibility.', 50, 540, 190, 10),
+    ]),
+  ];
+
+  const layout = buildDocumentLayout(pages, []);
+
+  // Page 2: References + entries protected
+  const p2Trans = getTranslatableBlocksForPage(layout, [], 2);
+  assert.equal(p2Trans.length, 0);
+  for (const b of layout[1].blocks ?? []) {
+    assert.equal(b.role, 'reference');
+    assert.equal(b.translatable, false);
+    assert.equal(b.protectReason, 'reference');
+  }
+
+  // Page 3: [3] reference protected, Appendix A heading & prose RESUME translatable=true
+  const ref3 = layout[2].blocks?.find((b) => b.text.includes('[3] Sutskever'));
+  const appHead = layout[2].blocks?.find((b) => b.text.includes('Appendix A'));
+  const appBody = layout[2].blocks?.find((b) => b.text.includes('hyperparameter settings'));
+  assert.ok(ref3 && appHead && appBody);
+  assert.equal(ref3.role, 'reference');
+  assert.equal(ref3.translatable, false);
+  assert.equal(appHead.role, 'appendix_heading');
+  assert.equal(appHead.translatable, true);
+  assert.equal(appBody.role, 'body');
+  assert.equal(appBody.translatable, true);
+
+  const p3Trans = getTranslatableBlocksForPage(layout, [], 3);
+  assert.deepEqual(
+    p3Trans.map((b) => b.text),
+    [appHead.text, appBody.text],
+  );
+});
+
+test('cross-column and cross-page continuation links connect incomplete sentence blocks', () => {
+  const pages: RawPageExtract[] = [
+    mkPage(1, [
+      // Left column ends mid-sentence (no terminal punctuation)
+      mkSpan('The proposed multi-head attention layer allows the model to jointly attend to information from', 45, 280, 120, 10),
+      mkSpan('different representation subspaces at different positions simultaneously which', 45, 275, 134, 10),
+      // Right column continues with lowercase letter and ends mid-sentence
+      mkSpan('cannot be achieved with a single attention head due to averaging across all positions', 310, 545, 120, 10),
+      mkSpan('within the sequence and across layers during training optimization steps that', 310, 540, 134, 10),
+    ]),
+    mkPage(2, [
+      // Next page continues with lowercase letter and completes the sentence
+      mkSpan('we systematically investigate in our ablation experiments reported in the following section.', 45, 520, 120, 10),
+    ]),
+  ];
+
+  const layout = buildDocumentLayout(pages, []);
+  const p1Blocks = layout[0].blocks ?? [];
+  const p2Blocks = layout[1].blocks ?? [];
+
+  const leftBody = p1Blocks.find((b) => b.text.includes('jointly attend'));
+  const rightBody = p1Blocks.find((b) => b.text.includes('cannot be achieved'));
+  const nextPageBody = p2Blocks.find((b) => b.text.includes('ablation experiments'));
+
+  assert.ok(leftBody && rightBody && nextPageBody);
+  // Cross-column continuation link
+  assert.equal(leftBody.continuedByBlockId, rightBody.id);
+  assert.equal(rightBody.continuationOfBlockId, leftBody.id);
+  // Cross-page continuation link
+  assert.equal(rightBody.continuedByBlockId, nextPageBody.id);
+  assert.equal(nextPageBody.continuationOfBlockId, rightBody.id);
+});
