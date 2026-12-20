@@ -1,3 +1,4 @@
+import { resolveOverlappingBlocks } from './pdfLayout';
 import {
   stitchSelectedText,
   type LayoutAuditBlockInput,
@@ -296,8 +297,9 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
     working = ordered;
   }
 
-  // Re-index cleanly and rebuild paragraphs/text
-  const reindexed = working.map((b, idx) => ({
+  // Re-index cleanly and enforce zero-overlap invariant
+  const resolved = resolveOverlappingBlocks(working);
+  const reindexed = resolved.map((b, idx) => ({
     ...b,
     id: `p${page.pageNumber}-b${idx}`,
     index: idx,

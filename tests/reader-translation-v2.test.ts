@@ -131,7 +131,7 @@ test('runReaderAi keyed translate emits role/context XML tags, propagates trunca
     [{ en: 'choroid plexus', zh: '脉络丛', acronym: 'CP' }],
   );
   assert.match(formatted, /<item id="p1-b0" role="heading1"><text>Introduction<\/text><\/item>/);
-  assert.match(formatted, /<item id="p1-b1" role="body"><prev_context>Prev\.<\/prev_context><text>Body sentence\.<\/text><next_context>Next\.<\/next_context><\/item>/);
+  assert.match(formatted, /<item id="p1-b1" role="body"><prev_context translate="no">Prev\.<\/prev_context><text>Body sentence\.<\/text><next_context translate="no">Next\.<\/next_context><\/item>/);
   assert.match(formatted, /<item id="p1-b2"><text>Plain item\.<\/text><\/item>/);
 
   // Case 1: finish_reason === 'length' -> truncated: true and NO redundant recovery call
@@ -164,7 +164,7 @@ test('runReaderAi keyed translate emits role/context XML tags, propagates trunca
   );
   assert.equal(calls, 1);
   assert.match(capturedUser, /role="title"/);
-  assert.match(capturedUser, /<prev_context>Title<\/prev_context>/);
+  assert.match(capturedUser, /<prev_context translate="no">Title<\/prev_context>/);
   assert.equal(truncatedRes.truncated, true);
   assert.deepEqual(truncatedRes.missingIds, ['p1-b1']);
 
@@ -459,4 +459,16 @@ test('runReaderAi translate prompts instruct preserving author names in original
     fakeFetch,
   );
   assert.match(capturedSystems[0] ?? '', /NEVER transliterate person names/i);
+  assert.match(capturedSystems[0] ?? '', /Do NOT invent or emit any ⟦/i);
+  assert.doesNotMatch(capturedSystems[0] ?? '', /⟦U1⟧/);
+});
+
+test('validateTranslationQuality rejects hallucinated ⟦U1⟧ tokens when source has no placeholders', () => {
+  const res = validateTranslationQuality(
+    'This atlas-based approach showed strong consistency.',
+    '此类基于图谱的方法显示出与个体 ⟦U1⟧ 高度一致。',
+    {},
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.reason ?? '', /hallucinated placeholder/i);
 });

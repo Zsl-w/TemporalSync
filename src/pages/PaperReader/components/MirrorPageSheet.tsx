@@ -381,7 +381,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
     <div
       style={{
         left: `${effectiveX * 100}%`,
-        top: `calc(${block.rect.y * 100}% - 1px)`,
+        top: `${block.rect.y * 100}%`,
         width: `${effectiveW * 100}%`,
       }}
       className={['absolute', showPopover || isHighlighted ? 'z-20' : 'z-[2]'].join(' ')}
@@ -410,9 +410,9 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         }}
         style={{
           width: '100%',
-          minHeight: `${Math.max(10, Math.min(Math.ceil(availableHeightPx) + 2, Math.ceil(originalHeightPx) + 3))}px`,
+          minHeight: `${Math.max(10, Math.min(Math.floor(availableHeightPx), Math.ceil(originalHeightPx)))}px`,
           height: 'auto',
-          maxHeight: `${Math.max(12, Math.ceil(availableHeightPx) + 2)}px`,
+          maxHeight: `${Math.max(10, Math.floor(availableHeightPx))}px`,
           backgroundColor: sampled.bgColor,
           color: sampled.textColor,
           fontFamily: BOLD_ROLES.has(role) ? ACADEMIC_HEADING_ZH_FONT : ACADEMIC_SERIF_ZH_FONT,
@@ -876,19 +876,25 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                   <React.Fragment key={block.id}>
                     {block.lineRects && block.lineRects.length > 0 && (
                       <div className="pointer-events-none absolute inset-0 z-[1]" aria-hidden="true">
-                        {block.lineRects.map((lr, lrIdx) => (
-                          <div
-                            key={`${block.id}-lr-${lrIdx}`}
-                            style={{
-                              left: `calc(${lr.x * 100}% - 1px)`,
-                              top: `calc(${lr.y * 100}% - 1px)`,
-                              width: `calc(${lr.w * 100}% + 2px)`,
-                              height: `calc(${lr.h * 100}% + 2px)`,
-                              backgroundColor: sampled.bgColor,
-                            }}
-                            className="absolute"
-                          />
-                        ))}
+                        {block.lineRects.map((lr, lrIdx) => {
+                          const maxBot = block.rect.y + block.rect.h;
+                          const clampedTop = Math.max(block.rect.y, lr.y);
+                          const clampedBot = Math.min(maxBot, lr.y + lr.h);
+                          const clampedH = Math.max(0.002, clampedBot - clampedTop);
+                          return (
+                            <div
+                              key={`${block.id}-lr-${lrIdx}`}
+                              style={{
+                                left: `${lr.x * 100}%`,
+                                top: `${clampedTop * 100}%`,
+                                width: `${lr.w * 100}%`,
+                                height: `${clampedH * 100}%`,
+                                backgroundColor: sampled.bgColor,
+                              }}
+                              className="absolute"
+                            />
+                          );
+                        })}
                       </div>
                     )}
                     <AdaptiveTextOverlay

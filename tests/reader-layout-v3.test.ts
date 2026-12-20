@@ -19,6 +19,7 @@ import {
   BLOCKS_VERSION,
   buildDocumentLayout,
   buildDocumentStyleProfile,
+  resolveOverlappingBlocks,
 } from '../src/lib/pdfLayout';
 import { extractBlocksFromStructTree } from '../src/lib/pdfStructLayout';
 import { computeCollisionFreeBounds } from '../src/pages/PaperReader/components/MirrorPageSheet';
@@ -351,4 +352,121 @@ test('Layer 4 computeCollisionFreeBounds borrows open gap below block without ov
   const bounds = computeCollisionFreeBounds(blocks, visuals);
   assert.ok(Math.abs((bounds.get('b0') ?? 0) - 0.18) < 0.001, 'b0 should borrow whitespace down to b1.y=0.28');
   assert.ok(Math.abs((bounds.get('b2') ?? 0) - (0.496 - 0.12)) < 0.001, 'b2 should stop 0.004 above Figure 1');
+});
+
+test('resolveOverlappingBlocks merges nested fragments and trims minor padding overlaps', () => {
+  const nested: PageTextBlock[] = [
+    {
+      id: 'p1-b0',
+      pageNumber: 1,
+      index: 0,
+      text: 'Outer sentence line one and line two.',
+      sourceLines: ['Outer sentence line one', 'and line two.'],
+      lineRects: [
+        { x: 0.08, y: 0.10, w: 0.40, h: 0.02 },
+        { x: 0.08, y: 0.14, w: 0.40, h: 0.02 },
+      ],
+      rect: { x: 0.08, y: 0.10, w: 0.40, h: 0.06 },
+      fontSize: 0.012,
+      role: 'body',
+      translatable: true,
+    },
+    {
+      id: 'p1-b1',
+      pageNumber: 1,
+      index: 1,
+      text: 'Nested fragment.',
+      sourceLines: ['Nested fragment.'],
+      lineRects: [{ x: 0.10, y: 0.12, w: 0.20, h: 0.02 }],
+      rect: { x: 0.10, y: 0.12, w: 0.20, h: 0.02 },
+      fontSize: 0.012,
+      role: 'body',
+      translatable: true,
+    },
+    // Minor vertical padding overlap with stacked block below
+    {
+      id: 'p1-b2',
+      pageNumber: 1,
+      index: 2,
+      text: 'Next stacked paragraph.',
+      sourceLines: ['Next stacked paragraph.'],
+      lineRects: [{ x: 0.08, y: 0.155, w: 0.40, h: 0.04 }],
+      rect: { x: 0.08, y: 0.155, w: 0.40, h: 0.04 },
+      fontSize: 0.012,
+      role: 'body',
+      translatable: true,
+    },
+  ];
+  const resolved = resolveOverlappingBlocks(nested);
+  assert.equal(resolved.length, 2, 'Nested fragment must merge while stacked block trims cleanly');
+  assert.ok(resolved[0].text.includes('Nested fragment.'));
+  assert.ok(
+    resolved[0].rect.y + resolved[0].rect.h <= resolved[1].rect.y + 1e-6,
+    'Stacked blocks must have zero vertical overlap after trimming',
+  );
+});
+
+test('cross-column Funding label stays attached to its left-column line instead of jumping into right column', () => {
+  const spans: RichViewportSpan[] = [
+    // Left column small-font Funding: + body line (gap = 1.5px)
+    mkSpan('Funding:', 36, 63.1, 114.6, 8, { fontName: 'g_d0_f5' }),
+    mkSpan('Our manuscript was jointly funded by the', 64.6, 186.2, 114.6, 8, { fontName: 'g_d0_f6' }),
+    mkSpan('Provincial Department of Education Grant', 36, 178, 125.6, 8, { fontName: 'g_d0_f6' }),
+    // Right column larger font 10pt overlapping vertically
+    mkSpan('In 2018, the World Health Organization conducted a summary analysis of physical activity.', 200, 564, 108, 10, { fontName: 'g_d0_f2' }),
+    mkSpan('Children and adolescents in 146 countries were evaluated using standardized metrics.', 200, 558, 121, 10, { fontName: 'g_d0_f2' }),
+  ];
+  const pages = buildDocumentLayout([mkPage(2, spans)], []);
+  const blocks = pages[0].blocks ?? [];
+  const funding = blocks.find((b) => b.text.includes('Funding:'));
+  assert.ok(funding, 'Funding block must exist');
+  assert.ok(funding.text.includes('Our manuscript was jointly funded'), `Funding must stay attached to its line: ${funding.text}`);
+});
+
+test('superscript citation sentence ends break paragraphs via fit-test and standalone headings stay separate', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Methods', 42, 95, 60, 12, { isBold: true }),
+    mkSpan('Protocol', 42, 98, 76, 12, { isBold: true }),
+    // Paragraph 1 ending with short line + superscript citation
+    mkSpan('Multiple sclerosis is a chronic neuroinflammatory disease of the central nervous system.', 42, 280, 102, 9.5),
+    mkSpan('They only partially explain clinical heterogeneity in people with MS (pwMS).', 42, 220, 116, 9.5),
+    mkSpan('2', 221, 225, 114, 6),
+    // Paragraph 2 starts right after (next word "Although" fits easily on previous line!)
+    mkSpan('Although advanced MRI sequences provide useful insights into brain network disruption,', 42, 280, 130, 9.5),
+    mkSpan('they are not commonly acquired in routine clinical care across hospitals.', 42, 275, 144, 9.5),
+    // Second column for normal layout
+    mkSpan('Right column summary text providing sufficient body content for comparison.', 312, 545, 102, 9.5),
+    mkSpan('Additional right column line confirming consistent column separation.', 312, 545, 116, 9.5),
+  ];
+  const pages = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = pages[0].blocks ?? [];
+  assert.ok(blocks.some((b) => b.text === 'Methods'), 'Methods heading must stay standalone');
+  assert.ok(blocks.some((b) => b.text === 'Protocol'), 'Protocol heading must stay standalone');
+  const p1 = blocks.find((b) => b.text.includes('Multiple sclerosis is a chronic'));
+  const p2 = blocks.find((b) => b.text.includes('Although advanced MRI sequences'));
+  assert.ok(p1 && p2, 'Expected two separate paragraphs');
+  assert.notEqual(p1.id, p2.id, 'Paragraph ending with (pwMS).^{2} must break before next paragraph');
+});
+
+test('red attribution banner above page-1 title stays one block and does not disable author protection', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Provided proper attribution is provided, Google hereby grants permission to', 120, 480, 62, 9.5, { fillRgb: [165, 32, 32] }),
+    mkSpan('reproduce the tables and figures in this paper solely for use in journalistic or', 120, 480, 74, 9.5, { fillRgb: [165, 32, 32] }),
+    mkSpan('scholarly works.', 250, 340, 86, 9.5, { fillRgb: [165, 32, 32] }),
+    mkSpan('Attention Is All You Need', 190, 405, 130, 18, { isBold: true }),
+    mkSpan('Ashish Vaswani*', 120, 210, 175, 9.5, { isBold: true }),
+    mkSpan('Noam Shazeer*', 250, 340, 175, 9.5, { isBold: true }),
+    mkSpan('Niki Parmar*', 380, 460, 175, 9.5, { isBold: true }),
+    mkSpan('Abstract', 270, 325, 225, 12, { isBold: true }),
+    mkSpan('The dominant sequence transduction models are based on complex recurrent or convolutional neural networks.', 90, 505, 245, 9.5),
+  ];
+  const pages = buildDocumentLayout([mkPage(1, spans)], []);
+  const blocks = pages[0].blocks ?? [];
+  const banner = blocks.find((b) => b.text.includes('Provided proper attribution'));
+  assert.ok(banner && banner.text.includes('scholarly works.'), `Red banner must stay merged as one block: ${banner?.text}`);
+  assert.equal(banner.role, 'body');
+  const authors = blocks.find((b) => b.text.includes('Ashish Vaswani'));
+  assert.ok(authors, 'Author row must exist');
+  assert.equal(authors.role, 'author');
+  assert.equal(authors.translatable, false);
 });

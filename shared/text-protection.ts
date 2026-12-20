@@ -205,6 +205,24 @@ export function validateTranslationQuality(
     }
   }
 
+  // Reject hallucinated placeholder tokens that were never emitted for this source text.
+  const allowedInner = new Set(
+    Object.keys(tokens ?? {}).map((key) =>
+      (key.startsWith(TOKEN_OPEN) && key.endsWith(TOKEN_CLOSE)
+        ? key.slice(TOKEN_OPEN.length, -TOKEN_CLOSE.length)
+        : key
+      ).trim(),
+    ),
+  );
+  TOKEN_PATTERN_RE.lastIndex = 0;
+  let strayMatch: RegExpExecArray | null;
+  while ((strayMatch = TOKEN_PATTERN_RE.exec(translated)) !== null) {
+    const inner = strayMatch[0].slice(1, -1).trim();
+    if (!allowedInner.has(inner)) {
+      return { ok: false, reason: `Unexpected hallucinated placeholder token: ${strayMatch[0]}` };
+    }
+  }
+
   const cleanedSource = stripForLanguageStats(source);
   const latinLetters = (cleanedSource.match(LATIN_LETTER_RE) ?? []).length;
   const words = (cleanedSource.match(ENGLISH_WORD_RE) ?? []).length;

@@ -12,7 +12,7 @@ import type { RawPageExtract } from './pdfExtract';
 import { extractBlocksFromStructTree } from './pdfStructLayout';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 17;
+export const BLOCKS_VERSION = 18;
 
 export interface ViewportSpan {
   str: string;
@@ -180,6 +180,16 @@ function rgbToHex(rgb: [number, number, number]): string {
   return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
 }
 
+const SUBSET_PREFIX_RE = /^[A-Z]{6}\+/;
+const OPAQUE_PDFJS_FONT_RE = /^g_d\d+_f\d+$/i;
+
+function canonicalFontName(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || OPAQUE_PDFJS_FONT_RE.test(trimmed)) return '';
+  return trimmed.replace(SUBSET_PREFIX_RE, '');
+}
+
 export function buildDocumentStyleProfile(rawPages: { spans: ViewportSpan[] }[]): DocumentStyleProfile {
   const buckets = new Map<string, {
     weight: number;
@@ -196,8 +206,8 @@ export function buildDocumentStyleProfile(rawPages: { spans: ViewportSpan[] }[])
       if (s.fontHeight < 6.5 || s.fontHeight > 14.5) continue;
       const compact = s.str.replace(/\s+/g, '');
       if (!compact) continue;
-      const roundedSize = Math.round(s.fontHeight * 2) / 2;
-      const fontName = s.fontName ?? '';
+      const roundedSize = Math.round(s.fontHeight * 10) / 10;
+      const fontName = canonicalFontName(s.fontName);
       const fontFamily = s.fontFamily ?? '';
       const colorBucket = spanColorBucket(s.fillRgb);
       const key = `${fontName || fontFamily}|${roundedSize}|${s.isBold ? 1 : 0}|${s.isItalic ? 1 : 0}|${colorBucket}`;
@@ -236,16 +246,23 @@ function isLineDistinctFromBody(seg: LineSegment, profile?: DocumentStyleProfile
   if (!profile) return false;
   const trimmed = seg.text.trim();
   if (!trimmed || CAPTION_RE.test(trimmed)) return false;
-  if (seg.boldRatio >= 0.60) return true;
-  if (profile.bodyColorBucket === 'dark' && seg.chromaticRatio >= 0.60) return true;
-  if (seg.fontHeight >= profile.bodyFontSize * 1.08) return true;
+  if (seg.boldRatio >= 0.60 && trimmed.length <= 105 && !/[.?!。！？]$/.test(trimmed)) return true;
+  if (
+    profile.bodyColorBucket === 'dark' &&
+    seg.chromaticRatio >= 0.60 &&
+    trimmed.length <= 65 &&
+    !/[,;.?!。！？]$/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (seg.fontHeight >= profile.bodyFontSize * 1.14) return true;
   if (
     profile.bodyFontName &&
     seg.dominantFontName &&
     seg.dominantFontName !== profile.bodyFontName &&
     seg.fontHeight >= profile.bodyFontSize * 0.94 &&
-    trimmed.length <= 125 &&
-    !/[.?!。！？]$/.test(trimmed)
+    trimmed.length <= 75 &&
+    !/[,;.?!。！？]$/.test(trimmed)
   ) {
     return true;
   }
@@ -326,8 +343,9 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     if (s.isItalic) italicWeight += w;
     if (s.isMathFont) mathWeight += w;
     if (s.isMonoFont) monoWeight += w;
-    if (s.fontName) {
-      fontCounts.set(s.fontName, (fontCounts.get(s.fontName) ?? 0) + w);
+    const canonFont = canonicalFontName(s.fontName);
+    if (canonFont) {
+      fontCounts.set(canonFont, (fontCounts.get(canonFont) ?? 0) + w);
     }
     if (s.fillRgb && spanColorBucket(s.fillRgb) !== 'dark') {
       chromaticWeight += w;
@@ -394,6 +412,11 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     return a.left - b.left;
   });
 
+  const hasHorizontalNeighbor = (row: RowBucket, span: ViewportSpan, maxF: number): boolean => {
+    const tol = Math.max(maxF * 1.4, 12);
+    return row.spans.some((r) => r.left <= span.right + tol && r.right >= span.left - tol);
+  };
+
   const rowBuckets: RowBucket[] = [];
   for (const span of byCenter) {
     const cy = (span.top + span.bottom) / 2;
@@ -409,12 +432,15 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
 
       const rowH = Math.max(1, row.mainBottom - row.mainTop);
       const vOverlap = Math.min(row.mainBottom, span.bottom) - Math.max(row.mainTop, span.top);
+      const nearHoriz = hasHorizontalNeighbor(row, span, maxF);
       const isSubOrSuperOfRow =
+        nearHoriz &&
         span.fontHeight <= row.mainFont * 0.85 &&
         span.str.trim().length <= 16 &&
         cy >= row.mainTop - row.mainFont * 0.45 &&
         cy <= row.mainBottom + row.mainFont * 0.50;
       const isBodyPromoter =
+        nearHoriz &&
         (span.fontHeight > row.mainFont * 1.25 || (span.fontHeight > row.mainFont * 1.12 && span.str.trim().length > 6)) &&
         row.spans.every((r) => r.str.trim().length <= 16) &&
         row.mainCy >= span.top - span.fontHeight * 0.45 &&
@@ -456,7 +482,36 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
     }
   }
 
-  const rows = rowBuckets.map((r) => r.spans);
+  // Re-attach any orphaned small superscript/subscript bucket (e.g. a raised footnote "4"
+  // sorted before its host line) to the closest horizontally adjacent larger row.
+  const absorbedBuckets = new Set<number>();
+  for (let i = 0; i < rowBuckets.length; i++) {
+    const orb = rowBuckets[i];
+    if (orb.spans.length !== 1) continue;
+    const sp = orb.spans[0];
+    if (sp.str.trim().length > 16) continue;
+    let targetIdx = -1;
+    let bestDist = Infinity;
+    for (let j = 0; j < rowBuckets.length; j++) {
+      if (i === j || absorbedBuckets.has(j)) continue;
+      const host = rowBuckets[j];
+      if (host.mainFont <= orb.mainFont * 1.12) continue;
+      const dist = Math.abs(orb.mainCy - host.mainCy);
+      if (dist > host.mainFont * 1.15) continue;
+      if (orb.mainCy < host.mainTop - host.mainFont * 0.45 || orb.mainCy > host.mainBottom + host.mainFont * 0.50) continue;
+      if (!hasHorizontalNeighbor(host, sp, host.mainFont)) continue;
+      if (dist < bestDist) {
+        bestDist = dist;
+        targetIdx = j;
+      }
+    }
+    if (targetIdx !== -1) {
+      rowBuckets[targetIdx].spans.push(sp);
+      absorbedBuckets.add(i);
+    }
+  }
+
+  const rows = rowBuckets.filter((_, idx) => !absorbedBuckets.has(idx)).map((r) => r.spans);
 
   const sortedRows = rows.map((row) => [...row].sort((a, b) => a.left - b.left));
   const rowCenterYs = sortedRows.map((row) => {
@@ -1025,19 +1080,25 @@ function clusterRegionIntoBlocks(
   const fonts = sorted.map((s) => s.fontHeight);
   const medianFont = computeMedian(fonts, 10);
 
+  const baselineDeltas: number[] = [];
   for (let i = 1; i < sorted.length; i++) {
     const gap = sorted[i].top - sorted[i - 1].bottom;
     if (gap > 0 && gap <= medianFont * 2.5) positiveGaps.push(gap);
+    const delta = sorted[i].bottom - sorted[i - 1].bottom;
+    if (delta > medianFont * 0.75 && delta <= medianFont * 2.6) baselineDeltas.push(delta);
   }
   const hasReliableGap = positiveGaps.length >= 3;
   const medianLineGap = computeMedian(positiveGaps, medianFont * 0.45);
+  const hasReliableBaseline = baselineDeltas.length >= 3;
+  const medianBaselineDelta = computeMedian(baselineDeltas, medianFont * 1.2);
 
+  const SENTENCE_END_RE = /[.?!。！？](?:\s*(?:\^\{[^}]+\}|\[[\d,\s–-]+\]|['"”’)\]]))*$/;
   const clusters: ParagraphCluster[] = [];
 
   for (const seg of sorted) {
     const segTrim = seg.text.trim();
     const segDistinctStyle = isLineDistinctFromBody(seg, styleProfile);
-    const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW) || (segDistinctStyle && segTrim.length <= 115 && !/[.?!。！？]$/.test(segTrim));
+    const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW) || (segDistinctStyle && segTrim.length <= 115 && !SENTENCE_END_RE.test(segTrim));
     const segIsCaptionStart = CAPTION_RE.test(segTrim);
     const segIsBulletStart = BULLET_START_RE.test(segTrim);
     const segWidth = Math.max(1, seg.right - seg.left);
@@ -1048,7 +1109,7 @@ function clusterRegionIntoBlocks(
       const cluster = clusters[i];
       const firstLine = cluster.lines[0];
       const firstDistinctStyle = isLineDistinctFromBody(firstLine, styleProfile);
-      const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW) || (firstDistinctStyle && firstLine.text.trim().length <= 115 && !/[.?!。！？]$/.test(firstLine.text.trim()));
+      const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW) || (firstDistinctStyle && firstLine.text.trim().length <= 115 && !SENTENCE_END_RE.test(firstLine.text.trim()));
       const clusterIsCaption = CAPTION_RE.test(firstLine.text.trim());
       const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
       const verticalGap = seg.top - cluster.bottom;
@@ -1056,7 +1117,9 @@ function clusterRegionIntoBlocks(
       const overlap = Math.min(seg.right, cluster.right) - Math.max(seg.left, cluster.left);
       const overlapRatio = overlap / Math.min(segWidth, clusterWidth);
       const leftAligned = Math.abs(seg.left - cluster.left) <= Math.max(maxFont * 2.2, 18);
-      const prevLineText = cluster.lines[cluster.lines.length - 1]?.text.trim() ?? '';
+      const prevLine = cluster.lines[cluster.lines.length - 1];
+      const prevLineText = prevLine?.text.trim() ?? '';
+      const baselineDelta = prevLine ? seg.bottom - prevLine.bottom : 0;
 
       // Merge wrapped multi-line headings while keeping distinct sections/body separate.
       const clusterCharTotal = Math.max(1, cluster.lines.reduce((s, l) => s + Math.max(1, l.text.length), 0));
@@ -1064,25 +1127,28 @@ function clusterRegionIntoBlocks(
         cluster.lines.reduce((s, l) => s + l.boldRatio * Math.max(1, l.text.length), 0) / clusterCharTotal;
       const clusterItalic =
         cluster.lines.reduce((s, l) => s + l.italicRatio * Math.max(1, l.text.length), 0) / clusterCharTotal;
+      const prevIsStandaloneSection = SECTION_HEADING_RE.test(firstLine.text.trim());
       const segStartsNewSection =
         SECTION_HEADING_RE.test(segTrim) ||
         NUMBERED_H1_RE.test(segTrim) ||
         NUMBERED_H2_RE.test(segTrim) ||
         NUMBERED_H3_RE.test(segTrim) ||
         APPENDIX_HEADING_RE.test(segTrim);
+      const refBodyFont = styleProfile?.bodyFontSize ?? medianFont;
       const sameHeadingEmphasis =
         (clusterBold >= 0.6 && seg.boldRatio >= 0.6) ||
         (clusterBold < 0.35 && seg.boldRatio < 0.35 && clusterItalic >= 0.6 && seg.italicRatio >= 0.6) ||
-        (cluster.fontHeight > medianFont * 1.12 &&
-          seg.fontHeight > medianFont * 1.12 &&
+        (cluster.fontHeight > refBodyFont * 1.12 &&
+          seg.fontHeight > refBodyFont * 1.12 &&
           Math.abs(clusterBold - seg.boldRatio) < 0.3 &&
           Math.abs(clusterItalic - seg.italicRatio) < 0.3);
       const isHeadingContinuation =
         clusterHeadingLike &&
         !clusterIsCaption &&
+        !prevIsStandaloneSection &&
         cluster.lines.length <= 2 &&
         !segStartsNewSection &&
-        !/[.?!。！？]$/.test(prevLineText) &&
+        !SENTENCE_END_RE.test(prevLineText) &&
         Math.abs(seg.fontHeight - cluster.fontHeight) <= maxFont * 0.10 &&
         sameHeadingEmphasis &&
         verticalGap >= -maxFont * 0.5 &&
@@ -1096,8 +1162,14 @@ function clusterRegionIntoBlocks(
 
       if (segHeadingLike) break;
 
+      // Never jump backwards over an intervening same-column block!
+      const blocksBelowSeg = overlap > safeW * 0.02;
+
       // HARD-SEPARATE bold/numbered/keyword headings from body lines below!
-      if (clusterHeadingLike && !clusterIsCaption) continue;
+      if (clusterHeadingLike && !clusterIsCaption) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
 
       const maxVerticalGap = hasReliableGap
         ? Math.max(medianLineGap * 1.55, maxFont * 0.52)
@@ -1106,15 +1178,38 @@ function clusterRegionIntoBlocks(
         /[A-Za-z]-$/.test(prevLineText) &&
         /^[a-z]/.test(segTrim) &&
         verticalGap <= Math.max(maxVerticalGap * 1.4, maxFont * 1.5);
-      if (!isHyphenContinuation && (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5)) continue;
-      if (isHyphenContinuation && verticalGap < -maxFont * 0.5) continue;
+      const baselineBreak =
+        hasReliableBaseline &&
+        !isHyphenContinuation &&
+        baselineDelta > medianBaselineDelta * 1.24;
+      if (baselineBreak) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
+      if (!isHyphenContinuation && (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5)) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
+      if (isHyphenContinuation && verticalGap < -maxFont * 0.5) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
 
       // Tighten font-size merge tolerance to 0.12
-      if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.12) continue;
+      if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.12) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
 
       // Break if transitioning from normal body into predominantly bold heading-like line or vice versa
-      if (!clusterIsCaption && clusterBold >= 0.7 && seg.boldRatio < 0.35) continue;
-      if (!clusterIsCaption && clusterBold < 0.35 && seg.boldRatio >= 0.7 && segWidth < regionW * 0.85) continue;
+      if (!clusterIsCaption && clusterBold >= 0.7 && seg.boldRatio < 0.35) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
+      if (!clusterIsCaption && clusterBold < 0.35 && seg.boldRatio >= 0.7 && segWidth < regionW * 0.85) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
 
       // Keep short different-font standalone subheadings (e.g. "Background and Objectives") separate from body.
       const firstFontName = firstLine.spans[0]?.fontName;
@@ -1129,24 +1224,39 @@ function clusterRegionIntoBlocks(
         segFontName &&
         firstFontName !== segFontName
       ) {
+        if (blocksBelowSeg) break;
         continue;
       }
 
       if (overlapRatio < 0.35 && !leftAligned) continue;
 
-      const indentedStart = seg.left - cluster.left > maxFont * 0.85 && cluster.lines.length >= 1;
+      const isCenteredContinuation =
+        !cluster.lastLineEndedSentence &&
+        segWidth < clusterWidth * 0.85 &&
+        Math.abs((seg.left + seg.right) / 2 - (cluster.left + cluster.right) / 2) <= maxFont * 2.5;
+      const indentedStart =
+        !isCenteredContinuation &&
+        (seg.left - cluster.left > maxFont * 0.85 ||
+          (cluster.lastLineEndedSentence && seg.left - cluster.left > maxFont * 0.65));
+      // Typesetting fit-test (PyMuPDF/BabelDOC rule): break if next line's first word could have fit on prev line.
+      const firstWord = segTrim.split(/\s+/)[0] ?? '';
+      const firstWordW = firstWord.length * seg.fontHeight * 0.50;
+      const colRight = Math.max(cluster.right, region.right);
       const shortPrevLine =
         cluster.lines.length >= 1 &&
         cluster.lastLineEndedSentence &&
-        cluster.lastLineRight < Math.max(cluster.right, region.right) - Math.max(clusterWidth, regionW) * 0.2;
-      if (!isHyphenContinuation && (indentedStart || shortPrevLine)) continue;
+        cluster.lastLineRight + firstWordW + seg.fontHeight * 0.45 < colRight - 2;
+      if (!isHyphenContinuation && (indentedStart || shortPrevLine)) {
+        if (blocksBelowSeg) break;
+        continue;
+      }
 
       // Only merge into the immediately compatible preceding cluster
       target = cluster;
       break;
     }
 
-    const endedSentence = /[.?!。！？]$/.test(seg.text);
+    const endedSentence = SENTENCE_END_RE.test(seg.text.trim());
     if (target) {
       target.left = Math.min(target.left, seg.left);
       target.right = Math.max(target.right, seg.right);
@@ -1223,6 +1333,118 @@ function clusterRegionIntoBlocks(
   return blocks;
 }
 
+function clampLineRectsToRect(block: PageTextBlock): void {
+  if (!block.lineRects?.length) return;
+  const maxY = block.rect.y + block.rect.h;
+  block.lineRects = block.lineRects.map((lr) => {
+    const ny = Math.max(block.rect.y, lr.y);
+    const nBot = Math.min(maxY, lr.y + lr.h);
+    return {
+      x: Math.max(block.rect.x, lr.x),
+      y: ny,
+      w: Math.max(0.002, Math.min(block.rect.x + block.rect.w, lr.x + lr.w) - Math.max(block.rect.x, lr.x)),
+      h: Math.max(0.002, nBot - ny),
+    };
+  });
+}
+
+function isMergeProtectedRole(role?: BlockRole): boolean {
+  return role === 'table_cell' || role === 'formula' || role === 'figure_label';
+}
+
+export function resolveOverlappingBlocks(blocks: PageTextBlock[]): PageTextBlock[] {
+  const working = blocks.map((b) => ({
+    ...b,
+    rect: { ...b.rect },
+    ...(b.lineRects ? { lineRects: b.lineRects.map((lr) => ({ ...lr })) } : {}),
+    ...(b.sourceLines ? { sourceLines: [...b.sourceLines] } : {}),
+  }));
+  const dropped = new Set<number>();
+
+  // Pass 1: Merge deeply nested compatible blocks in (top, left) order
+  for (let i = 0; i < working.length; i++) {
+    if (dropped.has(i) || working[i].role === 'skip') continue;
+    for (let j = i + 1; j < working.length; j++) {
+      if (dropped.has(j) || working[j].role === 'skip') continue;
+      const a = working[i];
+      const b = working[j];
+      const ix = Math.min(a.rect.x + a.rect.w, b.rect.x + b.rect.w) - Math.max(a.rect.x, b.rect.x);
+      const iy = Math.min(a.rect.y + a.rect.h, b.rect.y + b.rect.h) - Math.max(a.rect.y, b.rect.y);
+      if (ix <= 0.01 || iy <= 0.003) continue;
+
+      const minH = Math.min(a.rect.h, b.rect.h);
+      const deeplyOverlapping = iy >= minH * 0.45;
+      if (!deeplyOverlapping) continue;
+      if (isMergeProtectedRole(a.role) || isMergeProtectedRole(b.role)) continue;
+      if (a.role === 'header_footer' || b.role === 'header_footer') continue;
+
+      // Merge into the larger/earlier container block in vertical line order
+      const aLines = a.sourceLines ?? [a.text];
+      const aRects = a.lineRects ?? [a.rect];
+      const bLines = b.sourceLines ?? [b.text];
+      const bRects = b.lineRects ?? [b.rect];
+      const items: { text: string; rect: NormalizedRect }[] = [];
+      for (let k = 0; k < aLines.length; k++) items.push({ text: aLines[k], rect: aRects[k] ?? a.rect });
+      for (let k = 0; k < bLines.length; k++) items.push({ text: bLines[k], rect: bRects[k] ?? b.rect });
+      items.sort((p, q) => p.rect.y - q.rect.y || p.rect.x - q.rect.x);
+
+      const deduped: { text: string; rect: NormalizedRect }[] = [];
+      for (const it of items) {
+        const dup = deduped.some(
+          (d) => d.text.trim() === it.text.trim() && Math.abs(d.rect.y - it.rect.y) < 0.006,
+        );
+        if (!dup) deduped.push(it);
+      }
+
+      const x1 = Math.min(a.rect.x, b.rect.x);
+      const y1 = Math.min(a.rect.y, b.rect.y);
+      const x2 = Math.max(a.rect.x + a.rect.w, b.rect.x + b.rect.w);
+      const y2 = Math.max(a.rect.y + a.rect.h, b.rect.y + b.rect.h);
+      a.rect = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+      a.sourceLines = deduped.map((d) => d.text);
+      a.lineRects = deduped.map((d) => d.rect);
+      a.text = stitchSelectedText(a.sourceLines.join('\n'));
+      dropped.add(j);
+    }
+  }
+
+  const remaining = working.filter((_, idx) => !dropped.has(idx));
+
+  // Pass 2: Trim minor vertical padding overlaps between stacked blocks
+  for (let i = 0; i < remaining.length; i++) {
+    const a = remaining[i];
+    if (a.role === 'skip') continue;
+    for (let j = i + 1; j < remaining.length; j++) {
+      const b = remaining[j];
+      if (b.role === 'skip') continue;
+      const ix = Math.min(a.rect.x + a.rect.w, b.rect.x + b.rect.w) - Math.max(a.rect.x, b.rect.x);
+      const iy = Math.min(a.rect.y + a.rect.h, b.rect.y + b.rect.h) - Math.max(a.rect.y, b.rect.y);
+      if (ix <= 0.01 || iy <= 0.003) continue;
+
+      const topBlock = a.rect.y <= b.rect.y ? a : b;
+      const botBlock = a.rect.y <= b.rect.y ? b : a;
+      if (isMergeProtectedRole(topBlock.role) && isMergeProtectedRole(botBlock.role)) continue;
+
+      if (botBlock.rect.y > topBlock.rect.y) {
+        const topBottom = topBlock.rect.y + topBlock.rect.h;
+        if (topBottom > botBlock.rect.y) {
+          const mid = (botBlock.rect.y + Math.min(topBottom, botBlock.rect.y + botBlock.rect.h)) / 2;
+          const nextTopH = Math.max(0.005, mid - topBlock.rect.y);
+          const botEnd = botBlock.rect.y + botBlock.rect.h;
+          const nextBotY = Math.min(botEnd - 0.005, mid);
+          topBlock.rect.h = nextTopH;
+          botBlock.rect.y = nextBotY;
+          botBlock.rect.h = Math.max(0.005, botEnd - nextBotY);
+          clampLineRectsToRect(topBlock);
+          clampLineRectsToRect(botBlock);
+        }
+      }
+    }
+  }
+
+  return remaining;
+}
+
 function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
   for (let i = 0; i < blocks.length; i++) {
     const cur = blocks[i];
@@ -1296,7 +1518,7 @@ function isAuthorLikeBlock(trimmed: string): boolean {
   if (plain.length > 1200) return false;
   if (CAPTION_RE.test(plain) || SECTION_HEADING_RE.test(plain)) return false;
   if (AFFILIATION_HINT_RE.test(plain)) return true;
-  if (/[*†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(plain) && /[A-Z][a-z]+/.test(plain)) return true;
+  if (/[*∗†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(plain) && /[A-Z][a-z]+/.test(plain)) return true;
   // Multi-author lists with numeric superscripts (e.g. "Alice Smith, 1,2 Bob Jones, 3 ... and Carol Lee 1,4")
   // Ignore single-letter middle initials (e.g. "Menno M. Schoonheim") when counting sentence breaks.
   const periodSentences = (plain.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
@@ -1429,8 +1651,8 @@ export function clusterViewportSpansToBlocks(
     const regionBlocks = clusterRegionIntoBlocks(region, safeW, safeH, pageNumber, blocks.length, false, styleProfile);
     blocks.push(...regionBlocks);
   }
-  preventConsecutiveVerticalOverlap(blocks);
-  return assignLegacySinglePageRoles(blocks, pageNumber);
+  const resolved = resolveOverlappingBlocks(blocks);
+  return assignLegacySinglePageRoles(resolved, pageNumber);
 }
 
 export function buildDocumentLayout(rawPages: RawPageExtract[], outline: OutlineNode[]): PageTextData[] {
@@ -1711,10 +1933,10 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       } else if (
         (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
         (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
-        (Boolean(block.inkHex) && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
+        (Boolean(block.inkHex) && trimmed.length <= 65 && !/[,;.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
       ) {
         role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
-        seenFirstSection = true;
+        if (seenTitle || SECTION_HEADING_RE.test(trimmed)) seenFirstSection = true;
       } else if (isNumericTableCell(trimmed)) {
         role = 'table_cell';
       } else if (
@@ -1771,8 +1993,11 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       mergedBlocks.push(block);
     }
 
-    // Re-index blocks cleanly after title merge
-    const reindexed = mergedBlocks.map((b, idx) => ({
+    // Enforce zero-overlap invariant on final classified blocks before indexing
+    const resolvedBlocks = resolveOverlappingBlocks(mergedBlocks);
+
+    // Re-index blocks cleanly after title merge & overlap resolution
+    const reindexed = resolvedBlocks.map((b, idx) => ({
       ...b,
       id: `p${raw.pageNumber}-b${idx}`,
       index: idx,
