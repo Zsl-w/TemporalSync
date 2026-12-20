@@ -14,6 +14,7 @@ import {
   getTranslatableBlocksForPage,
 } from '../src/lib/pdfLayout';
 import { detectVisualAnchorsFromPrimitives } from '../src/lib/pdfVisuals';
+import { computeAvailableWidthByBlock } from '../src/pages/PaperReader/components/MirrorPageSheet';
 
 const PAGE_W = 595;
 const PAGE_H = 842;
@@ -55,8 +56,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 11 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 11);
+test('BLOCKS_VERSION is bumped to 12 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 12);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
@@ -494,4 +495,82 @@ test('long Elsevier correspondence, equal contribution, and DOI/CC-BY copyright 
   assert.equal(eq.translatable, false);
   assert.equal(doi.translatable, false);
   assert.equal(doi.role, 'header_footer');
+});
+
+test('multi-line bold headings merge into one heading1 while italic subheading and body stay separate', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Background paragraph line one explaining choroid plexus volume changes across multiple sclerosis cohorts.', 45, 540, 80, 9.5),
+    mkSpan('Background paragraph line two discussing longitudinal MRI biomarkers and disability progression rates.', 45, 540, 93, 9.5),
+    mkSpan('Background paragraph line three describing vascular compartment differences in T1 and FLAIR imaging.', 45, 540, 106, 9.5),
+    // Two-line bold heading
+    mkSpan('4. CP enlargement in MS: A new window into', 45, 250, 136, 10, { isBold: true, fontName: 'Helvetica-Bold' }),
+    mkSpan('neurodegeneration', 45, 132, 149, 10, { isBold: true, fontName: 'Helvetica-Bold' }),
+    // Separate italic subheading
+    mkSpan('4.1. CP enlargement beyond acute inflammatory activity', 45, 275, 170, 9.5, { isItalic: true, fontName: 'Helvetica-Oblique' }),
+    // Regular body paragraph
+    mkSpan('Recent longitudinal studies demonstrate that choroid plexus enlargement correlates with brain atrophy.', 45, 290, 188, 9.5),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(2, spans)], []);
+  const blocks = page.blocks ?? [];
+  const h1 = blocks.find((b) => b.text.includes('4. CP enlargement in MS:'));
+  const h2 = blocks.find((b) => b.text.includes('4.1. CP enlargement beyond'));
+  const body = blocks.find((b) => b.text.includes('Recent longitudinal studies'));
+
+  assert.ok(h1 && h2 && body);
+  assert.equal(h1.text, '4. CP enlargement in MS: A new window into neurodegeneration');
+  assert.equal(h1.role, 'heading1');
+  assert.equal(h2.role, 'heading2');
+  assert.equal(body.role, 'body');
+  assert.equal(blocks.some((b) => b.text.trim() === 'neurodegeneration'), false);
+});
+
+test('computeAvailableWidthByBlock expands narrow headings to column width without overlapping right column or visual', () => {
+  const blocks = [
+    {
+      id: 'p1-b0',
+      pageNumber: 1,
+      index: 0,
+      text: 'Funding',
+      rect: { x: 0.06, y: 0.4, w: 0.08, h: 0.018 },
+      fontSize: 0.012,
+      role: 'heading1' as const,
+      columnIndex: 0,
+      alignment: 'left' as const,
+    },
+    {
+      id: 'p1-b1',
+      pageNumber: 1,
+      index: 1,
+      text: 'This study was supported by the German Research Foundation grant.',
+      rect: { x: 0.06, y: 0.43, w: 0.41, h: 0.05 },
+      fontSize: 0.011,
+      role: 'body' as const,
+      columnIndex: 0,
+    },
+    {
+      id: 'p1-b2',
+      pageNumber: 1,
+      index: 2,
+      text: 'Right column reference text.',
+      rect: { x: 0.53, y: 0.39, w: 0.40, h: 0.08 },
+      fontSize: 0.011,
+      role: 'reference' as const,
+      columnIndex: 1,
+    },
+  ];
+  const widths = computeAvailableWidthByBlock(blocks, []);
+  const fundingBox = widths.get('p1-b0');
+  assert.ok(fundingBox);
+  assert.equal(fundingBox.x, 0.06);
+  assert.equal(fundingBox.w >= 0.40, true, 'narrow heading should expand to match its column width');
+  assert.equal(fundingBox.x + fundingBox.w <= 0.53 - 0.005, true, 'must not cross into right column');
+
+  // With a visual sitting to the right at x=0.35 on the same row, heading clamps cleanly before it
+  const clamped = computeAvailableWidthByBlock(blocks, [
+    { id: 'v1', pageNumber: 1, kind: 'figure', rect: { x: 0.35, y: 0.38, w: 0.14, h: 0.10 } },
+  ]);
+  const clampedBox = clamped.get('p1-b0');
+  assert.ok(clampedBox);
+  assert.equal(clampedBox.x + clampedBox.w <= 0.35 - 0.005, true);
 });

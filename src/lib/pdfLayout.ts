@@ -11,7 +11,7 @@ import type {
 import type { RawPageExtract } from './pdfExtract';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 11;
+export const BLOCKS_VERSION = 12;
 
 export interface ViewportSpan {
   str: string;
@@ -614,30 +614,73 @@ function clusterRegionIntoBlocks(
   const clusters: ParagraphCluster[] = [];
 
   for (const seg of sorted) {
+    const segTrim = seg.text.trim();
     const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW);
-    const segIsCaptionStart = CAPTION_RE.test(seg.text.trim());
+    const segIsCaptionStart = CAPTION_RE.test(segTrim);
     const segWidth = Math.max(1, seg.right - seg.left);
     let target: ParagraphCluster | undefined;
 
     for (let i = clusters.length - 1; i >= 0; i--) {
-      if (segHeadingLike || segIsCaptionStart) break;
+      if (segIsCaptionStart) break;
       const cluster = clusters[i];
       const firstLine = cluster.lines[0];
       const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW);
       const clusterIsCaption = CAPTION_RE.test(firstLine.text.trim());
+      const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
+      const verticalGap = seg.top - cluster.bottom;
+      const clusterWidth = Math.max(1, cluster.right - cluster.left);
+      const overlap = Math.min(seg.right, cluster.right) - Math.max(seg.left, cluster.left);
+      const overlapRatio = overlap / Math.min(segWidth, clusterWidth);
+      const leftAligned = Math.abs(seg.left - cluster.left) <= Math.max(maxFont * 2.2, 18);
+      const prevLineText = cluster.lines[cluster.lines.length - 1]?.text.trim() ?? '';
+
+      // Merge wrapped multi-line headings while keeping distinct sections/body separate.
+      const clusterCharTotal = Math.max(1, cluster.lines.reduce((s, l) => s + Math.max(1, l.text.length), 0));
+      const clusterBold =
+        cluster.lines.reduce((s, l) => s + l.boldRatio * Math.max(1, l.text.length), 0) / clusterCharTotal;
+      const clusterItalic =
+        cluster.lines.reduce((s, l) => s + l.italicRatio * Math.max(1, l.text.length), 0) / clusterCharTotal;
+      const segStartsNewSection =
+        SECTION_HEADING_RE.test(segTrim) ||
+        NUMBERED_H1_RE.test(segTrim) ||
+        NUMBERED_H2_RE.test(segTrim) ||
+        NUMBERED_H3_RE.test(segTrim) ||
+        APPENDIX_HEADING_RE.test(segTrim);
+      const sameHeadingEmphasis =
+        (clusterBold >= 0.6 && seg.boldRatio >= 0.6) ||
+        (clusterBold < 0.35 && seg.boldRatio < 0.35 && clusterItalic >= 0.6 && seg.italicRatio >= 0.6) ||
+        (cluster.fontHeight > medianFont * 1.12 &&
+          seg.fontHeight > medianFont * 1.12 &&
+          Math.abs(clusterBold - seg.boldRatio) < 0.3 &&
+          Math.abs(clusterItalic - seg.italicRatio) < 0.3);
+      const isHeadingContinuation =
+        clusterHeadingLike &&
+        !clusterIsCaption &&
+        cluster.lines.length <= 2 &&
+        !segStartsNewSection &&
+        !/[.?!。！？]$/.test(prevLineText) &&
+        Math.abs(seg.fontHeight - cluster.fontHeight) <= maxFont * 0.10 &&
+        sameHeadingEmphasis &&
+        verticalGap >= -maxFont * 0.5 &&
+        verticalGap <= maxFont * 0.95 &&
+        (overlapRatio >= 0.25 || leftAligned);
+
+      if (isHeadingContinuation) {
+        target = cluster;
+        break;
+      }
+
+      if (segHeadingLike) break;
 
       // HARD-SEPARATE bold/numbered/keyword headings from body lines below!
       if (clusterHeadingLike && !clusterIsCaption) continue;
 
-      const maxFont = Math.max(cluster.fontHeight, seg.fontHeight);
-      const verticalGap = seg.top - cluster.bottom;
       const maxVerticalGap = hasReliableGap
         ? Math.max(medianLineGap * 1.55, maxFont * 0.52)
         : Math.max(medianLineGap * 1.38, maxFont * 0.9);
-      const prevLineText = cluster.lines[cluster.lines.length - 1]?.text.trim() ?? '';
       const isHyphenContinuation =
         /[A-Za-z]-$/.test(prevLineText) &&
-        /^[a-z]/.test(seg.text.trim()) &&
+        /^[a-z]/.test(segTrim) &&
         verticalGap <= Math.max(maxVerticalGap * 1.4, maxFont * 1.5);
       if (!isHyphenContinuation && (verticalGap > maxVerticalGap || verticalGap < -maxFont * 0.5)) continue;
       if (isHyphenContinuation && verticalGap < -maxFont * 0.5) continue;
@@ -646,16 +689,9 @@ function clusterRegionIntoBlocks(
       if (Math.abs(seg.fontHeight - cluster.fontHeight) > maxFont * 0.12) continue;
 
       // Break if transitioning from normal body into predominantly bold heading-like line or vice versa
-      const clusterBold =
-        cluster.lines.reduce((s, l) => s + l.boldRatio * Math.max(1, l.text.length), 0) /
-        Math.max(1, cluster.lines.reduce((s, l) => s + Math.max(1, l.text.length), 0));
       if (!clusterIsCaption && clusterBold >= 0.7 && seg.boldRatio < 0.35) continue;
       if (!clusterIsCaption && clusterBold < 0.35 && seg.boldRatio >= 0.7 && segWidth < regionW * 0.85) continue;
 
-      const clusterWidth = Math.max(1, cluster.right - cluster.left);
-      const overlap = Math.min(seg.right, cluster.right) - Math.max(seg.left, cluster.left);
-      const overlapRatio = overlap / Math.min(segWidth, clusterWidth);
-      const leftAligned = Math.abs(seg.left - cluster.left) <= Math.max(maxFont * 2.2, 18);
       if (overlapRatio < 0.35 && !leftAligned) continue;
 
       const indentedStart = seg.left - cluster.left > maxFont * 0.85 && cluster.lines.length >= 1;
@@ -699,7 +735,7 @@ function clusterRegionIntoBlocks(
     if (!(keepShortLabels ? isProseOrLabel(joined) : isProseOrHeading(joined))) continue;
 
     const padX = Math.max(0.004, (cluster.fontHeight / safeW) * 0.22);
-    const padY = Math.max(0.0022, (cluster.fontHeight / safeH) * 0.16);
+    const padY = Math.max(0.0026, (cluster.fontHeight / safeH) * 0.20);
     const x = Math.max(0, cluster.left / safeW - padX);
     const y = Math.max(0, cluster.top / safeH - padY);
     const w = Math.min(1 - x, (cluster.right - cluster.left) / safeW + padX * 2);
@@ -739,7 +775,7 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
       const horizOverlap = Math.min(cur.rect.x + cur.rect.w, next.rect.x + next.rect.w) - Math.max(cur.rect.x, next.rect.x);
       if (horizOverlap <= 0.02) continue;
       if (next.rect.y > cur.rect.y) {
-        const maxBottom = next.rect.y - 0.0005;
+        const maxBottom = next.rect.y;
         if (cur.rect.y + cur.rect.h > maxBottom) {
           cur.rect.h = Math.max(0.005, maxBottom - cur.rect.y);
         }

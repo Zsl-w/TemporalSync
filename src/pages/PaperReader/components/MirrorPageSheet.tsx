@@ -14,6 +14,7 @@ import type {
   BlockTranslationEntry,
   PageTextBlock,
   PageTextData,
+  PageVisualAnchor,
 } from '../types';
 
 export const UNIFORM_ZH_FONT =
@@ -149,9 +150,90 @@ export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
   return <canvas ref={canvasRef} className="block h-full w-full" />;
 };
 
+const EXPANDABLE_HEADING_ROLES = new Set<BlockRole>([
+  'title',
+  'heading',
+  'heading1',
+  'heading2',
+  'heading3',
+  'appendix_heading',
+]);
+
+export function computeAvailableWidthByBlock(
+  blocks: PageTextBlock[],
+  visuals: PageVisualAnchor[],
+): Map<string, { x: number; w: number }> {
+  const map = new Map<string, { x: number; w: number }>();
+
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i];
+    const role = cur.role ?? 'body';
+    if (!EXPANDABLE_HEADING_ROLES.has(role)) {
+      map.set(cur.id, { x: cur.rect.x, w: cur.rect.w });
+      continue;
+    }
+
+    const curRight = cur.rect.x + cur.rect.w;
+    const curBottom = cur.rect.y + cur.rect.h;
+    const peers = blocks.filter((b) => {
+      if (b.role === 'skip') return false;
+      if (cur.columnIndex !== undefined && b.columnIndex !== undefined) {
+        return b.columnIndex === cur.columnIndex;
+      }
+      return Math.abs(b.rect.x - cur.rect.x) <= 0.12 && b.rect.w <= 0.65;
+    });
+
+    const colMinLeft = peers.length
+      ? Math.max(0.03, Math.min(cur.rect.x, ...peers.map((b) => b.rect.x)))
+      : cur.rect.x;
+    let maxRight = peers.length
+      ? Math.min(0.96, Math.max(curRight, ...peers.map((b) => b.rect.x + b.rect.w)))
+      : Math.min(0.96, curRight);
+    let minLeft = colMinLeft;
+
+    for (let j = 0; j < blocks.length; j++) {
+      if (i === j) continue;
+      const other = blocks[j];
+      if (other.role === 'skip') continue;
+      const vOverlap = Math.min(curBottom, other.rect.y + other.rect.h) - Math.max(cur.rect.y, other.rect.y);
+      if (vOverlap <= 0.002) continue;
+      if (other.rect.x >= curRight - 0.005) {
+        maxRight = Math.min(maxRight, other.rect.x - 0.006);
+      }
+      if (other.rect.x + other.rect.w <= cur.rect.x + 0.005) {
+        minLeft = Math.max(minLeft, other.rect.x + other.rect.w + 0.006);
+      }
+    }
+
+    for (const visual of visuals) {
+      const vOverlap = Math.min(curBottom, visual.rect.y + visual.rect.h) - Math.max(cur.rect.y, visual.rect.y);
+      if (vOverlap <= 0.002) continue;
+      if (visual.rect.x >= curRight - 0.005) {
+        maxRight = Math.min(maxRight, visual.rect.x - 0.006);
+      }
+      if (visual.rect.x + visual.rect.w <= cur.rect.x + 0.005) {
+        minLeft = Math.max(minLeft, visual.rect.x + visual.rect.w + 0.006);
+      }
+    }
+
+    if (cur.alignment === 'center') {
+      const cx = cur.rect.x + cur.rect.w / 2;
+      const half = Math.max(cur.rect.w / 2, Math.min(cx - minLeft, maxRight - cx));
+      const nextX = Math.max(minLeft, cx - half);
+      const nextW = Math.min(maxRight - nextX, half * 2);
+      map.set(cur.id, { x: nextX, w: Math.max(cur.rect.w, nextW) });
+    } else {
+      map.set(cur.id, { x: cur.rect.x, w: Math.max(cur.rect.w, maxRight - cur.rect.x) });
+    }
+  }
+
+  return map;
+}
+
 interface AdaptiveTextOverlayProps {
   block: PageTextBlock;
   text: string;
+  boxRect?: { x: number; w: number };
   baseFontSizePx: number;
   originalHeightPx: number;
   availableHeightPx: number;
@@ -167,6 +249,7 @@ interface AdaptiveTextOverlayProps {
 const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   block,
   text,
+  boxRect,
   baseFontSizePx,
   originalHeightPx,
   availableHeightPx,
@@ -250,12 +333,15 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   const appliedFontSize = Number((baseFontSizePx * fitState.scale).toFixed(2));
   const appliedLineHeight = lineHeightForScale(fitState.scale);
 
+  const effectiveX = boxRect?.x ?? block.rect.x;
+  const effectiveW = boxRect?.w ?? block.rect.w;
+
   return (
     <div
       style={{
-        left: `${block.rect.x * 100}%`,
-        top: `${block.rect.y * 100}%`,
-        width: `${block.rect.w * 100}%`,
+        left: `${effectiveX * 100}%`,
+        top: `calc(${block.rect.y * 100}% - 1px)`,
+        width: `${effectiveW * 100}%`,
       }}
       className={['absolute', showPopover || isHighlighted ? 'z-20' : 'z-[2]'].join(' ')}
       onMouseEnter={() => {
@@ -283,9 +369,9 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         }}
         style={{
           width: '100%',
-          minHeight: `${Math.max(10, Math.min(Math.ceil(availableHeightPx), Math.ceil(originalHeightPx) + 2))}px`,
+          minHeight: `${Math.max(10, Math.min(Math.ceil(availableHeightPx) + 2, Math.ceil(originalHeightPx) + 3))}px`,
           height: 'auto',
-          maxHeight: `${Math.max(12, Math.round(availableHeightPx))}px`,
+          maxHeight: `${Math.max(12, Math.ceil(availableHeightPx) + 2)}px`,
           backgroundColor: sampled.bgColor,
           color: sampled.textColor,
           fontFamily: UNIFORM_ZH_FONT,
@@ -571,7 +657,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
         const horizOverlap =
           Math.min(cur.rect.x + cur.rect.w, other.rect.x + other.rect.w) - Math.max(cur.rect.x, other.rect.x);
         if (horizOverlap > 0.015) {
-          maxBottom = Math.min(maxBottom, other.rect.y - 0.002);
+          maxBottom = Math.min(maxBottom, other.rect.y);
         }
       }
 
@@ -588,6 +674,11 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     }
     return map;
   }, [blocks, visuals]);
+
+  const availableWidthByBlock = useMemo(
+    () => computeAvailableWidthByBlock(blocks, visuals),
+    [blocks, visuals],
+  );
 
   const translatableCount = useMemo(
     () => visibleBlocks.filter((b) => !isBlockProtected(b, translationsByBlockId[b.id])).length,
@@ -736,6 +827,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                     key={block.id}
                     block={block}
                     text={zhText}
+                    boxRect={availableWidthByBlock.get(block.id)}
                     baseFontSizePx={baseFontSizePx}
                     originalHeightPx={block.rect.h * sheetSize.height}
                     availableHeightPx={availableHeightPx}
