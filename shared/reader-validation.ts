@@ -60,6 +60,9 @@ export interface ReaderChatTurn {
 export interface TranslateParagraphItem {
   id: string;
   text: string;
+  role?: string;
+  prevContext?: string;
+  nextContext?: string;
 }
 
 export interface ReaderAiInput {
@@ -191,8 +194,19 @@ export function parseReaderAiInput(body: unknown): ReaderAiInput {
         throw new Error('Invalid translate item');
       }
       const id = entry.id.trim().slice(0, 64);
-      const text = entry.text.trim().slice(0, 6_000);
-      if (id && text) items.push({ id, text });
+      const text = entry.text.trim().slice(0, 8_000);
+      const role = typeof entry.role === 'string' ? entry.role.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40) : '';
+      const prevContext = typeof entry.prevContext === 'string' ? entry.prevContext.trim().slice(0, 240) : '';
+      const nextContext = typeof entry.nextContext === 'string' ? entry.nextContext.trim().slice(0, 240) : '';
+      if (id && text) {
+        items.push({
+          id,
+          text,
+          ...(role ? { role } : {}),
+          ...(prevContext ? { prevContext } : {}),
+          ...(nextContext ? { nextContext } : {}),
+        });
+      }
     }
   }
 
