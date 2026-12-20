@@ -607,12 +607,22 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   };
 
+  const handleTranslateSelectionInline = async (rawSelection: string): Promise<string> => {
+    if (!activePaper) return '';
+    const text = paragraphStitching ? stitchSelectedText(rawSelection) : rawSelection.trim();
+    if (!text) return '';
+    setTranslateSource(text);
+    const result = await requestSingleTranslation(activePaper.title, text);
+    setTranslateResult(result);
+    return result;
+  };
+
   const handleTranslateSelection = (rawSelection: string) => {
     const text = paragraphStitching ? stitchSelectedText(rawSelection) : rawSelection.trim();
     setTranslateSource(text);
     setRightPanelTab('translate');
     setRightPanelOpen(true);
-    if (autoTranslateOnSelect) {
+    if (autoTranslateOnSelect && text !== translateSource) {
       void handleRunTranslate(text);
     }
   };
@@ -1294,6 +1304,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   onComputedFitScale={(computed) => setScale(computed)}
                   onCreateAnnotation={handleCreateAnnotation}
                   onTranslateSelection={handleTranslateSelection}
+                  onTranslateSelectionInline={handleTranslateSelectionInline}
                   onExplainSelection={handleExplainSelection}
                 />
               ) : (

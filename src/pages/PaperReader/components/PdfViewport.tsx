@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Languages, MessageSquarePlus, Sparkles, Underline } from 'lucide-react';
 import { pdfjsLib, type PdfDocumentProxy } from '../../../lib/pdfEngine';
 import type { AnnotationColor, AnnotationType, NormalizedRect, PaperAnnotation } from '../types';
+import { computeFloatingPopupPosition, SelectionTranslatePopover } from './SelectionTranslatePopover';
 
 interface PdfViewportProps {
   pdfDoc: PdfDocumentProxy;
@@ -21,6 +22,7 @@ interface PdfViewportProps {
     openNotesTab?: boolean;
   }) => void;
   onTranslateSelection: (text: string) => void;
+  onTranslateSelectionInline?: (text: string) => Promise<string>;
   onExplainSelection: (text: string, page: number) => void;
 }
 
@@ -28,8 +30,17 @@ interface FloatingSelection {
   page: number;
   text: string;
   rects: NormalizedRect[];
+  anchor: { x: number; y: number };
   left: number;
   top: number;
+}
+
+interface FloatingTranslateState {
+  anchor: { x: number; y: number };
+  source: string;
+  translation: string;
+  isLoading: boolean;
+  error: string | null;
 }
 
 const HIGHLIGHT_FILL: Record<AnnotationColor, string> = {
@@ -194,11 +205,14 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   onComputedFitScale,
   onCreateAnnotation,
   onTranslateSelection,
+  onTranslateSelectionInline,
   onExplainSelection,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
+  const translateSeqRef = useRef(0);
   const [selectionMenu, setSelectionMenu] = useState<FloatingSelection | null>(null);
+  const [floatingTranslate, setFloatingTranslate] = useState<FloatingTranslateState | null>(null);
   const [copied, setCopied] = useState(false);
 
   const registerPageRef = useCallback((page: number, el: HTMLDivElement | null) => {
@@ -259,7 +273,32 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     return () => observer.disconnect();
   }, [pdfDoc.numPages, onVisiblePageChange, scale]);
 
-  const handleMouseUp = () => {
+  const runInlineTranslate = useCallback(async (source: string, anchor: { x: number; y: number }) => {
+    if (!onTranslateSelectionInline) {
+      onTranslateSelection(source);
+      return;
+    }
+    const seq = ++translateSeqRef.current;
+    setFloatingTranslate({
+      anchor,
+      source,
+      translation: '',
+      isLoading: true,
+      error: null,
+    });
+    try {
+      const result = await onTranslateSelectionInline(source);
+      if (translateSeqRef.current !== seq) return;
+      setFloatingTranslate((prev) => (prev ? { ...prev, translation: result, isLoading: false, error: null } : null));
+    } catch (error) {
+      if (translateSeqRef.current !== seq) return;
+      setFloatingTranslate((prev) => (prev
+        ? { ...prev, isLoading: false, error: error instanceof Error ? error.message : '翻译失败，请重试。' }
+        : null));
+    }
+  }, [onTranslateSelection, onTranslateSelectionInline]);
+
+  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) {
       setSelectionMenu(null);
@@ -279,7 +318,6 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
     const page = Number(pageEl.getAttribute('data-page-number')) || 1;
     const pageBox = pageEl.getBoundingClientRect();
-    const scrollBox = scrollEl.getBoundingClientRect();
     const clientRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
     if (!clientRects.length) return;
 
@@ -291,12 +329,20 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }));
 
     const lastRect = clientRects[clientRects.length - 1];
-    const left = Math.min(
-      Math.max(12, lastRect.left - scrollBox.left),
-      Math.max(12, scrollBox.width - 330),
+    const anchor = {
+      x: e.clientX > 0 ? e.clientX : lastRect.right,
+      y: e.clientY > 0 ? e.clientY : lastRect.bottom,
+    };
+    const { left, top } = computeFloatingPopupPosition(
+      anchor.x,
+      anchor.y,
+      330,
+      44,
+      window.innerWidth,
+      window.innerHeight,
+      10,
     );
-    const top = Math.max(12, lastRect.bottom - scrollBox.top + scrollEl.scrollTop + 8);
-    setSelectionMenu({ page, text, rects, left, top });
+    setSelectionMenu({ page, text, rects, anchor, left, top });
     setCopied(false);
   };
 
@@ -319,6 +365,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   return (
     <div
       ref={scrollRef}
+      onMouseDown={() => setFloatingTranslate(null)}
       onMouseUp={handleMouseUp}
       className="relative min-h-0 flex-1 overflow-auto rounded-2xl border border-ts-hairline/65 bg-ts-surface-elevated/35 p-3 sm:p-5"
     >
@@ -340,15 +387,17 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
         <div
           style={{ left: `${selectionMenu.left}px`, top: `${selectionMenu.top}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="liquid-popover absolute z-20 flex flex-wrap items-center gap-1 rounded-full px-2 py-1 shadow-lg"
+          onMouseUp={(e) => e.stopPropagation()}
+          className="liquid-popover fixed z-30 flex flex-wrap items-center gap-1 rounded-full px-2 py-1 shadow-lg"
           role="toolbar"
           aria-label="Selection actions"
         >
           <button
             type="button"
             onClick={() => {
-              onTranslateSelection(selectionMenu.text);
+              const { text, anchor } = selectionMenu;
               clearSelection();
+              void runInlineTranslate(text, anchor);
             }}
             className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-ts-ink"
           >
@@ -441,6 +490,26 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             {copied ? <Check size={13} className="text-[var(--ts-accent-2)]" /> : <Copy size={13} />}
           </button>
         </div>
+      )}
+
+      {floatingTranslate && (
+        <SelectionTranslatePopover
+          anchor={floatingTranslate.anchor}
+          sourceText={floatingTranslate.source}
+          translation={floatingTranslate.translation}
+          isLoading={floatingTranslate.isLoading}
+          error={floatingTranslate.error}
+          onRetry={() => void runInlineTranslate(floatingTranslate.source, floatingTranslate.anchor)}
+          onOpenInPanel={() => {
+            const { source } = floatingTranslate;
+            setFloatingTranslate(null);
+            onTranslateSelection(source);
+          }}
+          onClose={() => {
+            translateSeqRef.current++;
+            setFloatingTranslate(null);
+          }}
+        />
       )}
     </div>
   );

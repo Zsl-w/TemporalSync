@@ -15,6 +15,7 @@ import {
 } from '../src/lib/pdfLayout';
 import { detectVisualAnchorsFromPrimitives } from '../src/lib/pdfVisuals';
 import { computeAvailableWidthByBlock } from '../src/pages/PaperReader/components/MirrorPageSheet';
+import { computeFloatingPopupPosition } from '../src/pages/PaperReader/components/SelectionTranslatePopover';
 
 const PAGE_W = 595;
 const PAGE_H = 842;
@@ -695,4 +696,24 @@ test('computeAvailableWidthByBlock keeps multi-line title at its original width 
   const titleBox = widths.get('p1-b0');
   assert.ok(titleBox);
   assert.equal(titleBox.w, 0.62, 'title must preserve original width');
+});
+
+test('computeFloatingPopupPosition anchors bottom-right of cursor and clamps cleanly on edges and mobile', () => {
+  // Normal center placement: strictly bottom-right of cursor with offset 12
+  assert.deepEqual(computeFloatingPopupPosition(400, 300, 360, 200, 1440, 900), { left: 412, top: 312 });
+
+  // Near right edge: flips left of cursor and stays inside viewport margin
+  const nearRight = computeFloatingPopupPosition(1300, 300, 360, 200, 1440, 900);
+  assert.equal(nearRight.left, 1300 - 360 - 12);
+  assert.equal(nearRight.top, 312);
+
+  // Near bottom edge: flips above cursor
+  const nearBottom = computeFloatingPopupPosition(400, 820, 360, 200, 1440, 900);
+  assert.equal(nearBottom.left, 412);
+  assert.equal(nearBottom.top, 820 - 200 - 12);
+
+  // Narrow mobile viewport (390px): clamped within [12, 378]
+  const mobile = computeFloatingPopupPosition(250, 700, 360, 220, 390, 844);
+  assert.equal(mobile.left >= 12 && mobile.left + 360 <= 390 - 12, true);
+  assert.equal(mobile.top >= 12 && mobile.top + 220 <= 844 - 12, true);
 });
