@@ -966,6 +966,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
     let seenTitle = false;
     let seenFirstSection = false;
     let prevRole: BlockRole | null = null;
+    let prevBlock: PageTextBlock | null = null;
     let prevText = '';
     const classified: PageTextBlock[] = [];
 
@@ -976,6 +977,19 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       const repeatCount = edgeKey ? (edgeTextPages.get(edgeKey)?.size ?? 0) : 0;
       const isRepeatedEdge = inEdgeBand && repeatCount >= 3;
       const isPurePageNum = PURE_PAGE_NUMBER_RE.test(trimmed) && (inEdgeBand || trimmed.length <= 4);
+      const isShortTitleContinuation =
+        raw.pageNumber === 1 &&
+        prevRole === 'title' &&
+        prevBlock !== null &&
+        block.rect.y < 0.45 &&
+        block.fontSize >= page1TitleFont * 0.88 &&
+        block.rect.y - (prevBlock.rect.y + prevBlock.rect.h) <= Math.max(prevBlock.fontSize, block.fontSize) * 1.8 &&
+        !isRepeatedEdge &&
+        !SKIP_STRIP_RE.test(trimmed) &&
+        !SECTION_HEADING_RE.test(trimmed) &&
+        !CAPTION_RE.test(trimmed) &&
+        trimmed.length >= 2 &&
+        !isAuthorLikeBlock(trimmed);
       const isPage1TitleCandidate =
         raw.pageNumber === 1 &&
         page1TitleFont >= docMedianFont * 1.25 &&
@@ -985,7 +999,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         !SKIP_STRIP_RE.test(trimmed) &&
         !SECTION_HEADING_RE.test(trimmed) &&
         !CAPTION_RE.test(trimmed) &&
-        trimmed.length >= 10;
+        (trimmed.length >= 10 || isShortTitleContinuation);
 
       // Check visual anchor masking (skip captions so captions stay translatable!)
       const isCaption = CAPTION_RE.test(trimmed);
@@ -1012,6 +1026,11 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
 
       let role: BlockRole = 'body';
 
+      const isFootnoteCandidate =
+        ((block.rect.y >= 0.78 && block.fontSize <= docMedianFont * 0.92) || block.rect.y >= lowestRuleY) &&
+        FOOTNOTE_START_RE.test(trimmed) &&
+        trimmed.length >= 10;
+
       if (isPage1TitleCandidate) {
         role = 'title';
         seenTitle = true;
@@ -1025,6 +1044,8 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         role = 'caption';
       } else if (isFormulaText(trimmed)) {
         role = 'formula';
+      } else if (isFootnoteCandidate) {
+        role = 'footnote';
       } else if (
         APPENDIX_HEADING_RE.test(trimmed) &&
         trimmed.length <= 100 &&
@@ -1036,7 +1057,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         SECTION_HEADING_RE.test(trimmed) ||
         NUMBERED_H3_RE.test(trimmed) ||
         NUMBERED_H2_RE.test(trimmed) ||
-        NUMBERED_H1_RE.test(trimmed) ||
+        (NUMBERED_H1_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) ||
         (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
         (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
       ) {
@@ -1068,17 +1089,12 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       ) {
         role = 'abstract';
         seenFirstSection = true;
-      } else if (
-        ((block.rect.y >= 0.78 && block.fontSize <= docMedianFont * 0.9) || block.rect.y >= lowestRuleY) &&
-        FOOTNOTE_START_RE.test(trimmed) &&
-        trimmed.length >= 10
-      ) {
-        role = 'footnote';
       } else if (!isProseOrHeading(trimmed)) {
         role = 'skip';
       }
 
       prevRole = role;
+      prevBlock = block;
       prevText = trimmed;
       classified.push(applyTranslatableFlag(block, role));
     }

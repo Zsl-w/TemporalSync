@@ -114,6 +114,42 @@ interface NormalizedLine {
   numericSpanRatio: number;
 }
 
+function rowToNormalizedLine(ordered: RichViewportSpan[], safeW: number, safeH: number): NormalizedLine | null {
+  const text = ordered.map((s) => s.str).join(' ').replace(/\s+/g, ' ').trim();
+  if (!text.length) return null;
+  const left = Math.min(...ordered.map((s) => s.left)) / safeW;
+  const right = Math.max(...ordered.map((s) => s.right)) / safeW;
+  const top = Math.min(...ordered.map((s) => s.top)) / safeH;
+  const bottom = Math.max(...ordered.map((s) => s.bottom)) / safeH;
+
+  let totalChars = 0;
+  let mathFontChars = 0;
+  let numericSpans = 0;
+  for (const s of ordered) {
+    const compact = s.str.replace(/\s+/g, '');
+    const len = compact.length;
+    if (!len) continue;
+    totalChars += len;
+    if (s.isMathFont) mathFontChars += len;
+    if (NUMERIC_CELL_TOKEN_RE.test(compact)) numericSpans++;
+  }
+  const compactAll = text.replace(/\s+/g, '');
+  const symbolMatches = compactAll.match(MATH_SYMBOL_RE)?.length ?? 0;
+
+  return {
+    left: Math.max(0, left),
+    right: Math.min(1, right),
+    top: Math.max(0, top),
+    bottom: Math.min(1, bottom),
+    text,
+    mathFontRatio: totalChars > 0 ? mathFontChars / totalChars : 0,
+    mathSymbolRatio: compactAll.length > 0 ? symbolMatches / compactAll.length : 0,
+    totalChars: compactAll.length,
+    spanCount: ordered.length,
+    numericSpanRatio: ordered.length > 0 ? numericSpans / ordered.length : 0,
+  };
+}
+
 function buildNormalizedLines(spans: RichViewportSpan[], pageW: number, pageH: number): NormalizedLine[] {
   if (!spans.length) return [];
   const safeW = Math.max(1, pageW);
@@ -130,41 +166,51 @@ function buildNormalizedLines(spans: RichViewportSpan[], pageW: number, pageH: n
     }
   }
 
-  return rows.map((row) => {
-    const ordered = [...row].sort((a, b) => a.left - b.left);
-    const text = ordered.map((s) => s.str).join(' ').replace(/\s+/g, ' ').trim();
-    const left = Math.min(...ordered.map((s) => s.left)) / safeW;
-    const right = Math.max(...ordered.map((s) => s.right)) / safeW;
-    const top = Math.min(...ordered.map((s) => s.top)) / safeH;
-    const bottom = Math.max(...ordered.map((s) => s.bottom)) / safeH;
+  return rows
+    .map((row) => rowToNormalizedLine([...row].sort((a, b) => a.left - b.left), safeW, safeH))
+    .filter((line): line is NormalizedLine => line !== null);
+}
 
-    let totalChars = 0;
-    let mathFontChars = 0;
-    let numericSpans = 0;
-    for (const s of ordered) {
-      const compact = s.str.replace(/\s+/g, '');
-      const len = compact.length;
-      if (!len) continue;
-      totalChars += len;
-      if (s.isMathFont) mathFontChars += len;
-      if (NUMERIC_CELL_TOKEN_RE.test(compact)) numericSpans++;
+// Split rows horizontally across column gutters so display formulas never merge with adjacent-column prose.
+function buildColumnSplitLines(spans: RichViewportSpan[], pageW: number, pageH: number): NormalizedLine[] {
+  if (!spans.length) return [];
+  const safeW = Math.max(1, pageW);
+  const safeH = Math.max(1, pageH);
+  const sorted = [...spans].sort((a, b) => a.top - b.top || a.left - b.left);
+  const rows: RichViewportSpan[][] = [];
+
+  for (const s of sorted) {
+    const last = rows[rows.length - 1];
+    if (last && Math.abs(last[0].bottom - s.bottom) <= Math.max(last[0].fontHeight, s.fontHeight) * 0.48) {
+      last.push(s);
+    } else {
+      rows.push([s]);
     }
-    const compactAll = text.replace(/\s+/g, '');
-    const symbolMatches = compactAll.match(MATH_SYMBOL_RE)?.length ?? 0;
+  }
 
-    return {
-      left: Math.max(0, left),
-      right: Math.min(1, right),
-      top: Math.max(0, top),
-      bottom: Math.min(1, bottom),
-      text,
-      mathFontRatio: totalChars > 0 ? mathFontChars / totalChars : 0,
-      mathSymbolRatio: compactAll.length > 0 ? symbolMatches / compactAll.length : 0,
-      totalChars: compactAll.length,
-      spanCount: ordered.length,
-      numericSpanRatio: ordered.length > 0 ? numericSpans / ordered.length : 0,
-    };
-  }).filter((line) => line.text.length > 0);
+  const out: NormalizedLine[] = [];
+  for (const row of rows) {
+    const ordered = [...row].sort((a, b) => a.left - b.left);
+    const segments: RichViewportSpan[][] = [[ordered[0]]];
+    for (let i = 1; i < ordered.length; i++) {
+      const prev = ordered[i - 1];
+      const curr = ordered[i];
+      const gap = curr.left - prev.right;
+      const maxFont = Math.max(prev.fontHeight, curr.fontHeight, 1);
+      const isRightEqNum = EQ_NUMBER_RE.test(curr.str.trim()) && curr.str.trim().length <= 8;
+      // Keep right-aligned equation numbers like (1) attached to the same-column equation.
+      if (gap > maxFont * 3.2 && !(isRightEqNum && gap < safeW * 0.22)) {
+        segments.push([curr]);
+      } else {
+        segments[segments.length - 1].push(curr);
+      }
+    }
+    for (const seg of segments) {
+      const line = rowToNormalizedLine(seg, safeW, safeH);
+      if (line) out.push(line);
+    }
+  }
+  return out;
 }
 
 function hasTableLikeContent(lines: NormalizedLine[], rect: NormalizedRect, shadedBoxes: NormalizedRect[]): boolean {
@@ -404,14 +450,49 @@ export function detectVisualAnchorsFromPrimitives(
       continue;
     }
 
-    // Caption-guided gap detection above Figure caption (also captures vector diagrams with short labels)
+    // Vector diagram box detection above Figure caption (e.g. stroked diagram frames + colored stage boxes)
     const capX1 = cap.rect.x;
     const capX2 = cap.rect.x + cap.rect.w;
+    const candidateVectorBoxes = [...(primitives.vectorBoxes ?? []), ...primitives.shadedBoxes].filter((box) => {
+      if (box.y + box.h > cap.rect.y + 0.02 || cap.rect.y - (box.y + box.h) > 0.08) return false;
+      const horizOverlap = Math.min(box.x + box.w, capX2) - Math.max(box.x, capX1);
+      if (horizOverlap < 0.04 && !(box.w > 0.3 && cap.rect.w > 0.3)) return false;
+      // Reject prose callout boxes (like shaded Abstract)
+      const hasLongProse = blocks.some((b) =>
+        b.id !== cap.id &&
+        b.text.trim().length >= 120 &&
+        rectContainsCenter(box, b.rect),
+      );
+      return !hasLongProse;
+    });
+
+    if (candidateVectorBoxes.length > 0) {
+      const vx1 = Math.max(0.02, Math.min(...candidateVectorBoxes.map((b) => b.x)) - 0.004);
+      const vy1 = Math.max(0.02, Math.min(...candidateVectorBoxes.map((b) => b.y)) - 0.004);
+      const vx2 = Math.min(0.98, Math.max(...candidateVectorBoxes.map((b) => b.x + b.w)) + 0.004);
+      const vy2 = Math.min(cap.rect.y - 0.002, Math.max(...candidateVectorBoxes.map((b) => b.y + b.h)) + 0.004);
+      const figRect: NormalizedRect = { x: vx1, y: vy1, w: vx2 - vx1, h: vy2 - vy1 };
+      if (figRect.w >= 0.14 && figRect.h >= 0.05 && !visuals.some((v) => rectsOverlap(v.rect, figRect, 0.5))) {
+        claimedCaptionIds.add(cap.id);
+        visuals.push({
+          id: `p${pageNumber}-v${visuals.length}`,
+          pageNumber,
+          kind: 'figure',
+          rect: figRect,
+          captionBlockId: cap.id,
+          label,
+        });
+        continue;
+      }
+    }
+
+    // Caption-guided gap detection above Figure caption (also captures vector diagrams with short labels)
     const aboveBlocks = blocks.filter((b) =>
       b.id !== cap.id &&
       b.rect.y + b.rect.h <= cap.rect.y + 0.005 &&
       (Math.min(b.rect.x + b.rect.w, capX2) - Math.max(b.rect.x, capX1)) > 0.05 &&
-      b.text.trim().length >= 30,
+      b.text.trim().length >= 30 &&
+      !candidateVectorBoxes.some((box) => rectContainsCenter(box, b.rect)),
     );
     const topBound = aboveBlocks.length
       ? Math.max(...aboveBlocks.map((b) => b.rect.y + b.rect.h)) + 0.006
@@ -452,8 +533,9 @@ export function detectVisualAnchorsFromPrimitives(
     });
   }
 
-  // 4. Display formula detection (outside already-claimed figure/table regions)
-  const formulaLines = lines.filter((line) => {
+  // 4. Display formula detection (outside already-claimed figure/table regions, split across column gutters)
+  const splitLines = buildColumnSplitLines(spans, safeW, safeH);
+  const formulaLines = splitLines.filter((line) => {
     const lineRect: NormalizedRect = {
       x: line.left,
       y: line.top,

@@ -230,8 +230,10 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
       (b) => b.role !== 'skip' && b.role !== 'header_footer' && b.translatable === true,
     ),
   );
-  const currentIsReferencesOnly = !currentHasTranslatable && Boolean(
-    refStart && (currentPage > refStart.pageNumber || (currentPage === refStart.pageNumber && refStart.blockIndex === 0)),
+  const currentHasReferences = Boolean(currentPageData?.blocks?.some((b) => b.role === 'reference'));
+  const currentIsReferencesOnly = !currentHasTranslatable && (
+    currentHasReferences
+    || Boolean(refStart && (currentPage > refStart.pageNumber || (currentPage === refStart.pageNumber && refStart.blockIndex === 0)))
   );
   const termCount = glossary?.terms.length ?? 0;
 

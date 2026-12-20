@@ -187,7 +187,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [hoveredSelf, setHoveredSelf] = useState(false);
 
-  const isBold = block.fontWeight ? block.fontWeight === 'bold' : BOLD_ROLES.has(role);
+  const isBold = BOLD_ROLES.has(role) || block.fontWeight === 'bold';
   const isItalic = block.fontStyle === 'italic';
   const isBodyLike = role === 'body' || role === 'abstract';
 
@@ -307,7 +307,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         {isManualOverride && (
           <span
             className={[
-              'pointer-events-auto absolute right-0.5 top-0.5 inline-flex items-center gap-0.5 rounded px-1 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm',
+              'pointer-events-auto absolute right-0.5 top-0.5 z-20 inline-flex items-center gap-0.5 rounded px-1 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm',
               sampled.isDark
                 ? 'bg-slate-900/80 text-sky-200 ring-1 ring-sky-400/35'
                 : 'bg-white/90 text-[var(--ts-accent)] ring-1 ring-[var(--ts-accent)]/25',
@@ -331,7 +331,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
           </span>
         )}
 
-        {fitState.overflowing && (
+        {fitState.overflowing && !(isManualOverride && originalHeightPx < 26 && availableHeightPx < 30) && (
           <button
             type="button"
             aria-label="Expand full translation"
@@ -340,7 +340,8 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
               setPopoverOpen((cur) => !cur);
             }}
             className={[
-              'absolute bottom-0.5 right-0.5 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
+              'absolute bottom-0.5 z-10 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
+              isManualOverride ? 'left-0.5' : 'right-0.5',
               sampled.isDark
                 ? 'bg-slate-900/90 text-slate-100 ring-1 ring-white/25 hover:bg-slate-800'
                 : 'bg-white/95 text-slate-700 ring-1 ring-slate-900/15 hover:text-[var(--ts-accent)]',
@@ -501,8 +502,14 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     [blocks],
   );
 
-  const isReferencesOnly = !pageHasTranslatable && Boolean(
-    refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)),
+  const pageHasReferences = useMemo(
+    () => blocks.some((b) => b.role === 'reference'),
+    [blocks],
+  );
+
+  const isReferencesOnly = !pageHasTranslatable && (
+    pageHasReferences
+    || Boolean(refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)))
   );
 
   const isBlockInRefStart = useCallback(

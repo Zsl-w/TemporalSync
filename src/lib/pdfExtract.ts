@@ -29,6 +29,7 @@ export interface PageGraphicPrimitives {
   hRules: HorizontalRule[];
   vRules: VerticalRule[];
   shadedBoxes: NormalizedRect[];
+  vectorBoxes?: NormalizedRect[];
 }
 
 export interface RawPageExtract {
@@ -227,6 +228,7 @@ function pushRuleOrBoxFromSubpath(
   hRules: HorizontalRule[],
   vRules: VerticalRule[],
   shadedBoxes: NormalizedRect[],
+  vectorBoxes?: NormalizedRect[],
 ): void {
   const rect = normalizeRectFromPoints(subpath.points, viewportTransform, ctm, pageW, pageH);
   if (!rect) return;
@@ -264,6 +266,20 @@ function pushRuleOrBoxFromSubpath(
   ) {
     if (!shadedBoxes.some((b) => rectsOverlapSubstantially(b, rect, 0.85))) {
       shadedBoxes.push(rect);
+    }
+  }
+
+  // Vector diagram boxes: smaller colored fills or stroked outer frames
+  if (
+    vectorBoxes &&
+    subpath.isRectLike &&
+    rect.w >= 0.06 &&
+    rect.h >= 0.025 &&
+    !(rect.w >= 0.92 && rect.h >= 0.92) &&
+    ((isFilled && isNonWhiteFill(fillRgb)) || (isStroked && rect.w >= 0.16 && rect.h >= 0.06))
+  ) {
+    if (!vectorBoxes.some((b) => rectsOverlapSubstantially(b, rect, 0.85))) {
+      vectorBoxes.push(rect);
     }
   }
 }
@@ -451,6 +467,7 @@ export async function extractPageSpansAndPrimitives(
   const hRules: HorizontalRule[] = [];
   const vRules: VerticalRule[] = [];
   const shadedBoxes: NormalizedRect[] = [];
+  const vectorBoxes: NormalizedRect[] = [];
 
   try {
     const ops = await page.getOperatorList();
@@ -468,7 +485,7 @@ export async function extractPageSpansAndPrimitives(
         currentSubpath = null;
       }
       for (const sp of pendingSubpaths) {
-        pushRuleOrBoxFromSubpath(sp, stroked, filled, fillRgb, viewport.transform, ctm, width, height, hRules, vRules, shadedBoxes);
+        pushRuleOrBoxFromSubpath(sp, stroked, filled, fillRgb, viewport.transform, ctm, width, height, hRules, vRules, shadedBoxes, vectorBoxes);
       }
       pendingSubpaths = [];
     };
@@ -512,7 +529,7 @@ export async function extractPageSpansAndPrimitives(
           if (drawBuf && (stroked || filled)) {
             const subpaths = parseDrawOpsBuffer(drawBuf);
             for (const sp of subpaths) {
-              pushRuleOrBoxFromSubpath(sp, stroked, filled, fillRgb, viewport.transform, ctm, width, height, hRules, vRules, shadedBoxes);
+              pushRuleOrBoxFromSubpath(sp, stroked, filled, fillRgb, viewport.transform, ctm, width, height, hRules, vRules, shadedBoxes, vectorBoxes);
             }
           }
           pendingSubpaths = [];
@@ -557,6 +574,38 @@ export async function extractPageSpansAndPrimitives(
     // Malformed PDF operator lists must never crash text extraction.
   }
 
+  // Enrich font flags using page.commonObjs now that getOperatorList has resolved font descriptors.
+  const commonObjs = page.commonObjs;
+  if (commonObjs && typeof commonObjs.has === 'function') {
+    for (const span of spans) {
+      if (!span.fontName) continue;
+      try {
+        if (!commonObjs.has(span.fontName)) continue;
+        const fontObj = commonObjs.get(span.fontName) as {
+          name?: string;
+          bold?: boolean;
+          black?: boolean;
+          italic?: boolean;
+        } | null | undefined;
+        if (!fontObj || typeof fontObj !== 'object') continue;
+        const realName = typeof fontObj.name === 'string' ? fontObj.name : '';
+        if (realName) {
+          const flags = classifyFontFlags(realName, span.fontFamily);
+          span.fontName = realName;
+          span.isBold = flags.isBold || fontObj.bold === true || fontObj.black === true;
+          span.isItalic = flags.isItalic || fontObj.italic === true;
+          span.isMathFont = flags.isMathFont;
+          span.isMonoFont = flags.isMonoFont;
+        } else {
+          if (fontObj.bold === true || fontObj.black === true) span.isBold = true;
+          if (fontObj.italic === true) span.isItalic = true;
+        }
+      } catch {
+        // Ignore unresolved font entries.
+      }
+    }
+  }
+
   return {
     pageNumber,
     width,
@@ -567,6 +616,7 @@ export async function extractPageSpansAndPrimitives(
       hRules,
       vRules,
       shadedBoxes,
+      vectorBoxes,
     },
   };
 }
