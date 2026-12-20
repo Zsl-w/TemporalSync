@@ -242,11 +242,9 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [displayMode, setDisplayMode] = useState<BilingualDisplayMode>('mirror');
   const [density, setDensity] = useState<StructuredDensity>('zh-only');
   const [translationsByBlockId, setTranslationsByBlockId] = useState<Record<string, BlockTranslationEntry>>({});
-  const [loadedPaperId, setLoadedPaperId] = useState<string | null>(null);
   const cancelFullTranslateRef = useRef(false);
   const translateAbortRef = useRef<AbortController | null>(null);
   const isTranslatingBlocksRef = useRef(false);
-  const autoTranslatedPagesRef = useRef<Set<string>>(new Set());
   const translationsByBlockIdRef = useRef<Record<string, BlockTranslationEntry>>({});
   const artifactsRef = useRef<PaperAiArtifacts | null>(null);
   const activePaperIdRef = useRef<string | null>(null);
@@ -303,8 +301,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   const openStoredPaper = useCallback(async (paper: StoredPaper) => {
     cancelActiveTranslation();
-    autoTranslatedPagesRef.current.clear();
-    setLoadedPaperId(null);
     setImportError(null);
     setPanelError(null);
     setBilingualError(null);
@@ -367,10 +363,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         }
       } else if (!toc.length) {
         setOutline(detectHeadingOutline(paper.extractedPages!));
-      }
-
-      if (activePaperIdRef.current === paper.id) {
-        setLoadedPaperId(paper.id);
       }
     } catch (error) {
       setImportError(error instanceof Error ? error.message : 'Unable to open PDF document.');
@@ -479,7 +471,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     if (activePaper?.id === id) {
       cancelActiveTranslation();
       activePaperIdRef.current = null;
-      setLoadedPaperId(null);
       translationsByBlockIdRef.current = {};
       setTranslationsByBlockId({});
       setActivePaper(null);
@@ -494,7 +485,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     const docToClose = pdfDoc;
     const paperToSave = activePaper;
     activePaperIdRef.current = null;
-    setLoadedPaperId(null);
     setIsTranslatingPage(null);
     setActiveTranslatingPages(new Set());
     setFullTranslateProgress(null);
@@ -1033,7 +1023,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   const handleTranslateBilingualPage = useCallback(async (pageNumber: number) => {
     if (!activePaper || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
-    autoTranslatedPagesRef.current.add(`${activePaper.id}:${pageNumber}`);
     setBilingualError(null);
     setIsTranslatingPage(pageNumber);
     try {
@@ -1164,54 +1153,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const handleCancelFullTranslate = useCallback(() => {
     cancelActiveTranslation();
   }, [cancelActiveTranslation]);
-
-  // Auto-translate the current visible page once when entering bilingual view if it has untranslated blocks.
-  useEffect(() => {
-    if (
-      viewMode !== 'bilingual'
-      || !activePaper
-      || !artifacts
-      || loadedPaperId !== activePaper.id
-      || pagesText.length === 0
-      || isTranslatingPage !== null
-      || fullTranslateProgress !== null
-      || isTranslatingBlocksRef.current
-    ) {
-      return;
-    }
-
-    const autoKey = `${activePaper.id}:${currentPage}`;
-    if (autoTranslatedPagesRef.current.has(autoKey)) return;
-
-    const pageBlocks = getTranslatableBlocksForPage(pagesText, outline, currentPage);
-    if (!pageBlocks.length) return;
-
-    const currentEntries = translationsByBlockIdRef.current;
-    const hasUntranslated = pageBlocks.some((b) => {
-      const entry = currentEntries[b.id];
-      return !entry || (entry.status !== 'done' && entry.status !== 'error');
-    });
-    if (!hasUntranslated) return;
-
-    autoTranslatedPagesRef.current.add(autoKey);
-    setBilingualError(null);
-    setIsTranslatingPage(currentPage);
-    void runTranslationTasks([currentPage], false, false).finally(() => {
-      setIsTranslatingPage(null);
-      setActiveTranslatingPages(new Set());
-    });
-  }, [
-    viewMode,
-    activePaper,
-    artifacts,
-    loadedPaperId,
-    pagesText,
-    outline,
-    currentPage,
-    isTranslatingPage,
-    fullTranslateProgress,
-    runTranslationTasks,
-  ]);
 
   const toggleFullscreen = async () => {
     if (!workbenchRef.current) return;
