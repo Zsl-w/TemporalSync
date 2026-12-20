@@ -11,7 +11,7 @@ import type {
 import type { RawPageExtract } from './pdfExtract';
 import { detectVisualAnchorsFromPrimitives } from './pdfVisuals';
 
-export const BLOCKS_VERSION = 13;
+export const BLOCKS_VERSION = 15;
 
 export interface ViewportSpan {
   str: string;
@@ -159,12 +159,17 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
 
   let fontBasisWeight = 0;
   let fontBasisSum = 0;
+  let mainCyWeight = 0;
+  let mainCySum = 0;
   for (const s of fontBasis) {
     const w = Math.max(1, s.str.replace(/\s+/g, '').length);
     fontBasisWeight += w;
     fontBasisSum += s.fontHeight * w;
+    mainCyWeight += w;
+    mainCySum += ((s.top + s.bottom) / 2) * w;
   }
   const fontHeight = fontBasisSum / Math.max(1, fontBasisWeight);
+  const mainCy = mainCySum / Math.max(1, mainCyWeight);
 
   let text = '';
   for (let i = 0; i < ordered.length; i++) {
@@ -177,6 +182,18 @@ function buildSegment(spans: ViewportSpan[]): LineSegment {
     }
     const prev = ordered[i - 1];
     const gap = cur.left - prev.right;
+    const isScriptSpan = cur.fontHeight <= fontHeight * 0.80 && part.length <= 10 && !/^[,.;:!?)\]]+$/.test(part);
+    if (isScriptSpan && gap <= fontHeight * 0.45) {
+      const curCy = (cur.top + cur.bottom) / 2;
+      if (curCy > mainCy + fontHeight * 0.14) {
+        text += `_{${part}}`;
+        continue;
+      }
+      if (curCy < mainCy - fontHeight * 0.16) {
+        text += `^{${part}}`;
+        continue;
+      }
+    }
     const isScriptPair = cur.fontHeight <= fontHeight * 0.80 || prev.fontHeight <= fontHeight * 0.80;
     const noSpacePunct = /^[,.;:!?)\]]/.test(part);
     const shouldInsertSpace = !noSpacePunct && (isScriptPair ? gap > fontHeight * 0.14 : gap > -fontHeight * 0.05);
@@ -399,7 +416,7 @@ function buildLineSegments(spans: ViewportSpan[], fallbackGutterX: number | null
 function computeMedian(values: number[], fallback: number): number {
   if (!values.length) return fallback;
   const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
+  return sorted[Math.floor((sorted.length - 1) / 2)];
 }
 
 function findVerticalValleys(
@@ -729,11 +746,12 @@ function clusterRegionIntoBlocks(
     const segTrim = seg.text.trim();
     const segHeadingLike = isHeadingLikeLine(seg, regionW, safeW);
     const segIsCaptionStart = CAPTION_RE.test(segTrim);
+    const segIsBulletStart = BULLET_START_RE.test(segTrim);
     const segWidth = Math.max(1, seg.right - seg.left);
     let target: ParagraphCluster | undefined;
 
     for (let i = clusters.length - 1; i >= 0; i--) {
-      if (segIsCaptionStart) break;
+      if (segIsCaptionStart || segIsBulletStart) break;
       const cluster = clusters[i];
       const firstLine = cluster.lines[0];
       const clusterHeadingLike = isHeadingLikeLine(firstLine, regionW, safeW);
@@ -959,21 +977,37 @@ function normalizeHeaderFooterKey(text: string): string {
   return text.toLowerCase().replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
 }
 
+const BULLET_START_RE = /^[•●▪▫◦‣]\s+\S+/;
+
+const PROSE_STOPWORD_RE = /\b(?:the|is|are|was|were|be|been|have|has|had|this|that|these|those|which|with|from|into|during|using|because|although|however|therefore|showed|evaluated|assessed|investigated|results|methods)\b/i;
+
 function isAuthorLikeBlock(trimmed: string): boolean {
-  if (trimmed.length > 1200) return false;
-  if (CAPTION_RE.test(trimmed) || SECTION_HEADING_RE.test(trimmed)) return false;
-  if (AFFILIATION_HINT_RE.test(trimmed)) return true;
-  if (/[*†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(trimmed) && /[A-Z][a-z]+/.test(trimmed)) return true;
+  const plain = trimmed.replace(/[_^]\{([^}]*)\}/g, '$1');
+  if (plain.length > 1200) return false;
+  if (CAPTION_RE.test(plain) || SECTION_HEADING_RE.test(plain)) return false;
+  if (AFFILIATION_HINT_RE.test(plain)) return true;
+  if (/[*†‡§¹²³⁴⁵⁶⁷⁸⁹]/.test(plain) && /[A-Z][a-z]+/.test(plain)) return true;
   // Multi-author lists with numeric superscripts (e.g. "Alice Smith, 1,2 Bob Jones, 3 ... and Carol Lee 1,4")
   // Ignore single-letter middle initials (e.g. "Menno M. Schoonheim") when counting sentence breaks.
-  const periodSentences = (trimmed.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
-  if (periodSentences < 2 && !/[.?!。！？]\s*$/.test(trimmed)) {
-    const capTokens = trimmed.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
-    const commas = (trimmed.match(/,/g) ?? []).length;
-    if (commas >= 2 && capTokens.length >= 4 && (/\d/.test(trimmed) || /\band\s+[A-Z][a-z]+/.test(trimmed))) {
+  const periodSentences = (plain.match(/\b[A-Za-z]{2,}[.?!]\s+[A-Z]/g) ?? []).length;
+  if (periodSentences < 2 && !/[.?!。！？]\s*$/.test(plain)) {
+    const capTokens = plain.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
+    const commas = (plain.match(/,/g) ?? []).length;
+    if (commas >= 2 && capTokens.length >= 4 && (/\d/.test(plain) || /\band\s+[A-Z][a-z]+/.test(plain))) {
       return true;
     }
-    if (commas >= 1 && capTokens.length >= 2 && trimmed.length < 220) return true;
+    if (commas >= 1 && capTokens.length >= 2 && plain.length < 220) return true;
+  }
+  // Comma-separated author lists ending with a period (e.g. "J. Men, A. Smith, J. Wang.")
+  if (periodSentences === 0 && plain.length <= 400 && !PROSE_STOPWORD_RE.test(plain)) {
+    const capTokens = plain.match(/\b[A-Z][a-z]{1,20}\b/g) ?? [];
+    const commas = (plain.match(/,/g) ?? []).length;
+    if (commas >= 1 && capTokens.length >= 2) return true;
+  }
+  // Space-separated arXiv-style author rows (e.g. "Ashish Vaswani* Noam Shazeer* Niki Parmar*")
+  if (periodSentences === 0 && plain.length <= 360 && !PROSE_STOPWORD_RE.test(plain)) {
+    const namePairs = plain.match(/\b[A-Z][a-z]+\s+[A-Z][a-z]+/g) ?? [];
+    if (namePairs.length >= 2) return true;
   }
   return false;
 }
@@ -1297,9 +1331,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         SECTION_HEADING_RE.test(trimmed) ||
         NUMBERED_H3_RE.test(trimmed) ||
         NUMBERED_H2_RE.test(trimmed) ||
-        (NUMBERED_H1_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed)) ||
-        (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
-        (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
+        (NUMBERED_H1_RE.test(trimmed) && !/[.?!。！？]$/.test(trimmed))
       ) {
         role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
         seenFirstSection = true;
@@ -1311,6 +1343,12 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         isAuthorLikeBlock(trimmed)
       ) {
         role = 'author';
+      } else if (
+        (block.fontWeight === 'bold' && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed)) ||
+        (block.fontSize >= docMedianFont * 1.12 && trimmed.length <= 110 && !/[.?!。！？]$/.test(trimmed) && !isNumericTableCell(trimmed))
+      ) {
+        role = classifyHeadingLevel(trimmed, block.fontSize, docMedianFont);
+        seenFirstSection = true;
       } else if (isNumericTableCell(trimmed)) {
         role = 'table_cell';
       } else if (

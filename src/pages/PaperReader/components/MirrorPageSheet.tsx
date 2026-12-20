@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
 import { sampleRectBackground, type SampledColors } from '../../../lib/canvasColorSampler';
+import { AcademicText } from './AcademicText';
 import type {
   BlockRole,
   BlockTranslationEntry,
@@ -17,19 +18,24 @@ import type {
   PageVisualAnchor,
 } from '../types';
 
-export const UNIFORM_ZH_FONT =
+export const ACADEMIC_SERIF_ZH_FONT =
+  '"Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", "SimSun", "Times New Roman", Georgia, serif';
+
+export const ACADEMIC_HEADING_ZH_FONT =
   '"PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
+
+export const UNIFORM_ZH_FONT = ACADEMIC_SERIF_ZH_FONT;
 
 const DEFAULT_SAMPLE: SampledColors = {
   bgColor: '#ffffff',
-  textColor: '#0f172a',
+  textColor: '#141414',
   isDark: false,
 };
 
 const MIN_ADAPTIVE_SCALE = 0.72;
 const MAX_ADAPTIVE_SCALE = 1.0;
 const MIN_LINE_HEIGHT = 1.16;
-const MAX_LINE_HEIGHT = 1.32;
+const MAX_LINE_HEIGHT = 1.38;
 
 const BOLD_ROLES = new Set<BlockRole>([
   'title',
@@ -373,7 +379,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
           maxHeight: `${Math.max(12, Math.ceil(availableHeightPx) + 2)}px`,
           backgroundColor: sampled.bgColor,
           color: sampled.textColor,
-          fontFamily: UNIFORM_ZH_FONT,
+          fontFamily: BOLD_ROLES.has(role) ? ACADEMIC_HEADING_ZH_FONT : ACADEMIC_SERIF_ZH_FONT,
           fontSize: `${appliedFontSize}px`,
           lineHeight: appliedLineHeight,
         }}
@@ -388,7 +394,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
             : 'hover:ring-1 hover:ring-[var(--ts-accent)]/70',
         ].join(' ')}
       >
-        {text}
+        <AcademicText text={text} />
 
         {isManualOverride && (
           <span
@@ -496,6 +502,7 @@ export interface MirrorPageSheetProps {
   onRestoreProtectedBlock?: (block: PageTextBlock) => void;
   onJumpToPdfPage: (pageNumber: number) => void;
   registerPageRef: (page: number, el: HTMLDivElement | null) => void;
+  translatedOnly?: boolean;
 }
 
 export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
@@ -516,6 +523,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
   onRestoreProtectedBlock,
   onJumpToPdfPage,
   registerPageRef,
+  translatedOnly = false,
 }) => {
   const rowRef = useRef<HTMLDivElement>(null);
   const rightSheetRef = useRef<HTMLDivElement>(null);
@@ -684,57 +692,64 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     [visibleBlocks, isBlockProtected, translationsByBlockId],
   );
 
+  const pageHasError = useMemo(
+    () => visibleBlocks.some((b) => translationsByBlockId[b.id]?.status === 'error'),
+    [visibleBlocks, translationsByBlockId],
+  );
+
   return (
     <section
       ref={rowRef}
       data-bilingual-page={pageNumber}
       aria-label={`Bilingual page ${pageNumber}`}
-      className="mx-auto w-full space-y-2"
+      className="group relative mx-auto w-full"
     >
-      {/* Compact per-page header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex items-center gap-2 text-[11px] font-medium text-ts-muted">
-          <span className="font-mono font-semibold text-ts-ink">Page {pageNumber}</span>
-          <span>·</span>
-          <span className="font-mono text-[10px]">{translatableCount} translatable blocks</span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
+      {/* Subtle floating Bohrium-style page pill on hover (stays visible while translating or on error) */}
+      <div
+        className={[
+          'absolute right-2.5 top-2.5 z-20 flex items-center gap-1 rounded-full border border-slate-200/80 bg-white/92 px-1.5 py-1 shadow-sm backdrop-blur-md transition-opacity dark:border-white/10 dark:bg-slate-900/88',
+          isTranslatingPage || pageHasError
+            ? 'opacity-100'
+            : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100',
+        ].join(' ')}
+      >
+        <span className="px-1.5 font-mono text-[10px] font-semibold text-ts-muted">p.{pageNumber}</span>
+        <button
+          type="button"
+          title="Open single PDF page"
+          onClick={() => onJumpToPdfPage(pageNumber)}
+          className="inline-flex h-6 items-center gap-0.5 rounded-full px-2 text-[10px] text-ts-muted transition-colors hover:bg-slate-100 hover:text-ts-ink dark:hover:bg-white/10"
+        >
+          <span>PDF</span>
+          <ArrowUpRight size={10} />
+        </button>
+        {isReferencesOnly ? (
+          <span className="inline-flex h-6 items-center rounded-full px-2 font-mono text-[10px] text-ts-muted">
+            References (skipped)
+          </span>
+        ) : (
           <button
             type="button"
-            onClick={() => onJumpToPdfPage(pageNumber)}
-            className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] text-ts-muted hover:text-ts-ink"
+            disabled={!pageData || translatableCount === 0 || isTranslatingPage}
+            onClick={() => onTranslatePage(pageNumber)}
+            className="inline-flex h-6 items-center gap-1 rounded-full px-2 text-[10px] font-medium text-ts-ink transition-colors hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-white/10"
           >
-            <span>Single PDF</span>
-            <ArrowUpRight size={11} />
+            {isTranslatingPage ? (
+              <Loader2 size={10} className="animate-spin" />
+            ) : (
+              <Languages size={10} className="text-[var(--ts-accent)]" />
+            )}
+            <span>{hasAnyTranslated ? `重译 p.${pageNumber}` : `翻译 p.${pageNumber}`}</span>
           </button>
-          {isReferencesOnly ? (
-            <span className="inline-flex h-7 items-center rounded-full border border-ts-hairline/75 px-2.5 font-mono text-[10px] text-ts-muted">
-              References (skipped)
-            </span>
-          ) : (
-            <button
-              type="button"
-              disabled={!pageData || translatableCount === 0 || isTranslatingPage}
-              onClick={() => onTranslatePage(pageNumber)}
-              className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-ts-ink disabled:opacity-50"
-            >
-              {isTranslatingPage ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : (
-                <Languages size={11} className="text-[var(--ts-accent)]" />
-              )}
-              <span>{hasAnyTranslated ? `Re-translate p.${pageNumber}` : `Translate p.${pageNumber}`}</span>
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
-      {/* Side-by-side 1:1 layout-preserving sheets */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+      {/* Side-by-side 1:1 layout-preserving sheets (or centered translated-only sheet) */}
+      <div className={translatedOnly ? 'mx-auto grid w-full grid-cols-1' : 'grid grid-cols-1 gap-5 xl:grid-cols-2'}>
         {/* Left: Original PDF Sheet */}
+        {!translatedOnly && (
         <div
-          className="relative w-full overflow-hidden rounded-xl border border-ts-hairline/80 bg-white shadow-md"
+          className="relative w-full overflow-hidden rounded-lg border border-black/[0.06] bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)]"
           style={{ aspectRatio: `${pageRatio.width} / ${pageRatio.height}` }}
         >
           <MirrorCanvas
@@ -774,15 +789,13 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
               );
             })}
           </div>
-          <span className="pointer-events-none absolute bottom-2 left-2.5 z-[3] rounded-full bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white">
-            Original · p.{pageNumber}
-          </span>
         </div>
+        )}
 
         {/* Right: 1:1 High-Fidelity Translated Mirror Sheet */}
         <div
           ref={rightSheetRef}
-          className="relative w-full rounded-xl border border-ts-hairline/80 bg-white shadow-md"
+          className="relative w-full rounded-lg border border-black/[0.06] bg-white shadow-[0_2px_12px_rgba(15,23,42,0.06)]"
           style={{ aspectRatio: `${pageRatio.width} / ${pageRatio.height}` }}
         >
           {/* Inner clipped PDF canvas preserves figures, tables, formulas, headers & rounded corners */}
@@ -969,10 +982,6 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
               );
             })}
           </div>
-
-          <span className="pointer-events-none absolute bottom-2 right-2.5 z-[3] rounded-full bg-black/50 px-2 py-0.5 font-mono text-[10px] text-white">
-            Mirror · p.{pageNumber}
-          </span>
         </div>
       </div>
     </section>

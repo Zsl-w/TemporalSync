@@ -438,3 +438,25 @@ test('runResilientTranslationQueue stops cleanly on AbortSignal without calling 
   assert.deepEqual(errors, []);
   assert.deepEqual(done, {});
 });
+
+test('runReaderAi translate prompts instruct preserving author names in original spelling', async () => {
+  const capturedSystems: string[] = [];
+  const fakeFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { messages: { role: string; content: string }[] };
+    capturedSystems.push(body.messages.find((m) => m.role === 'system')?.content ?? '');
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ translations: { b1: 'Vaswani 等人提出了 Transformer。' } }) } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  await runReaderAi(
+    { mode: 'translate', paperTitle: 'Test', items: [{ id: 'b1', text: 'Vaswani et al. introduced the Transformer.' }] },
+    'test-key',
+    'deepseek-chat',
+    fakeFetch,
+  );
+  assert.match(capturedSystems[0] ?? '', /NEVER transliterate person names/i);
+});

@@ -44,9 +44,55 @@ function isValidRect(rect: NormalizedRect): boolean {
   );
 }
 
+function contrastRatio(lumA: number, lumB: number): number {
+  const hi = Math.max(lumA, lumB);
+  const lo = Math.min(lumA, lumB);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
 /**
- * Samples ~20 pixels along the 4 outer edges of a normalized rect on the
- * rendered PDF canvas, computes median RGB, and selects a high-contrast text color.
+ * Picks a crisp foreground ink color given background RGB and sampled interior
+ * pixels. Preserves prominent chromatic ink (e.g. dark-red permission banners,
+ * teal/blue journal headings) when contrast >= 3.6; otherwise uses charcoal or white.
+ */
+export function pickInkColorFromSamples(
+  bgRgb: [number, number, number],
+  fgSamples: Array<[number, number, number]>,
+): string {
+  const bgLum = relativeLuminance(bgRgb[0], bgRgb[1], bgRgb[2]);
+  const isDark = bgLum < 0.2;
+  const fallback = isDark ? '#f8fafc' : '#141414';
+
+  const foreground: Array<[number, number, number]> = [];
+  const chromatic: Array<[number, number, number]> = [];
+
+  for (const px of fgSamples) {
+    const dr = px[0] - bgRgb[0];
+    const dg = px[1] - bgRgb[1];
+    const db = px[2] - bgRgb[2];
+    const dist = Math.hypot(dr, dg, db);
+    if (dist <= 45) continue;
+    foreground.push(px);
+    const spread = Math.max(px[0], px[1], px[2]) - Math.min(px[0], px[1], px[2]);
+    if (spread >= 42) chromatic.push(px);
+  }
+
+  if (foreground.length >= 3 && chromatic.length >= 3 && chromatic.length / foreground.length >= 0.3) {
+    const cr = median(chromatic.map((p) => p[0]));
+    const cg = median(chromatic.map((p) => p[1]));
+    const cb = median(chromatic.map((p) => p[2]));
+    const inkLum = relativeLuminance(cr, cg, cb);
+    if (contrastRatio(bgLum, inkLum) >= 3.6) {
+      return `rgb(${cr},${cg},${cb})`;
+    }
+  }
+
+  return fallback;
+}
+
+/**
+ * Samples ~20 pixels along the 4 outer edges and an interior grid of a normalized rect
+ * on the rendered PDF canvas to fuse background color and preserve chromatic ink.
  */
 export function sampleRectBackground(
   canvas: HTMLCanvasElement | null,
@@ -120,12 +166,37 @@ export function sampleRectBackground(
   const g = median(greens);
   const b = median(blues);
   const lum = relativeLuminance(r, g, b);
-  // WCAG crossover where contrast against #0f172a equals contrast against #f8fafc (~0.192).
+  // WCAG crossover where contrast against #141414 equals contrast against #f8fafc (~0.192).
   const isDark = lum < 0.2;
+
+  const fgSamples: Array<[number, number, number]> = [];
+  const insetX = Math.max(0, (right - left) * 0.02);
+  const insetY = Math.max(0, (bottom - top) * 0.04);
+  const ix0 = clampInt(left + insetX, 0, maxX);
+  const iy0 = clampInt(top + insetY, 0, maxY);
+  const ix1 = clampInt(right - insetX, ix0, maxX);
+  const iy1 = clampInt(bottom - insetY, iy0, maxY);
+  const iw = Math.max(1, ix1 - ix0 + 1);
+  const ih = Math.max(1, iy1 - iy0 + 1);
+  try {
+    const imgData = ctx.getImageData(ix0, iy0, iw, ih).data;
+    const stepX = Math.max(1, Math.floor(iw / 40));
+    const stepY = Math.max(1, Math.floor(ih / 16));
+    for (let y = 0; y < ih; y += stepY) {
+      const rowOffset = y * iw * 4;
+      for (let x = 0; x < iw; x += stepX) {
+        const idx = rowOffset + x * 4;
+        if (imgData[idx + 3] < 16) continue;
+        fgSamples.push([imgData[idx], imgData[idx + 1], imgData[idx + 2]]);
+      }
+    }
+  } catch {
+    // Keep fallback ink if interior read fails.
+  }
 
   return {
     bgColor: `rgb(${r},${g},${b})`,
-    textColor: isDark ? '#f8fafc' : '#0f172a',
+    textColor: pickInkColorFromSamples([r, g, b], fgSamples),
     isDark,
   };
 }

@@ -58,7 +58,6 @@ import { RightAssistantPanel } from './components/RightAssistantPanel';
 import type {
   AnnotationColor,
   AnnotationType,
-  BilingualDisplayMode,
   BilingualParagraph,
   BlockTranslationEntry,
   LeftDrawerTab,
@@ -72,7 +71,6 @@ import type {
   ReaderViewMode,
   RightPanelTab,
   StoredPaper,
-  StructuredDensity,
 } from './types';
 
 const MAX_LOCAL_PDF_BYTES = 50 * 1024 * 1024;
@@ -239,8 +237,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [isTranslatingPage, setIsTranslatingPage] = useState<number | null>(null);
   const [activeTranslatingPages, setActiveTranslatingPages] = useState<Set<number>>(() => new Set());
   const [fullTranslateProgress, setFullTranslateProgress] = useState<{ done: number; total: number } | null>(null);
-  const [displayMode, setDisplayMode] = useState<BilingualDisplayMode>('mirror');
-  const [density, setDensity] = useState<StructuredDensity>('zh-only');
   const [translationsByBlockId, setTranslationsByBlockId] = useState<Record<string, BlockTranslationEntry>>({});
   const cancelFullTranslateRef = useRef(false);
   const translateAbortRef = useRef<AbortController | null>(null);
@@ -1316,10 +1312,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   jumpRequest={jumpRequest}
                   bilingualPages={artifacts?.bilingualPages ?? {}}
                   translationsByBlockId={translationsByBlockId}
-                  displayMode={displayMode}
-                  onDisplayModeChange={setDisplayMode}
-                  density={density}
-                  onDensityChange={setDensity}
                   glossary={artifacts?.glossary}
                   isTranslatingPage={isTranslatingPage}
                   activeTranslatingPages={activeTranslatingPages}

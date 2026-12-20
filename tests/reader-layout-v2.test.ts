@@ -14,6 +14,8 @@ import {
   getTranslatableBlocksForPage,
 } from '../src/lib/pdfLayout';
 import { detectVisualAnchorsFromPrimitives } from '../src/lib/pdfVisuals';
+import { pickInkColorFromSamples } from '../src/lib/canvasColorSampler';
+import { parseAcademicTextSegments } from '../src/pages/PaperReader/components/AcademicText';
 import { computeAvailableWidthByBlock } from '../src/pages/PaperReader/components/MirrorPageSheet';
 import { computeFloatingPopupPosition } from '../src/pages/PaperReader/components/SelectionTranslatePopover';
 
@@ -57,8 +59,8 @@ function mkPage(
   return { pageNumber, width: PAGE_W, height: PAGE_H, spans, primitives };
 }
 
-test('BLOCKS_VERSION is bumped to 13 and font classification detects bold, italic, math, and mono fonts', () => {
-  assert.equal(BLOCKS_VERSION, 13);
+test('BLOCKS_VERSION is bumped to 15 and font classification detects bold, italic, math, and mono fonts', () => {
+  assert.equal(BLOCKS_VERSION, 15);
   assert.equal(classifyFontFlags('CMBX10', 'serif').isBold, true);
   assert.equal(classifyFontFlags('NimbusRomNo9L-Medi', '').isBold, true);
   assert.equal(classifyFontFlags('URWPalladioL-Bold', '').isBold, true);
@@ -716,4 +718,89 @@ test('computeFloatingPopupPosition anchors bottom-right of cursor and clamps cle
   const mobile = computeFloatingPopupPosition(250, 700, 360, 220, 390, 844);
   assert.equal(mobile.left >= 12 && mobile.left + 360 <= 390 - 12, true);
   assert.equal(mobile.top >= 12 && mobile.top + 220 <= 844 - 12, true);
+});
+
+test('bold and arXiv-style space-separated page-1 author lists are protected as author (never heading or body)', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('Attention Is All You Need With Scalable Multi-Head Architectures', 50, 530, 80, 18, { isBold: true }),
+    mkSpan('Ashish Vaswani* Noam Shazeer* Niki Parmar* Jakob Uszkoreit*', 70, 510, 128, 10, { isBold: true }),
+    mkSpan('Abstract', 50, 105, 168, 11, { isBold: true }),
+    mkSpan('The dominant sequence transduction models are based on complex recurrent or convolutional neural networks in an encoder-decoder setup.', 50, 540, 188, 9.5),
+    mkSpan('We propose a new simple network architecture based solely on attention mechanisms dispensing with recurrence entirely.', 50, 540, 202, 9.5),
+  ];
+  const [page] = buildDocumentLayout([mkPage(1, spans)], []);
+  const authors = (page.blocks ?? []).find((b) => b.text.includes('Ashish Vaswani'));
+  assert.ok(authors);
+  assert.equal(authors.role, 'author');
+  assert.equal(authors.translatable, false);
+
+  const boldCommaSpans: RichViewportSpan[] = [
+    mkSpan('Conventional MRI-Based Structural Disconnection in Multiple Sclerosis', 50, 530, 80, 18, { isBold: true }),
+    mkSpan('Mario Tranfa, Maria Petracca, and Giuseppe Pontillo.', 50, 400, 128, 10, { isBold: true }),
+    mkSpan('Abstract', 50, 105, 168, 11, { isBold: true }),
+    mkSpan('Multiple sclerosis involves both focal demyelinating lesions and diffuse network disconnection across cortical and subcortical hubs.', 50, 540, 188, 9.5),
+  ];
+  const [page2] = buildDocumentLayout([mkPage(1, boldCommaSpans)], []);
+  const authors2 = (page2.blocks ?? []).find((b) => b.text.includes('Mario Tranfa'));
+  assert.ok(authors2);
+  assert.equal(authors2.role, 'author');
+  assert.equal(authors2.translatable, false);
+});
+
+test('inline subscript/superscript markup and bullet list separation match Bohrium Academic formatting', () => {
+  const spans: RichViewportSpan[] = [
+    // Line with subscript d_{k} and superscript footnote ^{4}
+    mkSpan('We scale dot products by d', 50, 175, 100, 10),
+    mkSpan('k', 176, 181, 104, 6),
+    mkSpan('to avoid vanishing gradients', 185, 330, 100, 10),
+    mkSpan('4', 331, 335, 96, 6),
+    // Separate bullet list items must NOT merge into one giant blob
+    mkSpan('• In encoder-decoder attention layers, queries come from the previous decoder layer.', 55, 510, 140, 9.5),
+    mkSpan('• The encoder contains self-attention layers over the output of the previous layer.', 55, 510, 156, 9.5),
+  ];
+
+  const [page] = buildDocumentLayout([mkPage(5, spans)], []);
+  const blocks = page.blocks ?? [];
+  const mathLine = blocks.find((b) => b.text.includes('dot products'));
+  assert.ok(mathLine);
+  assert.equal(mathLine.text.includes('d_{k}'), true);
+  assert.equal(mathLine.text.includes('^{4}'), true);
+
+  const bullet1 = blocks.find((b) => b.text.includes('encoder-decoder attention'));
+  const bullet2 = blocks.find((b) => b.text.includes('encoder contains self-attention'));
+  assert.ok(bullet1 && bullet2);
+  assert.notEqual(bullet1.id, bullet2.id, 'bullet items must stay separate blocks');
+});
+
+test('pickInkColorFromSamples preserves dark red ink and defaults regular black text to charcoal', () => {
+  const white: [number, number, number] = [255, 255, 255];
+  const redInk: Array<[number, number, number]> = [
+    [165, 32, 32],
+    [162, 30, 30],
+    [168, 35, 33],
+    [255, 255, 255],
+    [255, 255, 255],
+  ];
+  assert.equal(pickInkColorFromSamples(white, redInk), 'rgb(165,32,32)');
+
+  const blackInk: Array<[number, number, number]> = [
+    [20, 20, 20],
+    [35, 35, 35],
+    [15, 15, 15],
+    [255, 255, 255],
+  ];
+  assert.equal(pickInkColorFromSamples(white, blackInk), '#141414');
+});
+
+test('parseAcademicTextSegments parses d_{k}, W_{i}^{Q}, and standalone ^{4} safely', () => {
+  const segs = parseAcademicTextSegments('缩放因子 d_{k}、矩阵 W_{i}^{Q} 以及脚注^{4}。');
+  assert.deepEqual(segs, [
+    { kind: 'text', value: '缩放因子 ' },
+    { kind: 'math', base: 'd', sub: 'k' },
+    { kind: 'text', value: '、矩阵 ' },
+    { kind: 'math', base: 'W', sub: 'i', sup: 'Q' },
+    { kind: 'text', value: ' 以及脚注' },
+    { kind: 'sup', value: '4' },
+    { kind: 'text', value: '。' },
+  ]);
 });

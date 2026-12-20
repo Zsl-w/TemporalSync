@@ -9,6 +9,7 @@ const TOKEN_CLOSE = '⟧';
 const URL_RE = /https?:\/\/[^\s<>()]+/gi;
 const DOI_RE = /\b10\.\d{4,9}\/[^\s,;()<>[\]]+/g;
 const INLINE_LATEX_RE = /\$([^\s$\n](?:[^$\n]{0,78}[^\s$\n])?)\$/g;
+const SUB_SUP_VAR_RE = /\b[A-Za-zΑ-Ωα-ω](?:_\{[A-Za-z0-9,+\-]{1,10}\}|\^\{[A-Za-z0-9,+\-*†‡]{1,10}\}){1,2}/g;
 const CITATION_RE = /\[\s*\d+(?:\s*[-–—,]\s*\d+)*\s*\]/g;
 const STAT_EXPR_RE =
   /\b(?:p\s*[<>=≤≥]\s*(?:0?\.\d+(?:[eE][-+]?\d+)?|\d+\.\d+[eE][-+]?\d+)|R(?:\^2|²)\s*=\s*\d+(?:\.\d+)?|CI\s*:?\s*-?\d+(?:\.\d+)?\s*(?:[-–—]|\bto\b)\s*-?\d+(?:\.\d+)?)/gi;
@@ -144,10 +145,13 @@ export function protectInlineFragments(text: string): {
     return { core: raw, suffix: '' };
   });
 
-  // 4. Bracket citations
+  // 4. Explicit inline subscript/superscript math variables (e.g. d_{k}, d_{model}, W_{i}^{Q}, p_{FWE})
+  segments = applyMaskRule(segments, SUB_SUP_VAR_RE, 'M', text, counters, tokens);
+
+  // 5. Bracket citations
   segments = applyMaskRule(segments, CITATION_RE, 'C', text, counters, tokens);
 
-  // 5. Inline statistical / math expressions
+  // 6. Inline statistical / math expressions
   segments = applyMaskRule(segments, STAT_EXPR_RE, 'M', text, counters, tokens);
 
   return {

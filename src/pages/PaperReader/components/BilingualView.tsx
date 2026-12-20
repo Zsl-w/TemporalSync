@@ -15,16 +15,13 @@ import {
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
 import { downloadMarkdownFile, exportBilingualMarkdown } from '../../../lib/bilingualExport';
 import type {
-  BilingualDisplayMode,
   BilingualParagraph,
   BlockTranslationEntry,
   PageTextBlock,
   PageTextData,
   PaperGlossary,
-  StructuredDensity,
 } from '../types';
 import { MirrorPageSheet } from './MirrorPageSheet';
-import { StructuredBilingualView } from './StructuredBilingualView';
 
 interface BilingualViewProps {
   pdfDoc: PdfDocumentProxy;
@@ -46,10 +43,6 @@ interface BilingualViewProps {
   onOpenGlossary: () => void;
   onJumpToPdfPage: (pageNumber: number) => void;
   // Wave-3 optional props with safe uncontrolled fallbacks
-  displayMode?: BilingualDisplayMode;
-  onDisplayModeChange?: (mode: BilingualDisplayMode) => void;
-  density?: StructuredDensity;
-  onDensityChange?: (density: StructuredDensity) => void;
   translationsByBlockId?: Record<string, BlockTranslationEntry>;
   onRetryBlock?: (block: PageTextBlock) => void;
   onRetryFailedBlocks?: () => void;
@@ -79,10 +72,6 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   onCancelTranslateAll,
   onOpenGlossary,
   onJumpToPdfPage,
-  displayMode,
-  onDisplayModeChange,
-  density,
-  onDensityChange,
   translationsByBlockId,
   onRetryBlock,
   onRetryFailedBlocks,
@@ -93,31 +82,11 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
 
-  const [internalMode, setInternalMode] = useState<BilingualDisplayMode>('mirror');
-  const [internalDensity, setInternalDensity] = useState<StructuredDensity>('zh-only');
   const [mirrorZoom, setMirrorZoom] = useState<MirrorZoom>('fit');
+  const [translatedOnly, setTranslatedOnly] = useState(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [activeBlock, setActiveBlock] = useState<PageTextBlock | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  const activeMode = displayMode ?? internalMode;
-  const activeDensity = density ?? internalDensity;
-
-  const setMode = useCallback(
-    (mode: BilingualDisplayMode) => {
-      if (onDisplayModeChange) onDisplayModeChange(mode);
-      else setInternalMode(mode);
-    },
-    [onDisplayModeChange],
-  );
-
-  const setDensity = useCallback(
-    (next: StructuredDensity) => {
-      if (onDensityChange) onDensityChange(next);
-      else setInternalDensity(next);
-    },
-    [onDensityChange],
-  );
 
   // Strict blockId-keyed translation map (NEVER falls back to array index).
   const effectiveTranslationsByBlockId = useMemo<Record<string, BlockTranslationEntry>>(() => {
@@ -152,16 +121,12 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
     root.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   }, []);
 
-  const [localJumpRequest, setLocalJumpRequest] = useState<{ page: number; nonce: number } | null>(null);
-  const effectiveJumpRequest = localJumpRequest ?? jumpRequest;
+  useEffect(() => {
+    if (!jumpRequest) return;
+    scrollToMirrorPage(jumpRequest.page);
+  }, [jumpRequest, scrollToMirrorPage]);
 
   useEffect(() => {
-    if (activeMode !== 'mirror' || !effectiveJumpRequest) return;
-    scrollToMirrorPage(effectiveJumpRequest.page);
-  }, [activeMode, effectiveJumpRequest, scrollToMirrorPage]);
-
-  useEffect(() => {
-    if (activeMode !== 'mirror') return;
     const root = scrollRef.current;
     if (!root) return;
     const observer = new IntersectionObserver(
@@ -179,7 +144,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
     );
     for (const el of pageRefs.current.values()) observer.observe(el);
     return () => observer.disconnect();
-  }, [activeMode, pdfDoc.numPages, onVisiblePageChange]);
+  }, [pdfDoc.numPages, onVisiblePageChange]);
 
   const handleCopy = async (key: string, text: string) => {
     try {
@@ -243,95 +208,30 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const handleExportMarkdown = useCallback(() => {
     const title = paperTitle?.trim() || 'Paper Translation';
-    const md = exportBilingualMarkdown(title, pagesText, effectiveTranslationsByBlockId, activeDensity);
-    const suffix = activeDensity === 'en-zh' ? 'en-zh' : 'zh';
-    downloadMarkdownFile(`${title}-${suffix}.md`, md);
-  }, [paperTitle, pagesText, effectiveTranslationsByBlockId, activeDensity]);
+    const md = exportBilingualMarkdown(title, pagesText, effectiveTranslationsByBlockId, 'en-zh');
+    downloadMarkdownFile(`${title}-en-zh.md`, md);
+  }, [paperTitle, pagesText, effectiveTranslationsByBlockId]);
 
-  const zoomWidthStyle: React.CSSProperties = mirrorZoom === 'fit'
-    ? { maxWidth: '1480px' }
-    : { width: mirrorZoom === '100' ? '1180px' : mirrorZoom === '125' ? '1460px' : '1740px' };
+  const zoomWidthStyle: React.CSSProperties = translatedOnly
+    ? (mirrorZoom === 'fit'
+        ? { maxWidth: '820px' }
+        : { width: mirrorZoom === '100' ? '760px' : mirrorZoom === '125' ? '920px' : '1100px' })
+    : (mirrorZoom === 'fit'
+        ? { maxWidth: '1480px' }
+        : { width: mirrorZoom === '100' ? '1180px' : mirrorZoom === '125' ? '1460px' : '1740px' });
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-ts-hairline/65 bg-ts-surface-elevated/35">
       {/* Top sticky control bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ts-hairline/70 bg-ts-surface/75 px-3 py-2 backdrop-blur-md">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          {/* Segmented display mode switch */}
-          <div className="liquid-segment inline-flex items-center gap-0.5" role="tablist" aria-label="Bilingual view mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeMode === 'mirror'}
-              onClick={() => setMode('mirror')}
-              className={[
-                'liquid-pill h-7 px-2.5 text-[11px] font-medium whitespace-nowrap',
-                activeMode === 'mirror' ? 'liquid-pill-active' : '',
-              ].join(' ')}
-            >
-              原位镜像
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeMode === 'structured'}
-              onClick={() => setMode('structured')}
-              className={[
-                'liquid-pill h-7 px-2.5 text-[11px] font-medium whitespace-nowrap',
-                activeMode === 'structured' ? 'liquid-pill-active' : '',
-              ].join(' ')}
-            >
-              结构化双语
-            </button>
-          </div>
-
-          {activeMode === 'structured' && (
-            <>
-              <div className="liquid-segment inline-flex items-center gap-0.5" role="group" aria-label="Structured density">
-                <button
-                  type="button"
-                  onClick={() => setDensity('zh-only')}
-                  className={[
-                    'liquid-pill h-7 px-2.5 text-[11px] font-medium whitespace-nowrap',
-                    activeDensity === 'zh-only' ? 'liquid-pill-active' : '',
-                  ].join(' ')}
-                >
-                  纯译文
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDensity('en-zh')}
-                  className={[
-                    'liquid-pill h-7 px-2.5 text-[11px] font-medium whitespace-nowrap',
-                    activeDensity === 'en-zh' ? 'liquid-pill-active' : '',
-                  ].join(' ')}
-                >
-                  英中对照
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleExportMarkdown}
-                className="liquid-pill inline-flex h-8 items-center gap-1 rounded-full border border-ts-hairline/75 px-2.5 text-[11px] font-medium text-ts-ink whitespace-nowrap"
-              >
-                <Download size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-                <span>导出 Markdown</span>
-              </button>
-            </>
-          )}
-
           <select
             aria-label="Jump to page"
             value={currentPage}
             onChange={(e) => {
               const targetPage = Number(e.target.value);
               onVisiblePageChange(targetPage);
-              if (activeMode === 'mirror') {
-                scrollToMirrorPage(targetPage);
-              } else {
-                setLocalJumpRequest({ page: targetPage, nonce: Date.now() });
-              }
+              scrollToMirrorPage(targetPage);
             }}
             className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
           >
@@ -342,19 +242,40 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             ))}
           </select>
 
-          {activeMode === 'mirror' && (
-            <select
-              aria-label="Mirror zoom"
-              value={mirrorZoom}
-              onChange={(e) => setMirrorZoom(e.target.value as MirrorZoom)}
-              className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
-            >
-              <option value="fit">Fit Width</option>
-              <option value="100">100%</option>
-              <option value="125">125%</option>
-              <option value="150">150%</option>
-            </select>
-          )}
+          <select
+            aria-label="Mirror zoom"
+            value={mirrorZoom}
+            onChange={(e) => setMirrorZoom(e.target.value as MirrorZoom)}
+            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
+          >
+            <option value="fit">Fit Width</option>
+            <option value="100">100%</option>
+            <option value="125">125%</option>
+            <option value="150">150%</option>
+          </select>
+
+          <button
+            type="button"
+            aria-pressed={translatedOnly}
+            onClick={() => setTranslatedOnly((v) => !v)}
+            className={[
+              'liquid-pill inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[11px] font-medium whitespace-nowrap transition-colors',
+              translatedOnly
+                ? 'border-[var(--ts-accent)]/50 bg-[var(--ts-accent)]/12 text-[var(--ts-accent)]'
+                : 'border-ts-hairline/75 text-ts-ink',
+            ].join(' ')}
+          >
+            <span>只看译文</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportMarkdown}
+            className="liquid-pill inline-flex h-8 items-center gap-1 rounded-full border border-ts-hairline/75 px-2.5 text-[11px] font-medium text-ts-ink whitespace-nowrap"
+          >
+            <Download size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
+            <span>导出 Markdown</span>
+          </button>
 
           <button
             type="button"
@@ -456,59 +377,36 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
         </div>
       )}
 
-      {/* Main content area: Mirror OR Structured Bilingual */}
-      {activeMode === 'mirror' ? (
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto p-3 sm:p-4">
-          <div className="mx-auto space-y-6" style={zoomWidthStyle}>
-            {Array.from({ length: pdfDoc.numPages }, (_, idx) => idx + 1).map((pageNum) => (
-              <MirrorPageSheet
-                key={pageNum}
-                pdfDoc={pdfDoc}
-                pageNumber={pageNum}
-                pageData={pagesText.find((p) => p.pageNumber === pageNum)}
-                docMedianBodyFont={docMedianBodyFont}
-                translationsByBlockId={effectiveTranslationsByBlockId}
-                isTranslatingPage={
-                  isTranslatingPage === pageNum || Boolean(activeTranslatingPages?.has(pageNum))
-                }
-                refStart={refStart}
-                hoveredId={hoveredId}
-                activeBlockId={activeBlock?.id ?? null}
-                onHoverBlock={setHoveredId}
-                onSelectBlock={(block) => setActiveBlock((cur) => (cur?.id === block.id ? null : block))}
-                onTranslatePage={onTranslatePage}
-                onRetryBlock={onRetryBlock}
-                onTranslateProtectedBlock={onTranslateProtectedBlock}
-                onRestoreProtectedBlock={onRestoreProtectedBlock}
-                onJumpToPdfPage={onJumpToPdfPage}
-                registerPageRef={registerPageRef}
-              />
-            ))}
-          </div>
+      {/* Continuous 1:1 layout-preserving spatial mirror */}
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto bg-slate-100/75 p-3 sm:p-5 dark:bg-slate-950/35">
+        <div className="mx-auto space-y-5" style={zoomWidthStyle}>
+          {Array.from({ length: pdfDoc.numPages }, (_, idx) => idx + 1).map((pageNum) => (
+            <MirrorPageSheet
+              key={pageNum}
+              pdfDoc={pdfDoc}
+              pageNumber={pageNum}
+              pageData={pagesText.find((p) => p.pageNumber === pageNum)}
+              docMedianBodyFont={docMedianBodyFont}
+              translationsByBlockId={effectiveTranslationsByBlockId}
+              isTranslatingPage={
+                isTranslatingPage === pageNum || Boolean(activeTranslatingPages?.has(pageNum))
+              }
+              refStart={refStart}
+              hoveredId={hoveredId}
+              activeBlockId={activeBlock?.id ?? null}
+              onHoverBlock={setHoveredId}
+              onSelectBlock={(block) => setActiveBlock((cur) => (cur?.id === block.id ? null : block))}
+              onTranslatePage={onTranslatePage}
+              onRetryBlock={onRetryBlock}
+              onTranslateProtectedBlock={onTranslateProtectedBlock}
+              onRestoreProtectedBlock={onRestoreProtectedBlock}
+              onJumpToPdfPage={onJumpToPdfPage}
+              registerPageRef={registerPageRef}
+              translatedOnly={translatedOnly}
+            />
+          ))}
         </div>
-      ) : (
-        <StructuredBilingualView
-          pdfDoc={pdfDoc}
-          pagesText={pagesText}
-          currentPage={currentPage}
-          jumpRequest={effectiveJumpRequest}
-          translationsByBlockId={effectiveTranslationsByBlockId}
-          density={activeDensity}
-          isTranslatingPage={isTranslatingPage}
-          activeTranslatingPages={activeTranslatingPages}
-          refStart={refStart}
-          hoveredId={hoveredId}
-          activeBlockId={activeBlock?.id ?? null}
-          onHoverBlock={setHoveredId}
-          onSelectBlock={(block) => setActiveBlock((cur) => (cur?.id === block.id ? null : block))}
-          onVisiblePageChange={onVisiblePageChange}
-          onTranslatePage={onTranslatePage}
-          onRetryBlock={onRetryBlock}
-          onTranslateProtectedBlock={onTranslateProtectedBlock}
-          onRestoreProtectedBlock={onRestoreProtectedBlock}
-          onJumpToPdfPage={onJumpToPdfPage}
-        />
-      )}
+      </div>
 
       {/* Bottom 1-to-1 paragraph inspector when a block is clicked */}
       {activeBlock && (
