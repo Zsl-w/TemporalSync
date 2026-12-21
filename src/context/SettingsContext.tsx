@@ -41,7 +41,7 @@ const SettingsContext = createContext<SettingsContextType | undefined>(undefined
 export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, updateTheme] = useState<Theme>(() => {
     const stored = readStorage('ts-theme');
-    return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'dark';
+    return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'light';
   });
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const resolvedTheme: ResolvedTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
@@ -105,7 +105,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const setAccentColor = useCallback((color: string) => updateAccentColor(sanitizeAccentColor(color)), []);
   const setFontSize = useCallback((size: number) => updateFontSize(clampFontSize(size)), []);
   const resetSettings = useCallback(() => {
-    setTheme('dark');
+    setTheme('light');
     updateAccentColor('#6FA4FF');
     updateFontSize(100);
   }, [setTheme]);

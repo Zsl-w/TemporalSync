@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" id="theme-color-meta" content="#0B0D12" />
+    <meta name="theme-color" id="theme-color-meta" content="#F7F8FA" />
     <link rel="icon" type="image/png" href="/logo-mark.png" />
     <link rel="preload" as="image" href="/assets/avatar.webp" type="image/webp" fetchpriority="high" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -24,10 +24,10 @@
     <title>TemporalSync — Junli Wang</title>
     <style>
       html {
-        background-color: #0B0D12;
-      }
-      html.light {
         background-color: #F7F8FA;
+      }
+      html.dark {
+        background-color: #0B0D12;
       }
       body {
         background-color: transparent;
@@ -35,7 +35,7 @@
     </style>
     <script>
       (function() {
-        let theme = 'dark';
+        let theme = 'light';
         try {
           const stored = localStorage.getItem('ts-theme');
           if (stored === 'light' || stored === 'dark' || stored === 'system') theme = stored;
