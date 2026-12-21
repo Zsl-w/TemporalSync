@@ -15,7 +15,12 @@ export async function openPdfFromBuffer(data: ArrayBuffer): Promise<PdfDocumentP
     data: new Uint8Array(data),
     useSystemFonts: true,
   });
-  return task.promise;
+  try {
+    return await task.promise;
+  } catch (error) {
+    void task.destroy().catch(() => {});
+    throw error;
+  }
 }
 
 interface RawOutlineItem {

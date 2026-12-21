@@ -11,6 +11,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { hashSourceText } from '../../../../shared/text-protection';
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
 import { downloadMarkdownFile, exportBilingualMarkdown } from '../../../lib/bilingualExport';
 import type {
@@ -57,6 +58,7 @@ interface BilingualViewProps {
   onRetryBlock?: (block: PageTextBlock) => void;
   onRetryFailedBlocks?: () => void;
   paperTitle?: string;
+  isScannedPdf?: boolean;
 }
 
 type MirrorZoom = 'fit' | '100' | '125' | '150';
@@ -84,6 +86,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   onRetryBlock,
   onRetryFailedBlocks,
   paperTitle,
+  isScannedPdf = false,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
@@ -103,7 +106,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
         if (!item.blockId) continue;
         derived[item.blockId] = {
           blockId: item.blockId,
-          sourceHash: '',
+          sourceHash: hashSourceText(item.source),
           source: item.source,
           translation: item.translation,
           status: item.translation.trim() ? 'done' : 'idle',
@@ -174,16 +177,20 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
 
   const translatedPageNumbers = useMemo(() => {
     const set = new Set<number>();
-    for (const [pageKey, list] of Object.entries(bilingualPages)) {
-      if (list && list.length > 0) set.add(Number(pageKey));
-    }
     for (const page of pagesText) {
-      if ((page.blocks ?? []).some((b) => Boolean(effectiveTranslationsByBlockId[b.id]?.translation?.trim()))) {
-        set.add(page.pageNumber);
-      }
+      const hasValidBlock = (page.blocks ?? []).some((b) => {
+        const entry = effectiveTranslationsByBlockId[b.id];
+        return Boolean(
+          entry
+          && entry.status === 'done'
+          && entry.translation.trim()
+          && entry.sourceHash === hashSourceText(b.text),
+        );
+      });
+      if (hasValidBlock) set.add(page.pageNumber);
     }
     return set;
-  }, [bilingualPages, pagesText, effectiveTranslationsByBlockId]);
+  }, [pagesText, effectiveTranslationsByBlockId]);
 
   const failedCount = useMemo(() => {
     let count = 0;
@@ -212,13 +219,17 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   const termCount = glossary?.terms.length ?? 0;
 
   const activeEntry = activeBlock ? effectiveTranslationsByBlockId[activeBlock.id] : undefined;
-  const activeBlockTranslation = activeEntry?.translation?.trim() || undefined;
+  const activeBlockTranslation =
+    activeBlock && activeEntry?.translation?.trim() && activeEntry.sourceHash === hashSourceText(activeBlock.text)
+      ? activeEntry.translation.trim()
+      : undefined;
 
   const handleExportMarkdown = useCallback(() => {
     const title = paperTitle?.trim() || 'Paper Translation';
-    const md = exportBilingualMarkdown(title, pagesText, effectiveTranslationsByBlockId, 'en-zh');
-    downloadMarkdownFile(`${title}-en-zh.md`, md);
-  }, [paperTitle, pagesText, effectiveTranslationsByBlockId]);
+    const density = translatedOnly ? 'zh-only' : 'en-zh';
+    const md = exportBilingualMarkdown(title, pagesText, effectiveTranslationsByBlockId, density);
+    downloadMarkdownFile(`${title}-${density}.md`, md);
+  }, [paperTitle, pagesText, effectiveTranslationsByBlockId, translatedOnly]);
 
   const zoomWidthStyle: React.CSSProperties = translatedOnly
     ? (mirrorZoom === 'fit'
@@ -321,7 +332,11 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             </button>
           )}
 
-          {currentIsReferencesOnly ? (
+          {isScannedPdf ? (
+            <span className="inline-flex min-h-8 items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-3 font-mono text-[11px] text-amber-800 dark:text-amber-300">
+              扫描版 PDF（无文本层）
+            </span>
+          ) : currentIsReferencesOnly ? (
             <span className="inline-flex min-h-8 items-center rounded-full border border-ts-hairline/75 px-3 font-mono text-[11px] text-ts-muted">
               参考文献（已跳过）
             </span>
@@ -329,6 +344,16 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             <span className="inline-flex min-h-8 items-center rounded-full border border-ts-hairline/75 px-3 font-mono text-[11px] text-ts-muted">
               本页无需翻译
             </span>
+          ) : isTranslatingPage !== null && !fullTranslateProgress ? (
+            <button
+              type="button"
+              onClick={onCancelTranslateAll}
+              className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold whitespace-nowrap"
+            >
+              <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+              <span>Stop p.{isTranslatingPage}</span>
+              <Square size={10} className="fill-current" aria-hidden="true" />
+            </button>
           ) : (
             <button
               type="button"
@@ -336,11 +361,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               onClick={() => onTranslatePage(currentPage)}
               className="liquid-pill inline-flex min-h-8 items-center gap-1.5 rounded-full border border-ts-hairline/75 px-3 text-xs font-medium text-ts-ink whitespace-nowrap disabled:opacity-60"
             >
-              {isTranslatingPage === currentPage && !fullTranslateProgress ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <Languages size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-              )}
+              <Languages size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
               <span>{translatedPageNumbers.has(currentPage) ? `Re-translate p.${currentPage}` : `Translate p.${currentPage}`}</span>
             </button>
           )}
@@ -358,7 +379,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
           ) : (
             <button
               type="button"
-              disabled={isTranslatingPage !== null}
+              disabled={isTranslatingPage !== null || isScannedPdf}
               onClick={onTranslateAll}
               className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold whitespace-nowrap disabled:opacity-60"
             >
@@ -380,6 +401,12 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             className="h-full bg-[var(--ts-accent)] transition-all duration-300"
             style={{ width: `${Math.round((fullTranslateProgress.done / Math.max(1, fullTranslateProgress.total)) * 100)}%` }}
           />
+        </div>
+      )}
+
+      {isScannedPdf && (
+        <div role="status" className="mx-3.5 mt-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-ts-ink">
+          未检测到可提取的文本层（可能是扫描版或纯图片 PDF）。翻译与 AI 文本功能已禁用，请先进行 OCR 处理后再导入。
         </div>
       )}
 

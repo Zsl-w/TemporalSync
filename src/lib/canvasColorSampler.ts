@@ -90,37 +90,37 @@ export function pickInkColorFromSamples(
   return fallback;
 }
 
-/**
- * Samples ~20 pixels along the 4 outer edges and an interior grid of a normalized rect
- * on the rendered PDF canvas to fuse background color and preserve chromatic ink.
- */
-export function sampleRectBackground(
-  canvas: HTMLCanvasElement | null,
+function readPixelFromBuffer(
+  data: Uint8ClampedArray,
+  bufW: number,
+  bufH: number,
+  x: number,
+  y: number,
+): [number, number, number, number] | null {
+  if (x < 0 || y < 0 || x >= bufW || y >= bufH) return null;
+  const idx = (y * bufW + x) * 4;
+  return [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+}
+
+function sampleRectFromBuffer(
+  data: Uint8ClampedArray,
+  bufW: number,
+  bufH: number,
+  offsetX: number,
+  offsetY: number,
+  canvasW: number,
+  canvasH: number,
   rect: NormalizedRect,
 ): SampledColors {
-  if (!canvas || canvas.width <= 0 || canvas.height <= 0 || !isValidRect(rect)) {
-    return DEFAULT_SAMPLED_COLORS;
-  }
-
-  let ctx: CanvasRenderingContext2D | null = null;
-  try {
-    ctx = canvas.getContext('2d', { willReadFrequently: true });
-  } catch {
-    return DEFAULT_SAMPLED_COLORS;
-  }
-  if (!ctx) return DEFAULT_SAMPLED_COLORS;
-
-  const w = canvas.width;
-  const h = canvas.height;
-  const maxX = w - 1;
-  const maxY = h - 1;
+  const maxX = canvasW - 1;
+  const maxY = canvasH - 1;
 
   // Use a slight outset so samples hit surrounding background rather than glyphs inside the rect.
-  const outset = Math.max(2, Math.round(Math.min(w, h) * 0.0025));
-  const left = rect.x * w;
-  const right = (rect.x + rect.w) * w;
-  const top = rect.y * h;
-  const bottom = (rect.y + rect.h) * h;
+  const outset = Math.max(2, Math.round(Math.min(canvasW, canvasH) * 0.0025));
+  const left = rect.x * canvasW;
+  const right = (rect.x + rect.w) * canvasW;
+  const top = rect.y * canvasH;
+  const bottom = (rect.y + rect.h) * canvasH;
 
   const sampleTopY = clampInt(top - outset, 0, maxY);
   const sampleBottomY = clampInt(bottom + outset, 0, maxY);
@@ -144,18 +144,12 @@ export function sampleRectBackground(
   const greens: number[] = [];
   const blues: number[] = [];
 
-  try {
-    for (const [x, y] of coords) {
-      const pixel = ctx.getImageData(x, y, 1, 1).data;
-      // Skip fully transparent pixels (unpainted canvas edge).
-      if (pixel[3] < 16) continue;
-      reds.push(pixel[0]);
-      greens.push(pixel[1]);
-      blues.push(pixel[2]);
-    }
-  } catch {
-    // Tainted canvas or security restriction — fall back safely.
-    return DEFAULT_SAMPLED_COLORS;
+  for (const [x, y] of coords) {
+    const pixel = readPixelFromBuffer(data, bufW, bufH, x - offsetX, y - offsetY);
+    if (!pixel || pixel[3] < 16) continue;
+    reds.push(pixel[0]);
+    greens.push(pixel[1]);
+    blues.push(pixel[2]);
   }
 
   if (reds.length === 0) {
@@ -178,20 +172,14 @@ export function sampleRectBackground(
   const iy1 = clampInt(bottom - insetY, iy0, maxY);
   const iw = Math.max(1, ix1 - ix0 + 1);
   const ih = Math.max(1, iy1 - iy0 + 1);
-  try {
-    const imgData = ctx.getImageData(ix0, iy0, iw, ih).data;
-    const stepX = Math.max(1, Math.floor(iw / 40));
-    const stepY = Math.max(1, Math.floor(ih / 16));
-    for (let y = 0; y < ih; y += stepY) {
-      const rowOffset = y * iw * 4;
-      for (let x = 0; x < iw; x += stepX) {
-        const idx = rowOffset + x * 4;
-        if (imgData[idx + 3] < 16) continue;
-        fgSamples.push([imgData[idx], imgData[idx + 1], imgData[idx + 2]]);
-      }
+  const stepX = Math.max(1, Math.floor(iw / 40));
+  const stepY = Math.max(1, Math.floor(ih / 16));
+  for (let y = iy0; y <= iy1; y += stepY) {
+    for (let x = ix0; x <= ix1; x += stepX) {
+      const pixel = readPixelFromBuffer(data, bufW, bufH, x - offsetX, y - offsetY);
+      if (!pixel || pixel[3] < 16) continue;
+      fgSamples.push([pixel[0], pixel[1], pixel[2]]);
     }
-  } catch {
-    // Keep fallback ink if interior read fails.
   }
 
   return {
@@ -199,6 +187,86 @@ export function sampleRectBackground(
     textColor: pickInkColorFromSamples([r, g, b], fgSamples),
     isDark,
   };
+}
+
+/**
+ * Samples all block rects on a rendered PDF page canvas using a SINGLE
+ * ctx.getImageData(0, 0, w, h) readback to avoid repeated GPU stalls.
+ */
+export function samplePageBlockColors(
+  canvas: HTMLCanvasElement | null,
+  items: ReadonlyArray<{ id: string; rect: NormalizedRect }>,
+): Record<string, SampledColors> {
+  const result: Record<string, SampledColors> = {};
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0 || items.length === 0) {
+    return result;
+  }
+
+  let ctx: CanvasRenderingContext2D | null = null;
+  try {
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+  } catch {
+    return result;
+  }
+  if (!ctx) return result;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(0, 0, w, h).data;
+  } catch {
+    return result;
+  }
+
+  for (const item of items) {
+    if (!isValidRect(item.rect)) {
+      result[item.id] = DEFAULT_SAMPLED_COLORS;
+      continue;
+    }
+    result[item.id] = sampleRectFromBuffer(data, w, h, 0, 0, w, h, item.rect);
+  }
+  return result;
+}
+
+/**
+ * Samples ~20 pixels along the 4 outer edges and an interior grid of a normalized rect
+ * on the rendered PDF canvas using one bounding-box getImageData call.
+ */
+export function sampleRectBackground(
+  canvas: HTMLCanvasElement | null,
+  rect: NormalizedRect,
+): SampledColors {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0 || !isValidRect(rect)) {
+    return DEFAULT_SAMPLED_COLORS;
+  }
+
+  let ctx: CanvasRenderingContext2D | null = null;
+  try {
+    ctx = canvas.getContext('2d', { willReadFrequently: true });
+  } catch {
+    return DEFAULT_SAMPLED_COLORS;
+  }
+  if (!ctx) return DEFAULT_SAMPLED_COLORS;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  const maxX = w - 1;
+  const maxY = h - 1;
+  const outset = Math.max(2, Math.round(Math.min(w, h) * 0.0025));
+  const rx0 = clampInt(rect.x * w - outset, 0, maxX);
+  const ry0 = clampInt(rect.y * h - outset, 0, maxY);
+  const rx1 = clampInt((rect.x + rect.w) * w + outset, rx0, maxX);
+  const ry1 = clampInt((rect.y + rect.h) * h + outset, ry0, maxY);
+  const rw = Math.max(1, rx1 - rx0 + 1);
+  const rh = Math.max(1, ry1 - ry0 + 1);
+
+  try {
+    const imgData = ctx.getImageData(rx0, ry0, rw, rh).data;
+    return sampleRectFromBuffer(imgData, rw, rh, rx0, ry0, w, h, rect);
+  } catch {
+    return DEFAULT_SAMPLED_COLORS;
+  }
 }
 
 /**

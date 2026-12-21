@@ -87,22 +87,32 @@ const PdfPageView: React.FC<{
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || shouldRender) return;
+    if (!el) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setShouldRender(true);
-          observer.disconnect();
-        }
+        const entry = entries[0];
+        if (!entry) return;
+        setShouldRender(entry.isIntersecting);
       },
-      { rootMargin: '500px 0px' },
+      { rootMargin: '600px 0px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [shouldRender]);
+  }, []);
 
   useEffect(() => {
-    if (!shouldRender) return;
+    if (!shouldRender) {
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+        canvasRef.current.style.width = '';
+        canvasRef.current.style.height = '';
+      }
+      if (textLayerRef.current) {
+        textLayerRef.current.innerHTML = '';
+      }
+      return;
+    }
     let cancelled = false;
     let renderTask: ReturnType<Awaited<ReturnType<PdfDocumentProxy['getPage']>>['render']> | null = null;
     let textLayerInstance: pdfjsLib.TextLayer | null = null;
@@ -296,7 +306,19 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     }
   }, [onTranslateSelection, onTranslateSelectionInline]);
 
-  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+  // Dismiss floating selection toolbar on container scroll or window resize.
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    const dismissMenu = () => setSelectionMenu(null);
+    scrollEl?.addEventListener('scroll', dismissMenu, { passive: true });
+    window.addEventListener('resize', dismissMenu);
+    return () => {
+      scrollEl?.removeEventListener('scroll', dismissMenu);
+      window.removeEventListener('resize', dismissMenu);
+    };
+  }, []);
+
+  const captureSelectionAt = (clientX: number, clientY: number) => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) {
       setSelectionMenu(null);
@@ -316,20 +338,28 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
     const page = Number(pageEl.getAttribute('data-page-number')) || 1;
     const pageBox = pageEl.getBoundingClientRect();
+    if (pageBox.width <= 0 || pageBox.height <= 0) return;
     const clientRects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
     if (!clientRects.length) return;
 
-    const rects: NormalizedRect[] = clientRects.slice(0, 60).map((r) => ({
-      x: Math.max(0, (r.left - pageBox.left) / pageBox.width),
-      y: Math.max(0, (r.top - pageBox.top) / pageBox.height),
-      w: Math.min(1, r.width / pageBox.width),
-      h: Math.min(1, r.height / pageBox.height),
-    }));
+    // Clamp every selection rect to owning page bounds [0, 1].
+    const rects: NormalizedRect[] = [];
+    for (const r of clientRects) {
+      if (rects.length >= 60) break;
+      const x1 = Math.min(1, Math.max(0, (r.left - pageBox.left) / pageBox.width));
+      const y1 = Math.min(1, Math.max(0, (r.top - pageBox.top) / pageBox.height));
+      const x2 = Math.min(1, Math.max(x1, (r.right - pageBox.left) / pageBox.width));
+      const y2 = Math.min(1, Math.max(y1, (r.bottom - pageBox.top) / pageBox.height));
+      if (x2 - x1 > 0.0005 && y2 - y1 > 0.0005) {
+        rects.push({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+      }
+    }
+    if (!rects.length) return;
 
     const lastRect = clientRects[clientRects.length - 1];
     const anchor = {
-      x: e.clientX > 0 ? e.clientX : lastRect.right,
-      y: e.clientY > 0 ? e.clientY : lastRect.bottom,
+      x: clientX > 0 ? clientX : lastRect.right,
+      y: clientY > 0 ? clientY : lastRect.bottom,
     };
     const { left, top } = computeFloatingPopupPosition(
       anchor.x,
@@ -342,6 +372,29 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
     );
     setSelectionMenu({ page, text, rects, anchor, left, top });
     setCopied(false);
+  };
+
+  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    captureSelectionAt(e.clientX, e.clientY);
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const touch = e.changedTouches[0];
+    // Give mobile browsers a tick to finalize the native selection range.
+    window.setTimeout(() => {
+      captureSelectionAt(touch?.clientX ?? 0, touch?.clientY ?? 0);
+    }, 60);
+  };
+
+  const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (el && e.target === el) {
+      const box = el.getBoundingClientRect();
+      const onVerticalScrollbar = e.clientX >= box.left + el.clientWidth;
+      const onHorizontalScrollbar = e.clientY >= box.top + el.clientHeight;
+      if (onVerticalScrollbar || onHorizontalScrollbar) return;
+    }
+    setFloatingTranslate(null);
   };
 
   const clearSelection = () => {
@@ -363,8 +416,9 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
   return (
     <div
       ref={scrollRef}
-      onMouseDown={() => setFloatingTranslate(null)}
+      onMouseDown={handleViewportMouseDown}
       onMouseUp={handleMouseUp}
+      onTouchEnd={handleTouchEnd}
       className="relative min-h-0 flex-1 overflow-auto rounded-2xl border border-ts-hairline/65 bg-ts-surface-elevated/35 p-3 sm:p-5"
     >
       <div className="space-y-4 pb-12">

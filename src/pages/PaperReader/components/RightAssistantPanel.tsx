@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -61,6 +61,7 @@ interface RightAssistantPanelProps {
   onDeleteAnnotation: (id: string) => void;
   onJumpToPage: (page: number) => void;
   panelError: string | null;
+  isScannedPdf?: boolean;
 }
 
 const QUICK_PROMPTS = [
@@ -111,11 +112,49 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
   onDeleteAnnotation,
   onJumpToPage,
   panelError,
+  isScannedPdf = false,
 }) => {
   const [aiSubTab, setAiSubTab] = useState<'chat' | 'guide'>('chat');
   const [chatInput, setChatInput] = useState('');
   const [colorFilter, setColorFilter] = useState<'all' | AnnotationColor>('all');
   const [copiedTranslate, setCopiedTranslate] = useState(false);
+  const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
+  const noteTimersRef = useRef<Map<string, number>>(new Map());
+  const pendingNotesRef = useRef<Map<string, string>>(new Map());
+  const resizeRafRef = useRef<number | null>(null);
+  const pendingWidthRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const onUpdateNoteRef = useRef(onUpdateAnnotationNote);
+  onUpdateNoteRef.current = onUpdateAnnotationNote;
+
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+    if (resizeRafRef.current !== null) {
+      window.cancelAnimationFrame(resizeRafRef.current);
+      resizeRafRef.current = null;
+    }
+    for (const [id, timer] of noteTimersRef.current.entries()) {
+      window.clearTimeout(timer);
+      const val = pendingNotesRef.current.get(id);
+      if (val !== undefined) onUpdateNoteRef.current(id, val);
+    }
+    noteTimersRef.current.clear();
+    pendingNotesRef.current.clear();
+  }, []);
+
+  const scheduleNoteSave = (id: string, note: string) => {
+    setDraftNotes((prev) => ({ ...prev, [id]: note }));
+    pendingNotesRef.current.set(id, note);
+    const prevTimer = noteTimersRef.current.get(id);
+    if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+    const timer = window.setTimeout(() => {
+      noteTimersRef.current.delete(id);
+      const latest = pendingNotesRef.current.get(id);
+      pendingNotesRef.current.delete(id);
+      if (latest !== undefined) onUpdateNoteRef.current(id, latest);
+    }, 300);
+    noteTimersRef.current.set(id, timer);
+  };
 
   const filteredAnnotations = useMemo(() => (
     colorFilter === 'all' ? annotations : annotations.filter((a) => a.color === colorFilter)
@@ -123,18 +162,36 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
 
   const handleResizeStart = (event: React.MouseEvent) => {
     event.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = event.clientX;
     const startWidth = width;
     const onMove = (moveEvent: MouseEvent) => {
-      const next = Math.min(540, Math.max(300, startWidth + (startX - moveEvent.clientX)));
-      onWidthChange(next);
+      pendingWidthRef.current = Math.min(540, Math.max(300, startWidth + (startX - moveEvent.clientX)));
+      if (resizeRafRef.current !== null) return;
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        resizeRafRef.current = null;
+        if (pendingWidthRef.current !== null) {
+          onWidthChange(pendingWidthRef.current);
+          pendingWidthRef.current = null;
+        }
+      });
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+      if (pendingWidthRef.current !== null) {
+        onWidthChange(pendingWidthRef.current);
+        pendingWidthRef.current = null;
+      }
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const handleChatSubmit = (e: React.FormEvent) => {
@@ -158,7 +215,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
     link.href = url;
     link.download = 'paper-notes.md';
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const railButtons: { key: RightPanelTab; label: string; icon: React.ReactNode }[] = [
@@ -297,7 +354,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                   </p>
                   <button
                     type="button"
-                    disabled={isGeneratingGuide}
+                    disabled={isGeneratingGuide || isScannedPdf}
                     onClick={onGenerateGuide}
                     className="liquid-btn-primary mt-4 inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
                   >
@@ -323,7 +380,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                         <button
                           key={prompt}
                           type="button"
-                          disabled={isChatPending}
+                          disabled={isChatPending || isScannedPdf}
                           onClick={() => onSendChat(prompt)}
                           className="w-full rounded-xl border border-ts-hairline/70 bg-ts-surface-elevated/35 px-3 py-2 text-left text-xs text-ts-body transition hover:border-[var(--ts-accent)] hover:text-ts-ink disabled:opacity-50"
                         >
@@ -402,7 +459,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={!translateSource.trim() || isTranslatingText}
+                      disabled={!translateSource.trim() || isTranslatingText || isScannedPdf}
                       onClick={() => onRunTranslate()}
                       className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold disabled:opacity-60"
                     >
@@ -466,7 +523,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
               <MindMapTree
                 root={mindMap}
                 isLoading={isGeneratingMindMap}
-                onGenerate={onGenerateMindMap}
+                onGenerate={isScannedPdf ? () => {} : onGenerateMindMap}
                 onJumpToPage={onJumpToPage}
               />
             )}
@@ -539,8 +596,8 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                         rows={2}
                         aria-label={`Note for page ${ann.page}`}
                         placeholder="Add your note…"
-                        value={ann.note}
-                        onChange={(e) => onUpdateAnnotationNote(ann.id, e.target.value)}
+                        value={draftNotes[ann.id] ?? ann.note}
+                        onChange={(e) => scheduleNoteSave(ann.id, e.target.value)}
                         className="mt-2 w-full resize-y rounded-xl border border-ts-hairline/60 bg-ts-surface-elevated/50 p-2 text-xs text-ts-ink placeholder:text-ts-muted focus:border-[var(--ts-accent)] focus:outline-none"
                       />
                     </div>
@@ -573,7 +630,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                 />
                 <button
                   type="submit"
-                  disabled={!chatInput.trim() || isChatPending}
+                  disabled={!chatInput.trim() || isChatPending || isScannedPdf}
                   aria-label="Send question"
                   className="liquid-btn-primary grid size-8 shrink-0 place-items-center rounded-xl disabled:opacity-50"
                 >

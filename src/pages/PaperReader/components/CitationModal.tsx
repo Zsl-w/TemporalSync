@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Download, Quote, X } from 'lucide-react';
 import { formatCitation, type CitationStyle } from '../../../../shared/reader-validation';
 import type { StoredPaper } from '../types';
@@ -15,17 +15,48 @@ const STYLES: { key: CitationStyle; label: string }[] = [
   { key: 'gbt7714', label: 'GB/T 7714' },
 ];
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) => {
   const [style, setStyle] = useState<CitationStyle>('bibtex');
   const [copied, setCopied] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!paper) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey) {
+          if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialogRef.current.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prevFocusRef.current?.focus();
+    };
   }, [paper, onClose]);
 
   if (!paper) return null;
@@ -49,7 +80,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
     link.href = url;
     link.download = `${paper.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'citation'}.bib`;
     link.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -61,6 +92,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         className="liquid-card w-full max-w-xl rounded-3xl p-5 sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
@@ -73,6 +105,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
             <p className="mt-1 line-clamp-1 text-xs text-ts-muted">{paper.title}</p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Close citation dialog"

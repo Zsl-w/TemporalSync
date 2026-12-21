@@ -59,6 +59,15 @@ function createRequestSignal(
   };
 }
 
+export class ReaderApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ReaderApiError';
+    this.status = status;
+  }
+}
+
 async function readJsonError(response: Response, fallback: string): Promise<never> {
   let message = fallback;
   try {
@@ -71,7 +80,7 @@ async function readJsonError(response: Response, fallback: string): Promise<neve
     setReaderUnlockHint(false);
     throw new ReaderUnauthorizedError(message);
   }
-  throw new Error(message);
+  throw new ReaderApiError(response.status, message);
 }
 
 export async function resolvePaper(query: string): Promise<ResolvedPaperMetadata> {
@@ -125,13 +134,21 @@ async function callReaderAi<T>(
   }
 }
 
-export async function requestPaperGuide(paperTitle: string, excerpt: string): Promise<ReaderGuide> {
-  const res = await callReaderAi<{ guide: ReaderGuide }>({ mode: 'guide', paperTitle, excerpt });
+export async function requestPaperGuide(
+  paperTitle: string,
+  excerpt: string,
+  signal?: AbortSignal,
+): Promise<ReaderGuide> {
+  const res = await callReaderAi<{ guide: ReaderGuide }>({ mode: 'guide', paperTitle, excerpt }, signal);
   return res.guide;
 }
 
-export async function requestPaperMindMap(paperTitle: string, excerpt: string): Promise<MindMapNode> {
-  const res = await callReaderAi<{ mindMap: MindMapNode }>({ mode: 'mindmap', paperTitle, excerpt });
+export async function requestPaperMindMap(
+  paperTitle: string,
+  excerpt: string,
+  signal?: AbortSignal,
+): Promise<MindMapNode> {
+  const res = await callReaderAi<{ mindMap: MindMapNode }>({ mode: 'mindmap', paperTitle, excerpt }, signal);
   return res.mindMap;
 }
 
@@ -143,8 +160,12 @@ export async function requestParagraphTranslations(
   return res.translations;
 }
 
-export async function requestPaperGlossary(paperTitle: string, excerpt: string): Promise<PaperGlossary> {
-  const res = await callReaderAi<{ glossary: PaperGlossary }>({ mode: 'glossary', paperTitle, excerpt });
+export async function requestPaperGlossary(
+  paperTitle: string,
+  excerpt: string,
+  signal?: AbortSignal,
+): Promise<PaperGlossary> {
+  const res = await callReaderAi<{ glossary: PaperGlossary }>({ mode: 'glossary', paperTitle, excerpt }, signal);
   return res.glossary;
 }
 
@@ -198,12 +219,19 @@ export async function requestKeyedParagraphTranslations(
   return res.translationsById;
 }
 
-export async function requestSingleTranslation(paperTitle: string, text: string): Promise<string> {
-  const res = await callReaderAi<{ translations: string[] }>({
-    mode: 'translate',
-    paperTitle,
-    paragraphs: [text],
-  });
+export async function requestSingleTranslation(
+  paperTitle: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await callReaderAi<{ translations: string[] }>(
+    {
+      mode: 'translate',
+      paperTitle,
+      paragraphs: [text],
+    },
+    signal,
+  );
   return res.translations[0] ?? '';
 }
 
@@ -211,8 +239,12 @@ export async function requestSelectionExplain(
   paperTitle: string,
   selection: string,
   excerpt: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const res = await callReaderAi<{ answer: string }>({ mode: 'explain', paperTitle, selection, excerpt });
+  const res = await callReaderAi<{ answer: string }>(
+    { mode: 'explain', paperTitle, selection, excerpt },
+    signal,
+  );
   return res.answer;
 }
 
@@ -222,15 +254,19 @@ export async function requestPaperChat(
   excerpt: string,
   selection?: string,
   history?: ReaderChatTurn[],
+  signal?: AbortSignal,
 ): Promise<string> {
-  const res = await callReaderAi<{ answer: string }>({
-    mode: 'chat',
-    paperTitle,
-    question,
-    excerpt,
-    selection,
-    history,
-  });
+  const res = await callReaderAi<{ answer: string }>(
+    {
+      mode: 'chat',
+      paperTitle,
+      question,
+      excerpt,
+      selection,
+      history,
+    },
+    signal,
+  );
   return res.answer;
 }
 

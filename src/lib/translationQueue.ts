@@ -216,6 +216,21 @@ function getErrorMessage(error: unknown): string {
   return 'Translation request failed';
 }
 
+function getHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === 'number' && Number.isFinite(status) ? status : undefined;
+}
+
+function isNonRetryableClientError(error: unknown, itemCount: number): boolean {
+  const status = getHttpStatus(error);
+  if (status === undefined) return false;
+  if (status < 400 || status >= 500) return false;
+  if (status === 429) return false;
+  if (status === 413 && itemCount > 1) return false;
+  return true;
+}
+
 function sleepAbortable(
   ms: number,
   signal?: AbortSignal,
@@ -242,6 +257,10 @@ function sleepAbortable(
       }, 50);
     }
   });
+}
+
+function endsWithSentencePunctuation(text: string): boolean {
+  return /[.?!。！？；;:)）\]】》”’"']\s*$/.test(text.trim());
 }
 
 function uniqueStrings(values: string[]): string[] {
@@ -500,31 +519,43 @@ export async function runResilientTranslationQueue(options: {
           response = await translateBatch(maskedItems, signal);
         } catch (error) {
           if (isStop()) break;
-          await enqueueRetryOrFail(task.pageNumber, runnableItems, task.attempt, getErrorMessage(error));
+          const message = getErrorMessage(error);
+          if (isNonRetryableClientError(error, runnableItems.length)) {
+            for (const item of runnableItems) {
+              await reportPermanentError(task.pageNumber, item, message);
+            }
+            continue;
+          }
+          await enqueueRetryOrFail(task.pageNumber, runnableItems, task.attempt, message);
           continue;
         }
 
         if (isStop()) break;
 
-        if (response.truncated) {
-          await enqueueRetryOrFail(
-            task.pageNumber,
-            runnableItems,
-            task.attempt,
-            'Translation response was truncated',
-          );
-          continue;
-        }
-
         const missingSet = new Set(response.missingIds ?? []);
         const succeeded: { id: string; text: string }[] = [];
         const failedItems: TranslationBatchItem[] = [];
-        let lastReason = 'Missing translation';
+        let lastReason = response.truncated
+          ? 'Translation response was truncated'
+          : 'Missing translation';
 
         for (const item of runnableItems) {
           const raw = response.translationsById?.[item.id];
           if (missingSet.has(item.id) || typeof raw !== 'string' || !raw.trim()) {
-            lastReason = 'Missing translation';
+            lastReason = response.truncated
+              ? 'Translation response was truncated'
+              : 'Missing translation';
+            failedItems.push(item);
+            continue;
+          }
+          // When the upstream response was truncated, reject items that appear cut off mid-sentence
+          // (source ended with terminal punctuation but translation does not).
+          if (
+            response.truncated
+            && endsWithSentencePunctuation(item.text)
+            && !endsWithSentencePunctuation(raw)
+          ) {
+            lastReason = 'Translation response was truncated';
             failedItems.push(item);
             continue;
           }
@@ -546,8 +577,8 @@ export async function runResilientTranslationQueue(options: {
 
         await emitSucceeded(task.pageNumber, succeeded);
         if (failedItems.length && !isStop()) {
-          // If the batch made partial progress (some succeeded), start the remaining failed items
-          // at attempt 0 so a single bad block in a multi-block batch gets full solo retries.
+          // If the batch made partial progress (or had multiple items), start remaining items
+          // at attempt 0 so each failing block gets full bisect/solo retries.
           const nextAttempt = runnableItems.length > 1 ? 0 : task.attempt;
           await enqueueRetryOrFail(task.pageNumber, failedItems, nextAttempt, lastReason);
         }

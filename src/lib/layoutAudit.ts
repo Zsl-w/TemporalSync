@@ -93,9 +93,16 @@ function parseRole(raw: string, fallback: BlockRole): BlockRole {
   return ALLOWED_ROLES.has(normalized) ? normalized : fallback;
 }
 
+const MAX_AUDIT_PAYLOAD_BYTES = 80 * 1024;
+const textEncoder = new TextEncoder();
+
+function jsonByteLength(value: unknown): number {
+  return textEncoder.encode(JSON.stringify(value)).byteLength;
+}
+
 export function buildLayoutAuditPayload(page: PageTextData): LayoutAuditBlockInput[] {
   const blocks = (page.blocks ?? []).filter((b) => b.role !== 'skip');
-  return blocks.slice(0, 80).map((b) => {
+  const candidates: LayoutAuditBlockInput[] = blocks.slice(0, 80).map((b) => {
     const trimmed = b.text.trim();
     const head = trimmed.slice(0, 95);
     const tail = trimmed.length > 155 ? trimmed.slice(-50) : undefined;
@@ -122,6 +129,30 @@ export function buildLayoutAuditPayload(page: PageTextData): LayoutAuditBlockInp
       ...(includeLines ? { lines: b.sourceLines!.slice(0, 4).map((l) => l.slice(0, 120)) } : {}),
     };
   });
+
+  if (jsonByteLength(candidates) <= MAX_AUDIT_PAYLOAD_BYTES) {
+    return candidates;
+  }
+
+  // First trim optional line previews to preserve block coverage.
+  const compact = candidates.map(({ lines: _lines, ...rest }) => {
+    void _lines;
+    return rest;
+  });
+  if (jsonByteLength(compact) <= MAX_AUDIT_PAYLOAD_BYTES) {
+    return compact;
+  }
+
+  // Still over budget: accumulate blocks up to MAX_AUDIT_PAYLOAD_BYTES.
+  const budgeted: LayoutAuditBlockInput[] = [];
+  let usedBytes = 2; // '[]'
+  for (const item of compact) {
+    const entryBytes = jsonByteLength(item) + (budgeted.length > 0 ? 1 : 0);
+    if (usedBytes + entryBytes > MAX_AUDIT_PAYLOAD_BYTES) break;
+    budgeted.push(item);
+    usedBytes += entryBytes;
+  }
+  return budgeted;
 }
 
 function hasVisualBetween(a: PageTextBlock, b: PageTextBlock, page: PageTextData): boolean {
@@ -213,6 +244,7 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
   }
 
   // Step B: Safe Merges (same column or both wide, gap <= 0.065, no visual anchor between)
+  const mergedIdMap = new Map<string, string>();
   const consumedIds = new Set<string>();
   const byId = new Map(working.map((b) => [b.id, b]));
   const mergeOutput = new Map<string, PageTextBlock>();
@@ -258,6 +290,7 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
     };
     mergeOutput.set(first.id, merged);
     for (let i = 1; i < members.length; i++) {
+      mergedIdMap.set(members[i].id, first.id);
       consumedIds.add(members[i].id);
     }
   }
@@ -307,18 +340,54 @@ export function applyLayoutAuditResult(page: PageTextData, audit: LayoutAuditRes
   }
 
   // Re-index cleanly and enforce zero-overlap invariant
-  const resolved = resolveOverlappingBlocks(working);
-  const reindexed = resolved.map((b, idx) => ({
-    ...b,
-    id: `p${page.pageNumber}-b${idx}`,
-    index: idx,
-    layoutSource: b.layoutSource ?? 'ai-audited',
-  }));
+  const resolved = resolveOverlappingBlocks(working, mergedIdMap);
+  const oldIdToNewId = new Map<string, string>();
+  const reindexed = resolved.map((b, idx) => {
+    const newId = `p${page.pageNumber}-b${idx}`;
+    oldIdToNewId.set(b.id, newId);
+    return {
+      ...b,
+      id: newId,
+      index: idx,
+      layoutSource: b.layoutSource ?? 'ai-audited',
+    };
+  });
+
+  // Remap visuals[].captionBlockId after splits/merges/overlap-resolution/re-indexing.
+  const validIds = new Set(reindexed.map((b) => b.id));
+  const originalById = new Map(original.map((b) => [b.id, b]));
+  const remappedVisuals = (page.visuals ?? []).map((v) => {
+    if (!v.captionBlockId) return v;
+    let mapped = v.captionBlockId;
+    const seen = new Set<string>();
+    while (mergedIdMap.has(mapped) && !seen.has(mapped)) {
+      seen.add(mapped);
+      mapped = mergedIdMap.get(mapped)!;
+    }
+    const directNew = oldIdToNewId.get(mapped) ?? oldIdToNewId.get(`${mapped}a`);
+    if (directNew && validIds.has(directNew)) {
+      return { ...v, captionBlockId: directNew };
+    }
+    // Fallback: match by original caption text prefix or closest caption block.
+    const oldCap = originalById.get(v.captionBlockId);
+    if (oldCap) {
+      const capHead = oldCap.text.trim().slice(0, 40);
+      const match = reindexed.find(
+        (b) => b.role === 'caption' && capHead.length >= 4 && b.text.trim().includes(capHead),
+      );
+      if (match) return { ...v, captionBlockId: match.id };
+    }
+    const { captionBlockId: _dropped, ...rest } = v;
+    void _dropped;
+    return rest;
+  });
+
   const paragraphs = reindexed.map((b) => b.text);
 
   return {
     ...page,
     blocks: reindexed,
+    visuals: remappedVisuals,
     paragraphs,
     text: paragraphs.join('\n\n'),
     aiAudited: true,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookMarked, Loader2, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import type { GlossaryTerm, PaperGlossary } from '../types';
 
@@ -11,6 +11,9 @@ interface GlossaryModalProps {
   onRegenerate: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export const GlossaryModal: React.FC<GlossaryModalProps> = ({
   isOpen,
   glossary,
@@ -22,28 +25,124 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
   const [newEn, setNewEn] = useState('');
   const [newZh, setNewZh] = useState('');
   const [newAcronym, setNewAcronym] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const termKeySeqRef = useRef(0);
+  const termKeysRef = useRef(new WeakMap<GlossaryTerm, string>());
+  const [draftGlossary, setDraftGlossary] = useState<PaperGlossary | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const pendingGlossaryRef = useRef<PaperGlossary | null>(null);
+
+  const getTermKey = (term: GlossaryTerm): string => {
+    let key = termKeysRef.current.get(term);
+    if (!key) {
+      termKeySeqRef.current += 1;
+      key = `term-row-${termKeySeqRef.current}`;
+      termKeysRef.current.set(term, key);
+    }
+    return key;
+  };
+
+  // Sync draft glossary when opening or when external glossary reference updates (e.g. re-extract).
+  useEffect(() => {
+    if (!isOpen) {
+      if (saveTimerRef.current !== null && pendingGlossaryRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        onSaveGlossary(pendingGlossaryRef.current);
+        pendingGlossaryRef.current = null;
+      }
+      setDraftGlossary(null);
+      return;
+    }
+    if (!pendingGlossaryRef.current) {
+      setDraftGlossary(glossary ?? { domain: 'Scientific Literature', terms: [] });
+    }
+  }, [isOpen, glossary, onSaveGlossary]);
+
+  // Flush any pending debounced save on unmount.
+  useEffect(() => () => {
+    if (saveTimerRef.current !== null && pendingGlossaryRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      onSaveGlossary(pendingGlossaryRef.current);
+      pendingGlossaryRef.current = null;
+    }
+  }, [onSaveGlossary]);
 
   useEffect(() => {
     if (!isOpen) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialogRef.current.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prevFocusRef.current?.focus();
+    };
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
-  const current: PaperGlossary = glossary ?? { domain: 'Scientific Literature', terms: [] };
+  const current: PaperGlossary = draftGlossary ?? glossary ?? { domain: 'Scientific Literature', terms: [] };
+
+  const scheduleGlossarySave = (next: PaperGlossary, immediate = false) => {
+    setDraftGlossary(next);
+    pendingGlossaryRef.current = next;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (immediate) {
+      pendingGlossaryRef.current = null;
+      onSaveGlossary(next);
+      return;
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      const latest = pendingGlossaryRef.current;
+      pendingGlossaryRef.current = null;
+      if (latest) onSaveGlossary(latest);
+    }, 300);
+  };
 
   const handleUpdateTerm = (index: number, patch: Partial<GlossaryTerm>) => {
-    const terms = current.terms.map((t, i) => (i === index ? { ...t, ...patch } : t));
-    onSaveGlossary({ ...current, terms });
+    const terms = current.terms.map((t, i) => {
+      if (i !== index) return t;
+      const updated: GlossaryTerm = { ...t, ...patch };
+      const existingKey = getTermKey(t);
+      termKeysRef.current.set(updated, existingKey);
+      return updated;
+    });
+    scheduleGlossarySave({ ...current, terms }, false);
   };
 
   const handleDeleteTerm = (index: number) => {
     const terms = current.terms.filter((_, i) => i !== index);
-    onSaveGlossary({ ...current, terms });
+    scheduleGlossarySave({ ...current, terms }, true);
   };
 
   const handleAddTerm = (e: React.FormEvent) => {
@@ -54,7 +153,8 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
       zh: newZh.trim(),
       ...(newAcronym.trim() ? { acronym: newAcronym.trim() } : {}),
     };
-    onSaveGlossary({ ...current, terms: [term, ...current.terms] });
+    getTermKey(term);
+    scheduleGlossarySave({ ...current, terms: [term, ...current.terms] }, true);
     setNewEn('');
     setNewZh('');
     setNewAcronym('');
@@ -69,6 +169,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
         className="liquid-card flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl p-5 sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
@@ -83,6 +184,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
             </p>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="Close terminology glossary"
@@ -134,7 +236,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
           ) : (
             <div className="divide-y divide-ts-hairline/55">
               {current.terms.map((term, idx) => (
-                <div key={`${term.en}-${idx}`} className="grid grid-cols-12 items-center gap-2 px-3 py-2 text-xs">
+                <div key={getTermKey(term)} className="grid grid-cols-12 items-center gap-2 px-3 py-2 text-xs">
                   <input
                     type="text"
                     aria-label={`English term ${idx + 1}`}

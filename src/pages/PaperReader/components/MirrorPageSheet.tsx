@@ -6,8 +6,9 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
+import { hashSourceText } from '../../../../shared/text-protection';
 import type { PdfDocumentProxy } from '../../../lib/pdfEngine';
-import { sampleRectBackground, type SampledColors } from '../../../lib/canvasColorSampler';
+import { samplePageBlockColors, type SampledColors } from '../../../lib/canvasColorSampler';
 import { AcademicText } from './AcademicText';
 import type {
   BlockRole,
@@ -96,6 +97,7 @@ export interface MirrorCanvasProps {
   pdfDoc: PdfDocumentProxy;
   pageNumber: number;
   shouldRender: boolean;
+  willReadFrequently?: boolean;
   onDimensions?: (dims: { width: number; height: number }) => void;
   onCanvasReady?: (canvas: HTMLCanvasElement) => void;
 }
@@ -104,13 +106,20 @@ export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
   pdfDoc,
   pageNumber,
   shouldRender,
+  willReadFrequently = false,
   onDimensions,
   onCanvasReady,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    if (!shouldRender) return;
+    if (!shouldRender) {
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
+      return;
+    }
     let cancelled = false;
     let renderTask: ReturnType<Awaited<ReturnType<PdfDocumentProxy['getPage']>>['render']> | null = null;
 
@@ -126,7 +135,9 @@ export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
       canvas.width = Math.floor(viewport.width);
       canvas.height = Math.floor(viewport.height);
 
-      const ctx = canvas.getContext('2d');
+      const ctx = willReadFrequently
+        ? canvas.getContext('2d', { willReadFrequently: true })
+        : canvas.getContext('2d');
       if (!ctx) return;
       renderTask = page.render({ canvasContext: ctx, canvas, viewport });
       await renderTask.promise;
@@ -141,7 +152,7 @@ export const MirrorCanvas: React.FC<MirrorCanvasProps> = ({
       cancelled = true;
       renderTask?.cancel();
     };
-  }, [pdfDoc, pageNumber, shouldRender, onDimensions, onCanvasReady]);
+  }, [pdfDoc, pageNumber, shouldRender, willReadFrequently, onDimensions, onCanvasReady]);
 
   return <canvas ref={canvasRef} className="block h-full w-full" />;
 };
@@ -299,6 +310,8 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
   const isBold = BOLD_ROLES.has(role) || block.fontWeight === 'bold';
   const isItalic = block.fontStyle === 'italic';
   const isBodyLike = role === 'body' || role === 'abstract';
+  const effectiveX = boxRect?.x ?? block.rect.x;
+  const effectiveW = boxRect?.w ?? block.rect.w;
 
   // Binary search scale in [0.62, 1.0] synchronously before paint so zero clipping/flash.
   useLayoutEffect(() => {
@@ -342,7 +355,7 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
       }
       return { scale: bestScale, overflowing: isOverflowing };
     });
-  }, [text, baseFontSizePx, availableHeightPx, sheetWidth, block.rect.w, block.rect.h]);
+  }, [text, baseFontSizePx, availableHeightPx, sheetWidth, block.rect.w, block.rect.h, effectiveW]);
 
   useEffect(() => {
     if (!popoverOpen) return;
@@ -359,9 +372,6 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
 
   const appliedFontSize = Number((baseFontSizePx * fitState.scale).toFixed(2));
   const appliedLineHeight = lineHeightForScale(fitState.scale);
-
-  const effectiveX = boxRect?.x ?? block.rect.x;
-  const effectiveW = boxRect?.w ?? block.rect.w;
 
   return (
     <div
@@ -418,26 +428,26 @@ const AdaptiveTextOverlay: React.FC<AdaptiveTextOverlayProps> = ({
         ].join(' ')}
       >
         <AcademicText text={text} />
-
-        {fitState.overflowing && (
-          <button
-            type="button"
-            aria-label="Expand full translation"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPopoverOpen((cur) => !cur);
-            }}
-            className={[
-              'absolute bottom-0.5 right-0.5 z-10 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
-              sampled.isDark
-                ? 'bg-slate-900/90 text-slate-100 ring-1 ring-white/25 hover:bg-slate-800'
-                : 'bg-white/95 text-slate-700 ring-1 ring-slate-900/15 hover:text-[var(--ts-accent)]',
-            ].join(' ')}
-          >
-            <span>⋯ 展开</span>
-          </button>
-        )}
       </div>
+
+      {fitState.overflowing && (
+        <button
+          type="button"
+          aria-label="Expand full translation"
+          onClick={(e) => {
+            e.stopPropagation();
+            setPopoverOpen((cur) => !cur);
+          }}
+          className={[
+            'absolute bottom-0.5 right-0.5 z-10 inline-flex items-center gap-0.5 rounded-full px-1.5 py-px font-sans text-[9px] font-medium leading-tight shadow-sm backdrop-blur-sm transition-colors',
+            sampled.isDark
+              ? 'bg-slate-900/90 text-slate-100 ring-1 ring-white/25 hover:bg-slate-800'
+              : 'bg-white/95 text-slate-700 ring-1 ring-slate-900/15 hover:text-[var(--ts-accent)]',
+          ].join(' ')}
+        >
+          <span>⋯ 展开</span>
+        </button>
+      )}
 
       {/* Floating full-text popover card for blocks that still overflow at 0.62x */}
       {showPopover && (
@@ -536,19 +546,18 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
 
   useEffect(() => {
     const el = rowRef.current;
-    if (!el || shouldRender) return;
+    if (!el) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setShouldRender(true);
-          observer.disconnect();
-        }
+        const entry = entries[0];
+        if (!entry) return;
+        setShouldRender(entry.isIntersecting);
       },
-      { rootMargin: '600px 0px' },
+      { rootMargin: '700px 0px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [shouldRender]);
+  }, []);
 
   useEffect(() => {
     const sheet = rightSheetRef.current;
@@ -569,18 +578,16 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     setCanvasTick((n) => n + 1);
   }, []);
 
-  // Sample outer-edge background color for every block once the right PDF canvas renders.
+  // Sample all block colors on the page with ONE getImageData(0, 0, w, h) readback.
   useEffect(() => {
     const canvas = renderedCanvasRef.current;
-    if (!canvas || canvasTick === 0 || blocks.length === 0) return;
+    if (!shouldRender || !canvas || canvas.width <= 0 || canvas.height <= 0 || canvasTick === 0 || blocks.length === 0) return;
 
-    const nextColors: Record<string, SampledColors> = {};
-    for (const block of blocks) {
-      if (block.role === 'skip') continue;
-      nextColors[block.id] = sampleRectBackground(canvas, block.rect);
-    }
-    setSampledColors(nextColors);
-  }, [canvasTick, blocks]);
+    const sampleItems = blocks
+      .filter((block) => block.role !== 'skip')
+      .map((block) => ({ id: block.id, rect: block.rect }));
+    setSampledColors(samplePageBlockColors(canvas, sampleItems));
+  }, [canvasTick, blocks, shouldRender]);
 
   const isBlockInRefStart = useCallback(
     (block: PageTextBlock): boolean => {
@@ -623,9 +630,19 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     || Boolean(refStart && (pageNumber > refStart.pageNumber || (pageNumber === refStart.pageNumber && refStart.blockIndex === 0)))
   );
 
+  const hasMatchingTranslation = useCallback(
+    (block: PageTextBlock): string => {
+      const entry = translationsByBlockId[block.id];
+      if (!entry || !entry.translation?.trim()) return '';
+      if (entry.sourceHash !== hashSourceText(block.text)) return '';
+      return entry.translation.trim();
+    },
+    [translationsByBlockId],
+  );
+
   const hasAnyTranslated = useMemo(
-    () => visibleBlocks.some((b) => Boolean(translationsByBlockId[b.id]?.translation?.trim())),
-    [visibleBlocks, translationsByBlockId],
+    () => visibleBlocks.some((b) => hasMatchingTranslation(b).length > 0),
+    [visibleBlocks, hasMatchingTranslation],
   );
 
   const bodyPx = useMemo(
@@ -651,7 +668,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
     () =>
       translatableBlocks.filter((b) => {
         const e = translationsByBlockId[b.id];
-        return e?.status === 'done' && Boolean(e.translation?.trim());
+        return e?.status === 'done' && Boolean(e.translation?.trim()) && e.sourceHash === hashSourceText(b.text);
       }).length,
     [translatableBlocks, translationsByBlockId],
   );
@@ -780,6 +797,7 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
               pdfDoc={pdfDoc}
               pageNumber={pageNumber}
               shouldRender={shouldRender}
+              willReadFrequently
               onDimensions={setPageRatio}
               onCanvasReady={handleRightCanvasReady}
             />
@@ -787,9 +805,10 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
 
           <div className="absolute inset-0 z-[2]">
             {visibleBlocks.map((block) => {
-              // STRICT blockId lookup — NO array index fallback
+              // STRICT blockId + sourceHash lookup — NO array index fallback, NO stale text
               const entry = translationsByBlockId[block.id];
-              const zhText = entry?.translation?.trim() || '';
+              const hashMatches = Boolean(entry && entry.sourceHash === hashSourceText(block.text));
+              const zhText = hashMatches ? (entry?.translation?.trim() || '') : '';
               const highlighted = hoveredId === block.id || activeBlockId === block.id;
               const isQueuedOrTranslating =
                 entry?.status === 'translating'
@@ -816,8 +835,10 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                       <div className="pointer-events-none absolute inset-0 z-[1]" aria-hidden="true">
                         {block.lineRects.map((lr, lrIdx) => {
                           const maxBot = block.rect.y + block.rect.h;
+                          if (lr.y >= maxBot) return null;
                           const clampedTop = Math.max(block.rect.y, lr.y);
                           const clampedBot = Math.min(maxBot, lr.y + lr.h);
+                          if (clampedBot <= clampedTop) return null;
                           const clampedH = Math.max(0.002, clampedBot - clampedTop);
                           return (
                             <div
@@ -872,17 +893,8 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                 return (
                   <div
                     key={block.id}
-                    role="button"
-                    tabIndex={0}
                     onMouseEnter={() => onHoverBlock(block.id)}
                     onMouseLeave={() => onHoverBlock(null)}
-                    onClick={() => onSelectBlock(block)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectBlock(block);
-                      }
-                    }}
                     style={{
                       left: `${block.rect.x * 100}%`,
                       top: `${block.rect.y * 100}%`,
@@ -890,17 +902,30 @@ export const MirrorPageSheet: React.FC<MirrorPageSheetProps> = ({
                       minHeight: `${block.rect.h * 100}%`,
                     }}
                     className={[
-                      'absolute z-[4] flex cursor-pointer items-center justify-center rounded-[3px] border border-rose-500/55 bg-rose-50/85 px-1.5 py-0.5 backdrop-blur-[1px] transition-shadow',
+                      'absolute z-[4] flex items-center justify-center rounded-[3px] border border-rose-500/55 bg-rose-50/85 px-1.5 py-0.5 backdrop-blur-[1px] transition-shadow',
                       highlighted ? 'ring-2 ring-rose-500/60' : '',
                     ].join(' ')}
                   >
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect failed block ${block.index + 1} on page ${pageNumber}`}
+                      onClick={() => onSelectBlock(block)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectBlock(block);
+                        }
+                      }}
+                      className="absolute inset-0 cursor-pointer rounded-[3px]"
+                    />
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         onRetryBlock?.(block);
                       }}
-                      className="inline-flex items-center gap-1 rounded-full bg-white/95 px-2 py-0.5 font-sans text-[10px] font-medium text-rose-700 shadow-sm ring-1 ring-rose-300 hover:bg-rose-50"
+                      className="relative z-10 inline-flex items-center gap-1 rounded-full bg-white/95 px-2 py-0.5 font-sans text-[10px] font-medium text-rose-700 shadow-sm ring-1 ring-rose-300 hover:bg-rose-50"
                     >
                       <RotateCcw size={10} />
                       <span>Retry</span>

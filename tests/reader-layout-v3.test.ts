@@ -9,6 +9,11 @@ import {
   applyLayoutAuditResult,
   buildLayoutAuditPayload,
 } from '../src/lib/layoutAudit';
+import { exportBilingualMarkdown } from '../src/lib/bilingualExport';
+import { runResilientTranslationQueue } from '../src/lib/translationQueue';
+import { hashSourceText } from '../shared/text-protection';
+import { detectVisualAnchorsFromPrimitives } from '../src/lib/pdfVisuals';
+import type { BlockTranslationEntry } from '../src/pages/PaperReader/types';
 import type {
   PageGraphicPrimitives,
   PdfStructNode,
@@ -673,4 +678,250 @@ test('applyLayoutAuditResult refuses to demote, split, or cross-merge protected 
   assert.equal(blocks[2].translatable, false);
   assert.equal(blocks[3].role, 'body');
   assert.equal(blocks[3].translatable, true);
+});
+
+test('exportBilingualMarkdown enforces status=done, sourceHash match, and escapes emphasis markers/newlines', () => {
+  const block: PageTextBlock = {
+    id: 'p1-b0',
+    pageNumber: 1,
+    index: 0,
+    text: 'Figure 1: Alpha *beta*\nsecond line',
+    rect: { x: 0.1, y: 0.1, w: 0.8, h: 0.05 },
+    fontSize: 0.011,
+    role: 'caption',
+    translatable: true,
+  };
+  const bodyBlock: PageTextBlock = {
+    id: 'p1-b1',
+    pageNumber: 1,
+    index: 1,
+    text: 'Current body text.',
+    rect: { x: 0.1, y: 0.2, w: 0.8, h: 0.05 },
+    fontSize: 0.011,
+    role: 'body',
+    translatable: true,
+  };
+  const pages: PageTextData[] = [{ pageNumber: 1, text: '', paragraphs: [], blocks: [block, bodyBlock] }];
+  const entries: Record<string, BlockTranslationEntry> = {
+    'p1-b0': {
+      blockId: 'p1-b0',
+      sourceHash: hashSourceText(block.text),
+      source: block.text,
+      translation: '图1：阿尔法 *贝塔*\n第二行',
+      status: 'done',
+      updatedAt: '',
+    },
+    // Stale sourceHash must be ignored!
+    'p1-b1': {
+      blockId: 'p1-b1',
+      sourceHash: hashSourceText('OLD DIFFERENT TEXT'),
+      source: 'OLD DIFFERENT TEXT',
+      translation: '旧译文不应该出现',
+      status: 'done',
+      updatedAt: '',
+    },
+  };
+  const md = exportBilingualMarkdown('Test Paper', pages, entries, 'en-zh');
+  assert.ok(md.includes('**图1：阿尔法 \\*贝塔\\* 第二行**'), `Caption emphasis must escape * and newlines:\n${md}`);
+  assert.ok(md.includes('*Figure 1: Alpha \\*beta\\* second line*'), `Original caption must escape * and newlines:\n${md}`);
+  assert.ok(!md.includes('旧译文不应该出现'), 'Mismatched sourceHash translation must not be exported');
+  assert.ok(md.includes('Current body text.'), 'Untranslated body block should fall back to original text');
+});
+
+test('runResilientTranslationQueue fast-fails non-retryable 4xx and emits valid entries on truncated response', async () => {
+  let badReqCalls = 0;
+  const badErrors: string[] = [];
+  await runResilientTranslationQueue({
+    tasks: [{
+      pageNumber: 1,
+      items: [
+        { id: 'b0', text: 'First paragraph.' },
+        { id: 'b1', text: 'Second paragraph.' },
+      ],
+    }],
+    concurrency: 1,
+    getPriorityPage: () => 1,
+    isCancelled: () => false,
+    translateBatch: async () => {
+      badReqCalls += 1;
+      const err = new Error('Bad request') as Error & { status: number };
+      err.status = 400;
+      throw err;
+    },
+    onBatchDone: () => {},
+    onBlockError: (_p, id) => { badErrors.push(id); },
+  });
+  assert.equal(badReqCalls, 1, 'HTTP 400 must fast-fail without bisecting or retrying');
+  assert.deepEqual(badErrors.sort(), ['b0', 'b1']);
+
+  const emitted: Record<string, string> = {};
+  let calls = 0;
+  const requestedBatches: string[][] = [];
+  await runResilientTranslationQueue({
+    tasks: [{
+      pageNumber: 1,
+      items: [
+        { id: 't0', text: 'This is the first complete sentence to translate.' },
+        { id: 't1', text: 'This is the second complete sentence to translate.' },
+      ],
+    }],
+    concurrency: 1,
+    getPriorityPage: () => 1,
+    isCancelled: () => false,
+    translateBatch: async (items) => {
+      calls += 1;
+      requestedBatches.push(items.map((i) => i.id));
+      if (calls === 1) {
+        return {
+          translationsById: { t0: '这是第一个完整句子的译文。' } as Record<string, string>,
+          missingIds: ['t1'],
+          truncated: true,
+        };
+      }
+      return {
+        translationsById: { t1: '这是第二个完整句子的译文。' } as Record<string, string>,
+        missingIds: [],
+        truncated: false,
+      };
+    },
+    onBatchDone: (_p, partial) => { Object.assign(emitted, partial); },
+  });
+  assert.equal(emitted.t0, '这是第一个完整句子的译文。', 'Valid entry from truncated response must be emitted immediately');
+  assert.equal(emitted.t1, '这是第二个完整句子的译文。');
+  assert.deepEqual(requestedBatches, [['t0', 't1'], ['t1']], 'Only missing item should be retried after truncated response');
+});
+
+test('buildLayoutAuditPayload enforces <= 80 KB UTF-8 byte budget', () => {
+  const bigBlocks: PageTextBlock[] = Array.from({ length: 80 }, (_, idx) => ({
+    id: `p1-b${idx}`,
+    pageNumber: 1,
+    index: idx,
+    text: '中'.repeat(1800),
+    sourceLines: ['中'.repeat(400), '文'.repeat(400), '测'.repeat(400), '试'.repeat(400)],
+    rect: { x: 0.05, y: (idx * 0.01) % 0.9, w: 0.85, h: 0.02 },
+    fontSize: 0.011,
+    role: 'body',
+    translatable: true,
+  }));
+  const payload = buildLayoutAuditPayload({ pageNumber: 1, text: '', paragraphs: [], blocks: bigBlocks });
+  const byteSize = new TextEncoder().encode(JSON.stringify(payload)).byteLength;
+  assert.ok(byteSize <= 80 * 1024, `Payload exceeded 80 KB budget: ${byteSize} bytes`);
+  assert.ok(payload.length > 0, 'Payload must still contain blocks within budget');
+});
+
+test('resolveOverlappingBlocks forbids protected/translatable merges and handles equal rect.y', () => {
+  const blocks: PageTextBlock[] = [
+    {
+      id: 'p1-b0',
+      pageNumber: 1,
+      index: 0,
+      text: 'Author Name MD',
+      rect: { x: 0.1, y: 0.1, w: 0.4, h: 0.04 },
+      fontSize: 0.012,
+      role: 'author',
+      translatable: false,
+      protectReason: 'author',
+    },
+    {
+      id: 'p1-b1',
+      pageNumber: 1,
+      index: 1,
+      text: 'Translatable paragraph line.',
+      rect: { x: 0.12, y: 0.11, w: 0.38, h: 0.03 },
+      fontSize: 0.012,
+      role: 'body',
+      translatable: true,
+    },
+    // Two side-by-side blocks with identical rect.y (protected vs translatable so Pass 1 skips them)
+    {
+      id: 'p1-b2',
+      pageNumber: 1,
+      index: 2,
+      text: 'Left block text',
+      rect: { x: 0.08, y: 0.3, w: 0.44, h: 0.05 },
+      fontSize: 0.012,
+      role: 'body',
+      translatable: true,
+    },
+    {
+      id: 'p1-b3',
+      pageNumber: 1,
+      index: 3,
+      text: 'Right table cell',
+      rect: { x: 0.48, y: 0.3, w: 0.42, h: 0.05 },
+      fontSize: 0.012,
+      role: 'table_cell',
+      translatable: false,
+      protectReason: 'table',
+    },
+  ];
+  const resolved = resolveOverlappingBlocks(blocks);
+  assert.equal(resolved.length, 4, 'Protected author and translatable body must never merge in Pass 1');
+  const left = resolved.find((b) => b.id === 'p1-b2')!;
+  const right = resolved.find((b) => b.id === 'p1-b3')!;
+  assert.ok(left.rect.x + left.rect.w <= right.rect.x + 1e-6, 'Equal rect.y horizontal overlap must be trimmed');
+});
+
+test('detectVisualAnchorsFromPrimitives keeps adjacent-column formula lines separate', () => {
+  const spans: RichViewportSpan[] = [
+    mkSpan('α = ∑ x_i (1)', 50, 180, 200, 10, { isMathFont: true }),
+    mkSpan('β = ∑ y_i (2)', 340, 480, 224, 10, { isMathFont: true }),
+  ];
+  const visuals = detectVisualAnchorsFromPrimitives(1, PAGE_W, PAGE_H, spans, [], emptyPrimitives());
+  const formulas = visuals.filter((v) => v.kind === 'formula');
+  assert.equal(formulas.length, 2, 'Formula lines in separate columns must NOT merge into one anchor');
+});
+
+test('applyLayoutAuditResult remaps visuals[].captionBlockId after block re-indexing', () => {
+  const page: PageTextData = {
+    pageNumber: 1,
+    text: '',
+    paragraphs: [],
+    visuals: [
+      {
+        id: 'p1-v0',
+        pageNumber: 1,
+        kind: 'figure',
+        rect: { x: 0.1, y: 0.1, w: 0.8, h: 0.2 },
+        captionBlockId: 'p1-b1',
+        label: 'Figure 1',
+      },
+    ],
+    blocks: [
+      {
+        id: 'p1-b0',
+        pageNumber: 1,
+        index: 0,
+        text: 'Intro heading\nIntro body sentence.',
+        sourceLines: ['Intro heading', 'Intro body sentence.'],
+        lineRects: [
+          { x: 0.08, y: 0.02, w: 0.3, h: 0.02 },
+          { x: 0.08, y: 0.045, w: 0.6, h: 0.02 },
+        ],
+        rect: { x: 0.08, y: 0.02, w: 0.6, h: 0.045 },
+        fontSize: 0.012,
+        role: 'body',
+        translatable: true,
+      },
+      {
+        id: 'p1-b1',
+        pageNumber: 1,
+        index: 1,
+        text: 'Figure 1. Sample architecture diagram.',
+        rect: { x: 0.1, y: 0.32, w: 0.8, h: 0.03 },
+        fontSize: 0.010,
+        role: 'caption',
+        translatable: true,
+      },
+    ],
+  };
+
+  const audited = applyLayoutAuditResult(page, {
+    splits: [{ id: 'p1-b0', afterLine: 1, roles: ['heading2', 'body'] }],
+    merges: [],
+    roles: {},
+    order: [],
+  });
+  assert.equal(audited.blocks?.length, 3);
+  assert.equal(audited.visuals?.[0].captionBlockId, 'p1-b2', 'captionBlockId must follow shifted block index');
 });

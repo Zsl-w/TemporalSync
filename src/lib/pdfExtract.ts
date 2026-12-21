@@ -512,8 +512,9 @@ export async function extractPageSpansAndPrimitives(
     if (!('str' in item) || !item.str.trim()) continue;
     const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
     const rotationDeg = (Math.atan2(tx[1], tx[0]) * 180) / Math.PI;
-    // Drop vertical/rotated margin stamps (e.g. arXiv side stamps)
-    if (Math.abs(rotationDeg) > 45) continue;
+    const normX = tx[4] / width;
+    // Drop vertical/rotated margin stamps (e.g. arXiv side stamps) only in narrow outer margins.
+    if (Math.abs(rotationDeg) > 45 && (normX < 0.08 || normX > 0.92)) continue;
 
     const fontName = typeof item.fontName === 'string' ? item.fontName : '';
     const style = fontName ? styles[fontName] : undefined;
@@ -563,20 +564,60 @@ export async function extractPageSpansAndPrimitives(
   try {
     const ops = await page.getOperatorList();
     const OPS = pdfjsLib.OPS;
-    const stack: { ctm: number[]; fillRgb: [number, number, number] | null }[] = [];
+    const stack: {
+      ctm: number[];
+      fillRgb: [number, number, number] | null;
+      textFontSize: number;
+      textHorizScale: number;
+    }[] = [];
     let ctm = [1, 0, 0, 1, 0, 0];
     let fillRgb: [number, number, number] | null = [0, 0, 0];
     let textMatrix = [1, 0, 0, 1, 0, 0];
     let textLineMatrix = [1, 0, 0, 1, 0, 0];
     let textLeading = 0;
+    let textFontSize = 10;
+    let textHorizScale = 100;
     let pendingSubpaths: ParsedSubpath[] = [];
     let currentSubpath: ParsedSubpath | null = null;
 
-    const recordTextColor = (): void => {
-      if (!fillRgb) return;
-      const full = multiplyMatrices(viewport.transform, ctm);
-      const pt = applyMatrix(full, textMatrix[4], textMatrix[5]);
-      textColorSamples.push({ x: pt.x, y: pt.y, rgb: [fillRgb[0], fillRgb[1], fillRgb[2]] });
+    const estimateGlyphAdvance = (glyphOrStr: unknown): number => {
+      if (typeof glyphOrStr === 'string') {
+        return glyphOrStr.length * 0.5 * textFontSize * (textHorizScale / 100);
+      }
+      if (typeof glyphOrStr === 'number' && Number.isFinite(glyphOrStr)) {
+        return (-glyphOrStr / 1000) * textFontSize * (textHorizScale / 100);
+      }
+      if (Array.isArray(glyphOrStr)) {
+        let total = 0;
+        for (const item of glyphOrStr) {
+          if (typeof item === 'number' && Number.isFinite(item)) {
+            total += (-item / 1000) * textFontSize * (textHorizScale / 100);
+          } else if (item && typeof item === 'object') {
+            const g = item as { width?: unknown };
+            if (typeof g.width === 'number' && Number.isFinite(g.width)) {
+              total += (g.width / 1000) * textFontSize * (textHorizScale / 100);
+            } else {
+              total += 0.5 * textFontSize * (textHorizScale / 100);
+            }
+          }
+        }
+        return total;
+      }
+      return 0;
+    };
+
+    const recordTextColor = (advanceArg?: unknown): void => {
+      if (fillRgb) {
+        const full = multiplyMatrices(viewport.transform, ctm);
+        const pt = applyMatrix(full, textMatrix[4], textMatrix[5]);
+        textColorSamples.push({ x: pt.x, y: pt.y, rgb: [fillRgb[0], fillRgb[1], fillRgb[2]] });
+      }
+      if (advanceArg !== undefined) {
+        const dx = estimateGlyphAdvance(advanceArg);
+        if (dx !== 0 && Number.isFinite(dx)) {
+          textMatrix = multiplyMatrices(textMatrix, [1, 0, 0, 1, dx, 0]);
+        }
+      }
     };
 
     const flushPending = (stroked: boolean, filled: boolean): void => {
@@ -596,11 +637,18 @@ export async function extractPageSpansAndPrimitives(
       const args = ops.argsArray[i];
 
       if (fn === OPS.save) {
-        stack.push({ ctm: [...ctm], fillRgb: fillRgb ? [...fillRgb] : null });
+        stack.push({
+          ctm: [...ctm],
+          fillRgb: fillRgb ? [...fillRgb] : null,
+          textFontSize,
+          textHorizScale,
+        });
       } else if (fn === OPS.restore) {
         const saved = stack.pop();
         ctm = saved?.ctm ?? [1, 0, 0, 1, 0, 0];
         fillRgb = saved ? saved.fillRgb : [0, 0, 0];
+        textFontSize = saved?.textFontSize ?? 10;
+        textHorizScale = saved?.textHorizScale ?? 100;
       } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
         ctm = multiplyMatrices(ctm, args as number[]);
       } else if (fn === OPS.setFillRGBColor && Array.isArray(args) && args.length >= 1) {
@@ -611,6 +659,12 @@ export async function extractPageSpansAndPrimitives(
         fillRgb = parseColorToRgb(args.slice(0, 4));
       } else if (fn === OPS.setFillTransparent) {
         fillRgb = null;
+      } else if (fn === OPS.setFont && Array.isArray(args) && args.length >= 2) {
+        const size = Number(args[1]);
+        if (Number.isFinite(size) && size !== 0) textFontSize = Math.abs(size);
+      } else if (fn === OPS.setHScale && Array.isArray(args) && args.length >= 1) {
+        const scaleVal = Number(args[0]);
+        if (Number.isFinite(scaleVal) && scaleVal > 0) textHorizScale = scaleVal;
       } else if (fn === OPS.beginText) {
         textMatrix = [1, 0, 0, 1, 0, 0];
         textLineMatrix = [1, 0, 0, 1, 0, 0];
@@ -640,9 +694,9 @@ export async function extractPageSpansAndPrimitives(
       ) {
         textLineMatrix = multiplyMatrices(textLineMatrix, [1, 0, 0, 1, 0, -textLeading]);
         textMatrix = [...textLineMatrix];
-        recordTextColor();
+        recordTextColor(Array.isArray(args) ? args[args.length - 1] : undefined);
       } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
-        recordTextColor();
+        recordTextColor(Array.isArray(args) ? args[0] : undefined);
       } else if (
         fn === OPS.paintImageXObject ||
         fn === OPS.paintInlineImageXObject ||

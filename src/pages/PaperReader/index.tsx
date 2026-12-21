@@ -12,11 +12,16 @@ import {
   openPdfFromBuffer,
   type PdfDocumentProxy,
 } from '../../lib/pdfEngine';
-import { findReferencesStart, getTranslatableBlocksForPage } from '../../lib/pdfLayout';
+import {
+  findReferencesStart,
+  getTranslatableBlocksForPage,
+  recomputeContinuationLinks,
+} from '../../lib/pdfLayout';
 import {
   deleteAnnotation,
   deletePaper,
   getAiArtifacts,
+  getPaperPdfBlob,
   listAnnotations,
   listPapers,
   saveAiArtifacts,
@@ -47,7 +52,6 @@ import {
 } from '../../services/readerService';
 import {
   fetchReaderAuthStatus,
-  hasReaderUnlockHint,
   lockReader,
   subscribeReaderAuthChange,
 } from '../../lib/readerAuth';
@@ -114,13 +118,127 @@ function buildBlocksContextMap(
   return contextMap;
 }
 
+function isEntryMatchingBlock(
+  entry: BlockTranslationEntry | undefined,
+  block: PageTextBlock,
+): entry is BlockTranslationEntry {
+  if (!entry || entry.status !== 'done') return false;
+  if (!entry.translation.trim()) return false;
+  return entry.sourceHash === hashSourceText(block.text);
+}
+
+function remapTranslationsForAuditedPage(
+  pageNumber: number,
+  nextBlocks: PageTextBlock[],
+  existingEntries: Record<string, BlockTranslationEntry>,
+): Record<string, BlockTranslationEntry> {
+  const prefix = `p${pageNumber}-`;
+  const byHash = new Map<string, BlockTranslationEntry[]>();
+
+  // Collect all prior entries belonging to this page keyed by sourceHash.
+  for (const [id, entry] of Object.entries(existingEntries)) {
+    if (!id.startsWith(prefix)) continue;
+    const key = entry.sourceHash || hashSourceText(entry.source);
+    const list = byHash.get(key) ?? [];
+    list.push(entry);
+    byHash.set(key, list);
+  }
+
+  // Prune all old keys for this page; only keep entries that match a post-audit block by sourceHash.
+  const next: Record<string, BlockTranslationEntry> = {};
+  for (const [id, entry] of Object.entries(existingEntries)) {
+    if (!id.startsWith(prefix)) next[id] = entry;
+  }
+
+  for (const block of nextBlocks) {
+    const hash = hashSourceText(block.text);
+    const candidates = byHash.get(hash);
+    if (!candidates?.length) continue;
+    // Prefer exact same blockId if present, else take the first matching entry.
+    const exactIdx = candidates.findIndex((c) => c.blockId === block.id);
+    const picked = exactIdx >= 0 ? candidates.splice(exactIdx, 1)[0] : candidates.shift()!;
+    next[block.id] = {
+      ...picked,
+      blockId: block.id,
+      sourceHash: hash,
+      source: block.text,
+    };
+  }
+  return next;
+}
+
+function applyReferencesAcrossPages(
+  pages: PageTextData[],
+  refStart: { pageNumber: number; blockIndex: number } | null,
+): PageTextData[] {
+  if (!refStart) return pages;
+  const appendixRe = /^(?:\d+(?:\.\d+)*\.?\s+|[A-Z]\.?\s+)?(?:appendix|supplementary(?:\s+(?:material|information|methods|data|text))?|supplemental(?:\s+(?:material|information|methods|data))?|supporting\s+information|extended\s+data|acknowledgments?|acknowledgements?|author\s+contributions?|funding|conflicts?\s+of\s+interest|competing\s+interests?|ethics\s+(?:statement|approval)|data\s+availability|附录|补充材料|致谢)\b/i;
+  let inRefs = false;
+  return pages.map((page) => {
+    const blocks = page.blocks ?? [];
+    if (!blocks.length) return page;
+    let changed = false;
+    const nextBlocks = blocks.map((b, idx) => {
+      if (!inRefs) {
+        if (page.pageNumber === refStart.pageNumber && idx === refStart.blockIndex) {
+          inRefs = true;
+        } else {
+          return b;
+        }
+      }
+      const trimmed = b.text.trim();
+      const isAppendixHeading =
+        b.role === 'appendix_heading'
+        || (appendixRe.test(trimmed) && trimmed.length <= 100 && !/[.?!。！？]$/.test(trimmed));
+      if (isAppendixHeading) {
+        inRefs = false;
+        if (b.role !== 'appendix_heading' || b.translatable !== true) {
+          changed = true;
+          return { ...b, role: 'appendix_heading' as const, translatable: true, protectReason: undefined };
+        }
+        return b;
+      }
+      if (
+        b.role !== 'header_footer'
+        && b.role !== 'formula'
+        && b.role !== 'table_cell'
+        && b.role !== 'figure_label'
+      ) {
+        if (b.role !== 'reference' || b.translatable !== false) {
+          changed = true;
+          return {
+            ...b,
+            role: 'reference' as const,
+            translatable: false,
+            protectReason: 'reference' as const,
+          };
+        }
+      }
+      return b;
+    });
+    return changed ? { ...page, blocks: nextBlocks } : page;
+  });
+}
+
 function deriveTranslationsByBlockId(
   saved: PaperAiArtifacts,
   pages: PageTextData[],
 ): Record<string, BlockTranslationEntry> {
+  const blockById = new Map<string, PageTextBlock>();
+  for (const page of pages) {
+    for (const block of page.blocks ?? []) {
+      blockById.set(block.id, block);
+    }
+  }
+
   if (saved.translationsByBlockId) {
     const normalized: Record<string, BlockTranslationEntry> = {};
     for (const [id, entry] of Object.entries(saved.translationsByBlockId)) {
+      const block = blockById.get(id);
+      if (block && entry.sourceHash && entry.sourceHash !== hashSourceText(block.text)) {
+        // Drop stale entries whose sourceHash no longer matches current layout block text.
+        continue;
+      }
       if (entry.status === 'translating' || entry.status === 'queued') {
         normalized[id] = {
           ...entry,
@@ -134,20 +252,16 @@ function deriveTranslationsByBlockId(
   }
 
   const derived: Record<string, BlockTranslationEntry> = {};
-  const blockById = new Map<string, PageTextBlock>();
-  for (const page of pages) {
-    for (const block of page.blocks ?? []) {
-      blockById.set(block.id, block);
-    }
-  }
-
   for (const paragraphs of Object.values(saved.bilingualPages)) {
     for (const item of paragraphs) {
       if (!item.blockId) continue;
-      const source = item.source || blockById.get(item.blockId)?.text || '';
+      const block = blockById.get(item.blockId);
+      const source = item.source || block?.text || '';
+      const hash = hashSourceText(source);
+      if (block && hash !== hashSourceText(block.text)) continue;
       derived[item.blockId] = {
         blockId: item.blockId,
-        sourceHash: hashSourceText(source),
+        sourceHash: hash,
         source,
         translation: item.translation,
         status: item.translation.trim() ? 'done' : 'idle',
@@ -176,7 +290,7 @@ function mirrorEntriesToBilingualPages(
     let idx = 0;
     for (const block of blocks) {
       const entry = entries[block.id];
-      if (!entry?.translation?.trim()) continue;
+      if (!isEntryMatchingBlock(entry, block)) continue;
       pairs.push({
         index: idx,
         blockId: block.id,
@@ -219,7 +333,9 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [scale, setScale] = useState(1.1);
   const [fitWidth, setFitWidth] = useState(true);
   const [viewMode, setViewMode] = useState<ReaderViewMode>('pdf');
-  const [leftDrawerOpen, setLeftDrawerOpen] = useState(true);
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(() => (
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
+  ));
   const [leftDrawerTab, setLeftDrawerTab] = useState<LeftDrawerTab>('outline');
   const [rightPanelOpen, setRightPanelOpen] = useState(() => (
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
@@ -249,10 +365,24 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const translationsByBlockIdRef = useRef<Record<string, BlockTranslationEntry>>({});
   const artifactsRef = useRef<PaperAiArtifacts | null>(null);
   const activePaperIdRef = useRef<string | null>(null);
+  const sessionSeqRef = useRef(0);
+  const pdfDocRef = useRef<PdfDocumentProxy | null>(null);
+  const annotationsRef = useRef<PaperAnnotation[]>([]);
   const currentPageRef = useRef(1);
   const [isGlossaryOpen, setIsGlossaryOpen] = useState(false);
   const [isGeneratingGlossary, setIsGeneratingGlossary] = useState(false);
   const [bilingualError, setBilingualError] = useState<string | null>(null);
+
+  const isCurrentSession = useCallback((targetPaperId: string, sessionSeq: number): boolean => (
+    sessionSeqRef.current === sessionSeq && activePaperIdRef.current === targetPaperId
+  ), []);
+
+  const scheduleDestroyDoc = useCallback((doc: PdfDocumentProxy | null) => {
+    if (!doc) return;
+    window.setTimeout(() => {
+      void doc.loadingTask.destroy().catch(() => {});
+    }, 0);
+  }, []);
 
   useEffect(() => {
     currentPageRef.current = currentPage;
@@ -266,6 +396,14 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     activePaperIdRef.current = activePaper?.id ?? null;
   }, [activePaper]);
 
+  useEffect(() => {
+    pdfDocRef.current = pdfDoc;
+  }, [pdfDoc]);
+
+  useEffect(() => {
+    annotationsRef.current = annotations;
+  }, [annotations]);
+
   const cancelActiveTranslation = useCallback(() => {
     cancelFullTranslateRef.current = true;
     const controller = translateAbortRef.current;
@@ -276,7 +414,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   }, []);
 
   useEffect(() => () => {
+    sessionSeqRef.current += 1;
     cancelActiveTranslation();
+    const doc = pdfDocRef.current;
+    pdfDocRef.current = null;
+    if (doc) {
+      void doc.loadingTask.destroy().catch(() => {});
+    }
   }, [cancelActiveTranslation]);
 
   const updateTranslationsMap = useCallback((
@@ -301,57 +445,110 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   }, []);
 
   const openStoredPaper = useCallback(async (paper: StoredPaper) => {
+    const nextSeq = ++sessionSeqRef.current;
     cancelActiveTranslation();
+    const prevDoc = pdfDocRef.current;
     setImportError(null);
     setPanelError(null);
     setBilingualError(null);
     setIsTranslatingPage(null);
     setActiveTranslatingPages(new Set());
     setFullTranslateProgress(null);
+    setIsGeneratingGuide(false);
+    setIsGeneratingMindMap(false);
+    setIsChatPending(false);
+    setIsTranslatingText(false);
+    setIsGeneratingGlossary(false);
 
+    let openedDoc: PdfDocumentProxy | null = null;
     try {
-      const buffer = await paper.pdfBlob.arrayBuffer();
+      const pdfBlob = paper.pdfBlob instanceof Blob ? paper.pdfBlob : await getPaperPdfBlob(paper.id);
+      if (sessionSeqRef.current !== nextSeq) return;
+      if (!pdfBlob) {
+        throw new Error('Stored PDF file is missing. Please re-import this paper.');
+      }
+      const buffer = await pdfBlob.arrayBuffer();
+      if (sessionSeqRef.current !== nextSeq) return;
       const doc = await openPdfFromBuffer(buffer);
+      openedDoc = doc;
+      if (sessionSeqRef.current !== nextSeq) {
+        void doc.loadingTask.destroy().catch(() => {});
+        return;
+      }
+
       const [toc, savedAnnotations, savedArtifacts] = await Promise.all([
         extractOutline(doc),
         listAnnotations(paper.id),
         getAiArtifacts(paper.id),
       ]);
+      if (sessionSeqRef.current !== nextSeq) {
+        void doc.loadingTask.destroy().catch(() => {});
+        return;
+      }
 
       const needsBlocks = !paper.extractedPages?.length || paper.extractedPages[0]?.blocksVersion !== BLOCKS_VERSION;
+      const layoutVersionMismatch = savedArtifacts.layoutVersion !== BLOCKS_VERSION;
+      const hasStaleTranslations =
+        Object.keys(savedArtifacts.bilingualPages).length > 0
+        || Object.keys(savedArtifacts.translationsByBlockId ?? {}).length > 0
+        || layoutVersionMismatch;
+
       const initialPages = paper.extractedPages ?? [];
-      const initialTranslations = needsBlocks ? {} : deriveTranslationsByBlockId(savedArtifacts, initialPages);
+      let effectiveArtifacts = savedArtifacts;
+      let initialTranslations: Record<string, BlockTranslationEntry>;
+
+      if (needsBlocks || layoutVersionMismatch) {
+        initialTranslations = {};
+        if (hasStaleTranslations) {
+          effectiveArtifacts = {
+            ...savedArtifacts,
+            bilingualPages: {},
+            translationsByBlockId: {},
+            layoutVersion: BLOCKS_VERSION,
+          };
+        }
+      } else {
+        initialTranslations = deriveTranslationsByBlockId(savedArtifacts, initialPages);
+      }
 
       activePaperIdRef.current = paper.id;
-      artifactsRef.current = savedArtifacts;
+      artifactsRef.current = effectiveArtifacts;
       translationsByBlockIdRef.current = initialTranslations;
 
       setPdfDoc(doc);
-      setActivePaper(paper);
+      pdfDocRef.current = doc;
+      setActivePaper({ ...paper, pdfBlob: undefined });
       setAnnotations(savedAnnotations);
-      setArtifacts(savedArtifacts);
+      setArtifacts(effectiveArtifacts);
       setTranslationsByBlockId(initialTranslations);
       setCurrentPage(Math.min(Math.max(1, paper.lastPage || 1), doc.numPages));
       setOutline(toc);
       setPagesText(initialPages);
       setSearchParams({ paper: paper.id }, { replace: true });
 
+      if (prevDoc && prevDoc !== doc) {
+        scheduleDestroyDoc(prevDoc);
+      }
+
+      // Always clear stale layoutVersion artifacts unconditionally even if blocks are already current.
+      if (!needsBlocks && layoutVersionMismatch && hasStaleTranslations) {
+        await saveAiArtifacts(effectiveArtifacts);
+        if (!isCurrentSession(paper.id, nextSeq)) return;
+      }
+
       // Extract text & spatial blocks lazily if not yet cached or older layout version
       if (needsBlocks) {
         const extracted = await extractDocumentLayout(doc, toc);
-        if (activePaperIdRef.current !== paper.id) return;
+        if (!isCurrentSession(paper.id, nextSeq)) return;
 
         setPagesText(extracted);
         if (!toc.length) setOutline(detectHeadingOutline(extracted));
-        await savePaper({ ...paper, pageCount: doc.numPages, extractedPages: extracted });
+        await savePaper({ ...paper, pdfBlob: undefined, pageCount: doc.numPages, extractedPages: extracted });
+        if (!isCurrentSession(paper.id, nextSeq)) return;
 
-        const hasStaleTranslations =
-          Object.keys(savedArtifacts.bilingualPages).length > 0
-          || Object.keys(savedArtifacts.translationsByBlockId ?? {}).length > 0
-          || savedArtifacts.layoutVersion !== BLOCKS_VERSION;
         if (hasStaleTranslations) {
           const cleared: PaperAiArtifacts = {
-            ...savedArtifacts,
+            ...(artifactsRef.current?.paperId === paper.id ? artifactsRef.current : effectiveArtifacts),
             bilingualPages: {},
             translationsByBlockId: {},
             layoutVersion: BLOCKS_VERSION,
@@ -366,9 +563,14 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         setOutline(detectHeadingOutline(paper.extractedPages!));
       }
     } catch (error) {
-      setImportError(error instanceof Error ? error.message : 'Unable to open PDF document.');
+      if (openedDoc && openedDoc !== pdfDocRef.current) {
+        void openedDoc.loadingTask.destroy().catch(() => {});
+      }
+      if (sessionSeqRef.current === nextSeq) {
+        setImportError(error instanceof Error ? error.message : 'Unable to open PDF document.');
+      }
     }
-  }, [cancelActiveTranslation, setSearchParams]);
+  }, [cancelActiveTranslation, isCurrentSession, scheduleDestroyDoc, setSearchParams]);
 
   // Initial load + deep link support (?paper= or ?import=)
   useEffect(() => {
@@ -470,27 +672,37 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   const handleDeletePaper = async (id: string) => {
     if (activePaper?.id === id) {
+      sessionSeqRef.current += 1;
       cancelActiveTranslation();
+      const docToClose = pdfDocRef.current;
+      pdfDocRef.current = null;
       activePaperIdRef.current = null;
+      artifactsRef.current = null;
       translationsByBlockIdRef.current = {};
       setTranslationsByBlockId({});
+      setArtifacts(null);
       setActivePaper(null);
       setPdfDoc(null);
+      scheduleDestroyDoc(docToClose);
     }
     await deletePaper(id);
     await refreshLibrary();
   };
 
   const handleBackToLibrary = async () => {
+    sessionSeqRef.current += 1;
     cancelActiveTranslation();
-    const docToClose = pdfDoc;
+    const docToClose = pdfDocRef.current;
+    pdfDocRef.current = null;
     const paperToSave = activePaper;
     activePaperIdRef.current = null;
+    artifactsRef.current = null;
     setIsTranslatingPage(null);
     setActiveTranslatingPages(new Set());
     setFullTranslateProgress(null);
     translationsByBlockIdRef.current = {};
     setTranslationsByBlockId({});
+    setArtifacts(null);
     // Unmount PDF consumers before tearing down the worker to avoid sendWithPromise on null transport.
     setPdfDoc(null);
     setActivePaper(null);
@@ -499,9 +711,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       await updatePaperProgress(paperToSave.id, currentPage);
       await refreshLibrary();
     }
-    window.setTimeout(() => {
-      void docToClose?.loadingTask.destroy().catch(() => {});
-    }, 0);
+    scheduleDestroyDoc(docToClose);
   };
 
   const handleVisiblePageChange = useCallback((page: number) => {
@@ -528,11 +738,15 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     setJumpRequest((prev) => ({ page, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
 
+  const isScannedPdf = useMemo(
+    () => pagesText.length > 0 && pagesText.every((p) => (p.blocks?.length ?? 0) === 0),
+    [pagesText],
+  );
   const contextExcerpt = useMemo(() => buildContextExcerpt(pagesText), [pagesText]);
   const refStart = useMemo(() => findReferencesStart(pagesText, outline), [pagesText, outline]);
   const allBlocksContext = useMemo(() => buildBlocksContextMap(pagesText), [pagesText]);
   const translatablePageNumbers = useMemo(() => {
-    if (!pdfDoc) return [];
+    if (!pdfDoc || isScannedPdf) return [];
     const pages: number[] = [];
     for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
       if (getTranslatableBlocksForPage(pagesText, outline, pageNum).length > 0) {
@@ -540,13 +754,26 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       }
     }
     return pages;
-  }, [pdfDoc, pagesText, outline]);
+  }, [pdfDoc, isScannedPdf, pagesText, outline]);
 
-  const persistArtifacts = useCallback(async (next: PaperAiArtifacts) => {
+  const handleComputedFitScale = useCallback((computed: number) => {
+    setScale(computed);
+  }, []);
+
+  const updateArtifactsForPaper = useCallback(async (
+    targetPaperId: string,
+    sessionSeq: number,
+    updater: (prev: PaperAiArtifacts) => PaperAiArtifacts,
+  ): Promise<PaperAiArtifacts | null> => {
+    if (!isCurrentSession(targetPaperId, sessionSeq)) return null;
+    const current = artifactsRef.current;
+    if (!current || current.paperId !== targetPaperId) return null;
+    const next = updater(current);
     artifactsRef.current = next;
     setArtifacts(next);
     await saveAiArtifacts(next);
-  }, []);
+    return next;
+  }, [isCurrentSession]);
 
   const handleCreateAnnotation = async (payload: {
     page: number;
@@ -578,13 +805,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   };
 
-  const handleUpdateAnnotationNote = async (id: string, note: string) => {
-    const target = annotations.find((a) => a.id === id);
+  const handleUpdateAnnotationNote = useCallback(async (id: string, note: string) => {
+    const target = annotationsRef.current.find((a) => a.id === id);
     if (!target) return;
     const updated: PaperAnnotation = { ...target, note, updatedAt: new Date().toISOString() };
     setAnnotations((prev) => prev.map((a) => (a.id === id ? updated : a)));
     await saveAnnotation(updated);
-  };
+  }, []);
 
   const handleDeleteAnnotation = async (id: string) => {
     setAnnotations((prev) => prev.filter((a) => a.id !== id));
@@ -592,28 +819,39 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   };
 
   const handleRunTranslate = async (overrideSource?: string) => {
-    if (!activePaper) return;
+    if (!activePaper || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     const raw = overrideSource ?? translateSource;
     const prepared = paragraphStitching ? stitchSelectedText(raw) : raw.trim();
     if (!prepared) return;
     setPanelError(null);
     setIsTranslatingText(true);
     try {
-      const result = await requestSingleTranslation(activePaper.title, prepared);
+      const result = await requestSingleTranslation(targetTitle, prepared);
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setTranslateResult(result);
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setPanelError(error instanceof Error ? error.message : 'Translation failed.');
     } finally {
-      setIsTranslatingText(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsTranslatingText(false);
+      }
     }
   };
 
   const handleTranslateSelectionInline = async (rawSelection: string): Promise<string> => {
-    if (!activePaper) return '';
+    if (!activePaper || isScannedPdf) return '';
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     const text = paragraphStitching ? stitchSelectedText(rawSelection) : rawSelection.trim();
     if (!text) return '';
     setTranslateSource(text);
-    const result = await requestSingleTranslation(activePaper.title, text);
+    const result = await requestSingleTranslation(targetTitle, text);
+    if (!isCurrentSession(targetPaperId, sessionSeq)) return '';
     setTranslateResult(result);
     return result;
   };
@@ -629,7 +867,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   };
 
   const handleExplainSelection = async (rawSelection: string, page: number) => {
-    if (!activePaper || !artifacts || isChatPending) return;
+    if (!activePaper || !artifactsRef.current || isChatPending || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     const text = stitchSelectedText(rawSelection);
     setRightPanelTab('ai');
     setRightPanelOpen(true);
@@ -643,34 +884,45 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       quote: text,
       createdAt: new Date().toISOString(),
     };
-    const nextWithUser: PaperAiArtifacts = {
-      ...artifacts,
-      chatMessages: [...artifacts.chatMessages, userMsg],
-    };
-    setArtifacts(nextWithUser);
+    await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+      ...prev,
+      chatMessages: [...prev.chatMessages, userMsg],
+    }));
 
     try {
       const pageExcerpt = pagesText.find((p) => p.pageNumber === page)?.text || contextExcerpt;
-      const answer = await requestSelectionExplain(activePaper.title, text, `[Page ${page}]\n${pageExcerpt.slice(0, 6000)}`);
+      const answer = await requestSelectionExplain(targetTitle, text, `[Page ${page}]\n${pageExcerpt.slice(0, 6000)}`);
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       const aiMsg = {
         id: `msg-${crypto.randomUUID()}`,
         role: 'assistant' as const,
         content: answer,
         createdAt: new Date().toISOString(),
       };
-      await persistArtifacts({ ...nextWithUser, chatMessages: [...nextWithUser.chatMessages, aiMsg] });
+      await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+        ...prev,
+        chatMessages: [...prev.chatMessages, aiMsg],
+      }));
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setPanelError(error instanceof Error ? error.message : 'Failed to explain selection.');
     } finally {
-      setIsChatPending(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsChatPending(false);
+      }
     }
   };
 
   const handleSendChat = async (question: string) => {
-    if (!activePaper || !artifacts || isChatPending) return;
+    const currentArtifacts = artifactsRef.current;
+    if (!activePaper || !currentArtifacts || isChatPending || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
+    const currentSelection = attachedSelection;
     setPanelError(null);
     setIsChatPending(true);
-    const history = artifacts.chatMessages
+    const history = currentArtifacts.chatMessages
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .slice(-6)
       .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
@@ -679,23 +931,23 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       id: `msg-${crypto.randomUUID()}`,
       role: 'user' as const,
       content: question,
-      ...(attachedSelection ? { quote: attachedSelection } : {}),
+      ...(currentSelection ? { quote: currentSelection } : {}),
       createdAt: new Date().toISOString(),
     };
-    const nextWithUser: PaperAiArtifacts = {
-      ...artifacts,
-      chatMessages: [...artifacts.chatMessages, userMsg],
-    };
-    setArtifacts(nextWithUser);
+    await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+      ...prev,
+      chatMessages: [...prev.chatMessages, userMsg],
+    }));
 
     try {
       const answer = await requestPaperChat(
-        activePaper.title,
+        targetTitle,
         question,
         contextExcerpt,
-        attachedSelection || undefined,
+        currentSelection || undefined,
         history,
       );
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setAttachedSelection('');
       const aiMsg = {
         id: `msg-${crypto.randomUUID()}`,
@@ -703,76 +955,118 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         content: answer,
         createdAt: new Date().toISOString(),
       };
-      await persistArtifacts({ ...nextWithUser, chatMessages: [...nextWithUser.chatMessages, aiMsg] });
+      await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+        ...prev,
+        chatMessages: [...prev.chatMessages, aiMsg],
+      }));
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setPanelError(error instanceof Error ? error.message : 'AI Q&A failed.');
     } finally {
-      setIsChatPending(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsChatPending(false);
+      }
     }
   };
 
   const handleGenerateGuide = async () => {
-    if (!activePaper || !artifacts || isGeneratingGuide) return;
+    if (!activePaper || !artifactsRef.current || isGeneratingGuide || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     setPanelError(null);
     setIsGeneratingGuide(true);
     try {
-      const guide = await requestPaperGuide(activePaper.title, contextExcerpt);
-      await persistArtifacts({ ...artifacts, guide });
+      const guide = await requestPaperGuide(targetTitle, contextExcerpt);
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
+      await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({ ...prev, guide }));
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setPanelError(error instanceof Error ? error.message : 'Failed to generate AI guide.');
     } finally {
-      setIsGeneratingGuide(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsGeneratingGuide(false);
+      }
     }
   };
 
   const handleGenerateMindMap = async () => {
-    if (!activePaper || !artifacts || isGeneratingMindMap) return;
+    if (!activePaper || !artifactsRef.current || isGeneratingMindMap || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     setPanelError(null);
     setIsGeneratingMindMap(true);
     try {
-      const mindMap = await requestPaperMindMap(activePaper.title, contextExcerpt);
-      await persistArtifacts({ ...artifacts, mindMap });
+      const mindMap = await requestPaperMindMap(targetTitle, contextExcerpt);
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
+      await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({ ...prev, mindMap }));
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setPanelError(error instanceof Error ? error.message : 'Failed to generate mind map.');
     } finally {
-      setIsGeneratingMindMap(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsGeneratingMindMap(false);
+      }
     }
   };
 
-  const ensurePaperGlossary = async (baseArtifacts: PaperAiArtifacts): Promise<PaperAiArtifacts> => {
-    if (!activePaper || baseArtifacts.glossary?.terms.length) return baseArtifacts;
+  const ensurePaperGlossary = useCallback(async (
+    targetPaper: StoredPaper,
+    sessionSeq: number,
+    signal?: AbortSignal,
+  ): Promise<PaperAiArtifacts | null> => {
+    if (!isCurrentSession(targetPaper.id, sessionSeq)) return null;
+    const current = artifactsRef.current;
+    if (!current || current.paperId !== targetPaper.id) return null;
+    if (current.glossary?.terms.length || !contextExcerpt.trim()) return current;
     setIsGeneratingGlossary(true);
     try {
-      const glossary = await requestPaperGlossary(activePaper.title, contextExcerpt);
-      const next: PaperAiArtifacts = { ...baseArtifacts, glossary };
-      await persistArtifacts(next);
-      return next;
+      const glossary = await requestPaperGlossary(targetPaper.title, contextExcerpt, signal);
+      if (signal?.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return null;
+      return await updateArtifactsForPaper(targetPaper.id, sessionSeq, (prev) => ({ ...prev, glossary }));
     } catch {
-      return baseArtifacts;
+      if (signal?.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return null;
+      return artifactsRef.current?.paperId === targetPaper.id ? artifactsRef.current : current;
     } finally {
-      setIsGeneratingGlossary(false);
+      if (isCurrentSession(targetPaper.id, sessionSeq)) {
+        setIsGeneratingGlossary(false);
+      }
     }
-  };
+  }, [contextExcerpt, isCurrentSession, updateArtifactsForPaper]);
 
   const handleRegenerateGlossary = async () => {
-    if (!activePaper || !artifacts || isGeneratingGlossary) return;
+    if (!activePaper || !artifactsRef.current || isGeneratingGlossary || isScannedPdf) return;
+    const targetPaperId = activePaper.id;
+    const targetTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
     setIsGeneratingGlossary(true);
     try {
-      const glossary = await requestPaperGlossary(activePaper.title, contextExcerpt);
-      await persistArtifacts({ ...artifacts, glossary });
+      const glossary = await requestPaperGlossary(targetTitle, contextExcerpt);
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
+      await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({ ...prev, glossary }));
     } catch (error) {
+      if (!isCurrentSession(targetPaperId, sessionSeq)) return;
       setBilingualError(error instanceof Error ? error.message : 'Failed to extract glossary.');
     } finally {
-      setIsGeneratingGlossary(false);
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
+        setIsGeneratingGlossary(false);
+      }
     }
   };
 
-  const handleSaveGlossary = async (nextGlossary: PaperGlossary) => {
-    if (!artifacts) return;
-    await persistArtifacts({ ...artifacts, glossary: nextGlossary });
-  };
+  const handleSaveGlossary = useCallback(async (nextGlossary: PaperGlossary) => {
+    const targetPaperId = activePaperIdRef.current;
+    const sessionSeq = sessionSeqRef.current;
+    if (!targetPaperId || !artifactsRef.current) return;
+    await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({ ...prev, glossary: nextGlossary }));
+  }, [updateArtifactsForPaper]);
 
   const runBlockTranslationQueue = useCallback(async (params: {
+    targetPaper: StoredPaper;
+    sessionSeq: number;
+    controller: AbortController;
+    effectivePages: PageTextData[];
     tasks: ResilientTranslationTask[];
     blockLookup: Map<string, PageTextBlock>;
     concurrency?: number;
@@ -781,34 +1075,29 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     targetPages?: number[];
     pageBlockMap?: Map<number, PageTextBlock[]>;
   }) => {
-    const paper = activePaper;
-    const baseArtifacts = artifactsRef.current;
-    if (!paper || !baseArtifacts || !params.tasks.length) return;
-
-    const targetPaperId = paper.id;
-    const targetPaperTitle = paper.title;
-    cancelFullTranslateRef.current = false;
-    const controller = new AbortController();
-    translateAbortRef.current = controller;
-    isTranslatingBlocksRef.current = true;
+    const { targetPaper, sessionSeq, controller, effectivePages } = params;
+    const targetPaperId = targetPaper.id;
+    const targetPaperTitle = targetPaper.title;
+    if (!params.tasks.length) return;
 
     const failedIds = new Set<string>();
     const touchedPages = new Set<number>(params.tasks.map((t) => t.pageNumber));
     const pageBlockMap = params.pageBlockMap ?? new Map<number, PageTextBlock[]>();
 
+    const isStopped = () =>
+      controller.signal.aborted || cancelFullTranslateRef.current || !isCurrentSession(targetPaperId, sessionSeq);
+
     const computeDonePages = (entries: Record<string, BlockTranslationEntry>): number => {
       if (!params.targetPages) return 0;
       return params.targetPages.filter((p) => {
         const blocks = pageBlockMap.get(p) ?? [];
-        return blocks.length > 0 && blocks.every((b) => entries[b.id]?.status === 'done' && Boolean(entries[b.id]?.translation?.trim()));
+        return blocks.length > 0 && blocks.every((b) => isEntryMatchingBlock(entries[b.id], b));
       }).length;
     };
 
     try {
-      const withGlossary = await ensurePaperGlossary(baseArtifacts);
-      if (controller.signal.aborted || cancelFullTranslateRef.current || activePaperIdRef.current !== targetPaperId) {
-        return;
-      }
+      const withGlossary = await ensurePaperGlossary(targetPaper, sessionSeq, controller.signal);
+      if (!withGlossary || isStopped()) return;
       const glossaryOpt = withGlossary.glossary;
 
       if (params.trackFullProgress && params.targetPages) {
@@ -823,27 +1112,27 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         concurrency: params.concurrency ?? 3,
         getPriorityPage: () => currentPageRef.current,
         signal: controller.signal,
-        isCancelled: () => cancelFullTranslateRef.current || activePaperIdRef.current !== targetPaperId,
+        isCancelled: isStopped,
         translateBatch: (items, signal) => requestKeyedParagraphTranslationsDetailed(targetPaperTitle, items, {
           domain: glossaryOpt?.domain,
           glossary: glossaryOpt?.terms,
           signal,
         }),
         onBlockStatus: (_pageNumber, blockIds, status, error) => {
-          if (activePaperIdRef.current !== targetPaperId) return;
+          if (!isCurrentSession(targetPaperId, sessionSeq)) return;
           updateTranslationsMap((prev) => {
             const next = { ...prev };
             const now = new Date().toISOString();
             for (const blockId of blockIds) {
               const block = params.blockLookup.get(blockId);
               const existing = prev[blockId];
-              const source = existing?.source || block?.text || '';
+              const source = block?.text ?? existing?.source ?? '';
               if (status === 'translating') {
                 next[blockId] = {
                   blockId,
-                  sourceHash: existing?.sourceHash || hashSourceText(source),
+                  sourceHash: hashSourceText(source),
                   source,
-                  translation: existing?.translation ?? '',
+                  translation: existing?.sourceHash === hashSourceText(source) ? (existing?.translation ?? '') : '',
                   status: 'translating',
                   ...(existing?.manualOverride || params.manualOverride ? { manualOverride: true } : {}),
                   updatedAt: now,
@@ -851,9 +1140,9 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
               } else if (status === 'error') {
                 next[blockId] = {
                   blockId,
-                  sourceHash: existing?.sourceHash || hashSourceText(source),
+                  sourceHash: hashSourceText(source),
                   source,
-                  translation: existing?.translation ?? '',
+                  translation: existing?.sourceHash === hashSourceText(source) ? (existing?.translation ?? '') : '',
                   status: 'error',
                   error: error ?? existing?.error ?? 'Translation failed',
                   ...(existing?.manualOverride || params.manualOverride ? { manualOverride: true } : {}),
@@ -865,7 +1154,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
           });
         },
         onBatchDone: async (pageNumber, partialMap) => {
-          if (activePaperIdRef.current !== targetPaperId || controller.signal.aborted) return;
+          if (isStopped()) return;
           const now = new Date().toISOString();
           const nextEntries = updateTranslationsMap((prev) => {
             const next = { ...prev };
@@ -888,21 +1177,14 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             return next;
           });
 
-          const latestArtifacts = artifactsRef.current ?? withGlossary;
-          const nextBilingualPages = mirrorEntriesToBilingualPages(
-            latestArtifacts.bilingualPages,
-            pagesText,
-            nextEntries,
-            [pageNumber],
-          );
-          await persistArtifacts({
-            ...latestArtifacts,
-            bilingualPages: nextBilingualPages,
+          await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+            ...prev,
+            bilingualPages: mirrorEntriesToBilingualPages(prev.bilingualPages, effectivePages, nextEntries, [pageNumber]),
             translationsByBlockId: nextEntries,
             layoutVersion: BLOCKS_VERSION,
-          });
+          }));
 
-          if (params.trackFullProgress && params.targetPages) {
+          if (params.trackFullProgress && params.targetPages && isCurrentSession(targetPaperId, sessionSeq)) {
             setFullTranslateProgress({
               done: computeDonePages(nextEntries),
               total: params.targetPages.length,
@@ -910,7 +1192,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
           }
         },
         onBlockError: async (_pageNumber, blockId, errorMessage) => {
-          if (activePaperIdRef.current !== targetPaperId || controller.signal.aborted) return;
+          if (isStopped()) return;
           failedIds.add(blockId);
           const now = new Date().toISOString();
           const nextEntries = updateTranslationsMap((prev) => {
@@ -924,7 +1206,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                 blockId,
                 sourceHash: hashSourceText(source),
                 source,
-                translation: existing?.translation ?? '',
+                translation: existing?.sourceHash === hashSourceText(source) ? (existing?.translation ?? '') : '',
                 status: 'error',
                 error: errorMessage,
                 ...(isManual ? { manualOverride: true } : {}),
@@ -933,25 +1215,23 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             };
           });
 
-          const latestArtifacts = artifactsRef.current ?? withGlossary;
-          await persistArtifacts({
-            ...latestArtifacts,
+          await updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+            ...prev,
             translationsByBlockId: nextEntries,
             layoutVersion: BLOCKS_VERSION,
-          });
+          }));
         },
       });
 
-      if (failedIds.size > 0 && activePaperIdRef.current === targetPaperId && !controller.signal.aborted) {
+      if (failedIds.size > 0 && !isStopped()) {
         setBilingualError(`${failedIds.size} 个段落翻译失败，可点击“重试失败 (${failedIds.size})”或单独重试。`);
       }
     } catch (error) {
-      if (!isAbortError(error) && activePaperIdRef.current === targetPaperId) {
+      if (!isAbortError(error) && isCurrentSession(targetPaperId, sessionSeq)) {
         setBilingualError(error instanceof Error ? error.message : 'Translation failed.');
       }
     } finally {
-      // Clear any lingering translating/queued state after completion or abort.
-      if (activePaperIdRef.current === targetPaperId) {
+      if (isCurrentSession(targetPaperId, sessionSeq)) {
         const cur = translationsByBlockIdRef.current;
         const needsReset = Object.values(cur).some((e) => e.status === 'translating' || e.status === 'queued');
         if (needsReset) {
@@ -967,45 +1247,36 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             }
             return next;
           });
-          const latestArtifacts = artifactsRef.current;
-          if (latestArtifacts) {
-            const nextBilingual = mirrorEntriesToBilingualPages(
-              latestArtifacts.bilingualPages,
-              pagesText,
-              resetEntries,
-              touchedPages,
-            );
-            void persistArtifacts({
-              ...latestArtifacts,
-              bilingualPages: nextBilingual,
-              translationsByBlockId: resetEntries,
-              layoutVersion: BLOCKS_VERSION,
-            });
-          }
+          void updateArtifactsForPaper(targetPaperId, sessionSeq, (prev) => ({
+            ...prev,
+            bilingualPages: mirrorEntriesToBilingualPages(prev.bilingualPages, effectivePages, resetEntries, touchedPages),
+            translationsByBlockId: resetEntries,
+            layoutVersion: BLOCKS_VERSION,
+          }));
         }
       }
-      if (translateAbortRef.current === controller) {
-        translateAbortRef.current = null;
-      }
-      isTranslatingBlocksRef.current = false;
     }
-  }, [activePaper, pagesText, persistArtifacts, updateTranslationsMap]);
+  }, [ensurePaperGlossary, isCurrentSession, updateArtifactsForPaper, updateTranslationsMap]);
 
-  const ensurePagesLayoutAudited = useCallback(async (targetPages: number[]): Promise<PageTextData[]> => {
-    const paper = activePaper;
-    if (!paper) return pagesText;
+  const ensurePagesLayoutAudited = useCallback(async (
+    targetPages: number[],
+    targetPaper: StoredPaper,
+    sessionSeq: number,
+    signal: AbortSignal,
+  ): Promise<PageTextData[]> => {
+    const basePages = pagesText;
     const toAudit = targetPages
-      .map((p) => pagesText.find((pg) => pg.pageNumber === p))
+      .map((p) => basePages.find((pg) => pg.pageNumber === p))
       .filter((pg): pg is PageTextData =>
         Boolean(
           pg &&
           !pg.hasStructTree &&
           !pg.aiAudited &&
           (pg.blocks?.length ?? 0) >= 2 &&
-          getTranslatableBlocksForPage(pagesText, outline, pg.pageNumber).length > 0,
+          getTranslatableBlocksForPage(basePages, outline, pg.pageNumber).length > 0,
         ),
       );
-    if (!toAudit.length) return pagesText;
+    if (!toAudit.length) return basePages;
 
     const updatedByPage = new Map<number, PageTextData>();
     const queue = [...toAudit];
@@ -1015,55 +1286,96 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         while (queue.length > 0) {
           const pg = queue.shift();
           if (!pg) break;
-          if (activePaperIdRef.current !== paper.id) return;
+          if (signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return;
           try {
             const payload = buildLayoutAuditPayload(pg);
             if (payload.length < 2) continue;
-            const audit = await requestPageLayoutAudit(paper.title, pg.pageNumber, payload);
-            if (activePaperIdRef.current !== paper.id) return;
+            const audit = await requestPageLayoutAudit(targetPaper.title, pg.pageNumber, payload, signal);
+            if (signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return;
             const audited = applyLayoutAuditResult(pg, audit);
-            if (refStart && audited.pageNumber >= refStart.pageNumber && audited.blocks?.length) {
-              let inRefs = audited.pageNumber > refStart.pageNumber;
-              audited.blocks = audited.blocks.map((b, idx) => {
-                if (!inRefs && audited.pageNumber === refStart.pageNumber && idx >= refStart.blockIndex) {
-                  inRefs = true;
-                }
-                if (inRefs && b.role === 'appendix_heading') {
-                  inRefs = false;
-                }
-                if (inRefs && b.role !== 'header_footer' && b.role !== 'formula' && b.role !== 'table_cell' && b.role !== 'figure_label') {
-                  return { ...b, role: 'reference', translatable: false, protectReason: 'reference' };
-                }
-                return b;
-              });
-            }
             updatedByPage.set(pg.pageNumber, audited);
           } catch {
+            if (signal.aborted) return;
             // Gracefully fall back to Layer 2 geometric layout on audit failure.
           }
         }
       }),
     );
 
-    if (!updatedByPage.size || activePaperIdRef.current !== paper.id) return pagesText;
-    const nextPages = pagesText.map((pg) => updatedByPage.get(pg.pageNumber) ?? pg);
+    if (!updatedByPage.size || signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) {
+      return basePages;
+    }
+
+    let nextPages = basePages.map((pg) => updatedByPage.get(pg.pageNumber) ?? pg);
+    // Recompute document-level references boundary + appendix resumption + continuation links.
+    const nextRefStart = findReferencesStart(nextPages, outline);
+    nextPages = applyReferencesAcrossPages(nextPages, nextRefStart);
+    recomputeContinuationLinks(nextPages, false);
+
     setPagesText(nextPages);
+
+    // Remap existing translationsByBlockId for audited pages by sourceHash & prune stale keys.
+    const auditedPageNumbers = Array.from(updatedByPage.keys());
+    const remappedEntries = updateTranslationsMap((prev) => {
+      let current = prev;
+      for (const pageNum of auditedPageNumbers) {
+        const pg = nextPages.find((p) => p.pageNumber === pageNum);
+        current = remapTranslationsForAuditedPage(pageNum, pg?.blocks ?? [], current);
+      }
+      return current;
+    });
+
+    await updateArtifactsForPaper(targetPaper.id, sessionSeq, (prev) => ({
+      ...prev,
+      bilingualPages: mirrorEntriesToBilingualPages(prev.bilingualPages, nextPages, remappedEntries, auditedPageNumbers),
+      translationsByBlockId: remappedEntries,
+      layoutVersion: BLOCKS_VERSION,
+    }));
+
     try {
-      await savePaper({ ...paper, extractedPages: nextPages });
+      await savePaper({ ...targetPaper, pdfBlob: undefined, extractedPages: nextPages });
     } catch {
       // Ignore transient IndexedDB write failures.
     }
     return nextPages;
-  }, [activePaper, outline, pagesText, refStart]);
+  }, [isCurrentSession, outline, pagesText, updateArtifactsForPaper, updateTranslationsMap]);
+
+  const withTranslationLock = useCallback(async (
+    setup: (targetPaper: StoredPaper, sessionSeq: number, controller: AbortController) => Promise<void>,
+  ) => {
+    const paper = activePaper;
+    if (!paper || !artifactsRef.current || isTranslatingBlocksRef.current || isScannedPdf) return;
+    const sessionSeq = sessionSeqRef.current;
+    cancelFullTranslateRef.current = false;
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    isTranslatingBlocksRef.current = true;
+    try {
+      await setup(paper, sessionSeq, controller);
+    } finally {
+      if (translateAbortRef.current === controller) {
+        translateAbortRef.current = null;
+      }
+      isTranslatingBlocksRef.current = false;
+      if (isCurrentSession(paper.id, sessionSeq)) {
+        setIsTranslatingPage(null);
+        setActiveTranslatingPages(new Set());
+        setFullTranslateProgress(null);
+      }
+    }
+  }, [activePaper, isCurrentSession, isScannedPdf]);
 
   const runTranslationTasks = useCallback(async (
+    targetPaper: StoredPaper,
+    sessionSeq: number,
+    controller: AbortController,
     targetPages: number[],
     trackFullProgress: boolean,
     forceRetranslate = false,
   ) => {
-    if (!activePaper || !artifactsRef.current) return;
-    const effectivePages = await ensurePagesLayoutAudited(targetPages);
-    if (!activePaper || !artifactsRef.current) return;
+    if (controller.signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return;
+    const effectivePages = await ensurePagesLayoutAudited(targetPages, targetPaper, sessionSeq, controller.signal);
+    if (controller.signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return;
     const effectiveContext = buildBlocksContextMap(effectivePages);
 
     const tasks: ResilientTranslationTask[] = [];
@@ -1079,10 +1391,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
       const pendingBlocks = forceRetranslate
         ? blocks
-        : blocks.filter((b) => {
-          const entry = currentEntries[b.id];
-          return !(entry?.status === 'done' && entry.translation.trim());
-        });
+        : blocks.filter((b) => !isEntryMatchingBlock(currentEntries[b.id], b));
 
       for (const batch of buildBlockBatches(pendingBlocks, 5, 3_200, effectiveContext)) {
         tasks.push({ pageNumber: p, items: batch });
@@ -1092,6 +1401,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
     setActiveTranslatingPages(new Set(targetPages));
     await runBlockTranslationQueue({
+      targetPaper,
+      sessionSeq,
+      controller,
+      effectivePages,
       tasks,
       blockLookup,
       concurrency: 3,
@@ -1099,22 +1412,20 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       targetPages,
       pageBlockMap,
     });
-  }, [activePaper, outline, ensurePagesLayoutAudited, runBlockTranslationQueue]);
+  }, [ensurePagesLayoutAudited, isCurrentSession, outline, runBlockTranslationQueue]);
 
   const handleTranslateBilingualPage = useCallback(async (pageNumber: number) => {
-    if (!activePaper || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
+    if (isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
     setBilingualError(null);
-    setIsTranslatingPage(pageNumber);
-    try {
-      await runTranslationTasks([pageNumber], false, true);
-    } finally {
-      setIsTranslatingPage(null);
-      setActiveTranslatingPages(new Set());
-    }
-  }, [activePaper, isTranslatingPage, fullTranslateProgress, runTranslationTasks]);
+    await withTranslationLock(async (targetPaper, sessionSeq, controller) => {
+      // Show Stop UI immediately before layout audit & glossary extraction.
+      setIsTranslatingPage(pageNumber);
+      await runTranslationTasks(targetPaper, sessionSeq, controller, [pageNumber], false, true);
+    });
+  }, [fullTranslateProgress, isTranslatingPage, runTranslationTasks, withTranslationLock]);
 
   const handleTranslateAllPages = useCallback(async () => {
-    if (!activePaper || !pdfDoc || !artifactsRef.current || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
+    if (!pdfDoc || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
     setBilingualError(null);
 
     const allTargets = translatablePageNumbers.length
@@ -1123,43 +1434,62 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     const currentEntries = translationsByBlockIdRef.current;
     const pendingPages = allTargets.filter((p) => {
       const blocks = getTranslatableBlocksForPage(pagesText, outline, p);
-      return blocks.some((b) => {
-        const entry = currentEntries[b.id];
-        return !(entry?.status === 'done' && entry.translation.trim());
-      });
+      return blocks.some((b) => !isEntryMatchingBlock(currentEntries[b.id], b));
     });
     if (!pendingPages.length) return;
 
-    try {
-      await runTranslationTasks(pendingPages, true, false);
-    } finally {
-      setIsTranslatingPage(null);
-      setActiveTranslatingPages(new Set());
-      setFullTranslateProgress(null);
-    }
-  }, [activePaper, pdfDoc, isTranslatingPage, fullTranslateProgress, translatablePageNumbers, pagesText, outline, runTranslationTasks]);
+    await withTranslationLock(async (targetPaper, sessionSeq, controller) => {
+      // Show Stop UI immediately before layout audit & glossary extraction.
+      setFullTranslateProgress({ done: 0, total: pendingPages.length });
+      await runTranslationTasks(targetPaper, sessionSeq, controller, pendingPages, true, false);
+    });
+  }, [pdfDoc, isTranslatingPage, fullTranslateProgress, translatablePageNumbers, pagesText, outline, runTranslationTasks, withTranslationLock]);
 
   const handleRetryBlock = useCallback(async (block: PageTextBlock) => {
-    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
+    if (isTranslatingBlocksRef.current) return;
     setBilingualError(null);
-    const existing = translationsByBlockIdRef.current[block.id];
-    const isManual = Boolean(existing?.manualOverride || block.translatable === false);
-    const blockLookup = new Map<string, PageTextBlock>([[block.id, block]]);
-    const batches = buildBlockBatches([block], 1, 3_200, allBlocksContext);
-    const tasks: ResilientTranslationTask[] = batches.map((items) => ({
-      pageNumber: block.pageNumber,
-      items,
-    }));
-    await runBlockTranslationQueue({
-      tasks,
-      blockLookup,
-      concurrency: 1,
-      manualOverride: isManual,
+    await withTranslationLock(async (targetPaper, sessionSeq, controller) => {
+      setIsTranslatingPage(block.pageNumber);
+      const targetPage = pagesText.find((pg) => pg.pageNumber === block.pageNumber);
+      let effectivePages = pagesText;
+      let resolvedBlock = block;
+
+      if (targetPage && !targetPage.hasStructTree && !targetPage.aiAudited && (targetPage.blocks?.length ?? 0) >= 2) {
+        effectivePages = await ensurePagesLayoutAudited([block.pageNumber], targetPaper, sessionSeq, controller.signal);
+        if (controller.signal.aborted || !isCurrentSession(targetPaper.id, sessionSeq)) return;
+        const auditedPage = effectivePages.find((pg) => pg.pageNumber === block.pageNumber);
+        if (auditedPage?.blocks?.length) {
+          const targetHash = hashSourceText(block.text);
+          const byHash = auditedPage.blocks.find((b) => hashSourceText(b.text) === targetHash);
+          const byId = auditedPage.blocks.find((b) => b.id === block.id);
+          resolvedBlock = byHash ?? byId ?? block;
+        }
+      }
+
+      const existing = translationsByBlockIdRef.current[resolvedBlock.id];
+      const isManual = Boolean(existing?.manualOverride || resolvedBlock.translatable === false);
+      const blockLookup = new Map<string, PageTextBlock>([[resolvedBlock.id, resolvedBlock]]);
+      const effectiveContext = buildBlocksContextMap(effectivePages);
+      const batches = buildBlockBatches([resolvedBlock], 1, 3_200, effectiveContext);
+      const tasks: ResilientTranslationTask[] = batches.map((items) => ({
+        pageNumber: resolvedBlock.pageNumber,
+        items,
+      }));
+      await runBlockTranslationQueue({
+        targetPaper,
+        sessionSeq,
+        controller,
+        effectivePages,
+        tasks,
+        blockLookup,
+        concurrency: 1,
+        manualOverride: isManual,
+      });
     });
-  }, [activePaper, allBlocksContext, runBlockTranslationQueue]);
+  }, [ensurePagesLayoutAudited, isCurrentSession, pagesText, runBlockTranslationQueue, withTranslationLock]);
 
   const handleRetryFailedBlocks = useCallback(async () => {
-    if (!activePaper || !artifactsRef.current || isTranslatingBlocksRef.current) return;
+    if (isTranslatingBlocksRef.current) return;
     const currentEntries = translationsByBlockIdRef.current;
     const failedByPage = new Map<number, PageTextBlock[]>();
     const blockLookup = new Map<string, PageTextBlock>();
@@ -1178,18 +1508,29 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     if (!blockLookup.size) return;
 
     setBilingualError(null);
-    const tasks: ResilientTranslationTask[] = [];
-    for (const [pageNumber, blocks] of failedByPage.entries()) {
-      for (const batch of buildBlockBatches(blocks, 5, 3_200, allBlocksContext)) {
-        tasks.push({ pageNumber, items: batch });
+    const failedPageNums = Array.from(failedByPage.keys());
+    await withTranslationLock(async (targetPaper, sessionSeq, controller) => {
+      setActiveTranslatingPages(new Set(failedPageNums));
+      if (failedPageNums.length === 1) setIsTranslatingPage(failedPageNums[0]);
+      else setFullTranslateProgress({ done: 0, total: failedPageNums.length });
+
+      const tasks: ResilientTranslationTask[] = [];
+      for (const [pageNumber, blocks] of failedByPage.entries()) {
+        for (const batch of buildBlockBatches(blocks, 5, 3_200, allBlocksContext)) {
+          tasks.push({ pageNumber, items: batch });
+        }
       }
-    }
-    await runBlockTranslationQueue({
-      tasks,
-      blockLookup,
-      concurrency: 3,
+      await runBlockTranslationQueue({
+        targetPaper,
+        sessionSeq,
+        controller,
+        effectivePages: pagesText,
+        tasks,
+        blockLookup,
+        concurrency: 3,
+      });
     });
-  }, [activePaper, pagesText, allBlocksContext, runBlockTranslationQueue]);
+  }, [allBlocksContext, pagesText, runBlockTranslationQueue, withTranslationLock]);
 
   const handleCancelFullTranslate = useCallback(() => {
     cancelActiveTranslation();
@@ -1307,6 +1648,32 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
+            {/* Mobile slide-over LeftDrawer below lg */}
+            {leftDrawerOpen && (
+              <div
+                className="fixed inset-0 z-40 flex bg-black/40 p-2.5 backdrop-blur-sm lg:hidden"
+                onClick={() => setLeftDrawerOpen(false)}
+              >
+                <div className="h-full" onClick={(e) => e.stopPropagation()}>
+                  <LeftDrawer
+                    pdfDoc={pdfDoc}
+                    isOpen={leftDrawerOpen}
+                    activeTab={leftDrawerTab}
+                    onTabChange={setLeftDrawerTab}
+                    onToggleOpen={setLeftDrawerOpen}
+                    outline={outline}
+                    pagesText={pagesText}
+                    annotations={annotations}
+                    currentPage={currentPage}
+                    onJumpToPage={(page) => {
+                      jumpToPage(page);
+                      setLeftDrawerOpen(false);
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="hidden h-full lg:flex">
               <LeftDrawer
                 pdfDoc={pdfDoc}
@@ -1322,7 +1689,12 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
               />
             </div>
 
-            <div className={`${rightPanelOpen ? 'hidden lg:flex' : 'flex'} min-h-0 min-w-0 flex-1 flex-col`}>
+            <div className={`${rightPanelOpen ? 'hidden lg:flex' : 'flex'} min-h-0 min-w-0 flex-1 flex-col gap-2`}>
+              {isScannedPdf && viewMode === 'pdf' && (
+                <div role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-ts-ink">
+                  未检测到可提取的文本层（可能是扫描版或纯图片 PDF）。翻译与 AI 文本功能已禁用，请先进行 OCR 处理后再导入。
+                </div>
+              )}
               {viewMode === 'pdf' ? (
                 <PdfViewport
                   pdfDoc={pdfDoc}
@@ -1332,7 +1704,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   jumpRequest={jumpRequest}
                   annotations={annotations}
                   onVisiblePageChange={handleVisiblePageChange}
-                  onComputedFitScale={(computed) => setScale(computed)}
+                  onComputedFitScale={handleComputedFitScale}
                   onCreateAnnotation={handleCreateAnnotation}
                   onTranslateSelection={handleTranslateSelection}
                   onTranslateSelectionInline={handleTranslateSelectionInline}
@@ -1354,6 +1726,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   translatablePageCount={translatablePageNumbers.length || pdfDoc.numPages}
                   refStart={refStart}
                   translateError={bilingualError}
+                  isScannedPdf={isScannedPdf}
                   onVisiblePageChange={handleVisiblePageChange}
                   onTranslatePage={handleTranslateBilingualPage}
                   onTranslateAll={handleTranslateAllPages}
@@ -1400,6 +1773,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
               onDeleteAnnotation={handleDeleteAnnotation}
               onJumpToPage={jumpToPage}
               panelError={panelError}
+              isScannedPdf={isScannedPdf}
             />
           </div>
         </div>
@@ -1419,30 +1793,50 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 };
 
 export const PaperReader: React.FC = () => {
-  const [authStatus, setAuthStatus] = useState<'checking' | 'locked' | 'authenticated'>('checking');
+  const [authStatus, setAuthStatus] = useState<'checking' | 'locked' | 'network_error' | 'authenticated'>('checking');
+  const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
   const [configured, setConfigured] = useState(true);
+
+  const verifyAuth = useCallback(async () => {
+    setAuthStatus('checking');
+    setAuthErrorMessage(null);
+    try {
+      const status = await fetchReaderAuthStatus();
+      setConfigured(status.configured);
+      setAuthStatus(status.authenticated ? 'authenticated' : 'locked');
+    } catch (error) {
+      setAuthErrorMessage(
+        error instanceof Error ? error.message : 'Unable to reach Paper Reader authorization service.',
+      );
+      setAuthStatus('network_error');
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const verify = async () => {
+    const run = async () => {
       try {
         const status = await fetchReaderAuthStatus();
         if (cancelled) return;
         setConfigured(status.configured);
         setAuthStatus(status.authenticated ? 'authenticated' : 'locked');
-      } catch {
-        if (!cancelled) setAuthStatus('locked');
+      } catch (error) {
+        if (cancelled) return;
+        setAuthErrorMessage(
+          error instanceof Error ? error.message : 'Unable to reach Paper Reader authorization service.',
+        );
+        setAuthStatus('network_error');
       }
     };
-    void verify();
+    void run();
     return () => {
       cancelled = true;
     };
   }, []);
 
   useEffect(() => {
-    return subscribeReaderAuthChange(() => {
-      if (!hasReaderUnlockHint()) {
+    return subscribeReaderAuthChange(({ unlocked }) => {
+      if (!unlocked) {
         setAuthStatus((prev) => (prev === 'authenticated' ? 'locked' : prev));
       }
     });
@@ -1458,6 +1852,26 @@ export const PaperReader: React.FC = () => {
         <div role="status" className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm text-ts-body">
           <Loader2 aria-hidden="true" size={17} className="animate-spin text-ts-primary-ink" />
           Checking access…
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus === 'network_error') {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <div role="alert" className="liquid-card w-full max-w-md rounded-3xl p-6 text-center">
+          <h1 className="font-editorial text-xl font-medium text-ts-ink">Connection error</h1>
+          <p className="mt-2 text-sm text-ts-muted">
+            {authErrorMessage || 'Could not verify Paper Reader access right now. Check your network connection and retry.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void verifyAuth()}
+            className="liquid-btn-primary mt-5 inline-flex min-h-10 items-center justify-center rounded-full px-5 text-sm font-semibold"
+          >
+            Retry
+          </button>
         </div>
       </div>
     );

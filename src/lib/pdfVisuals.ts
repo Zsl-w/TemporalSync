@@ -574,18 +574,30 @@ export function detectVisualAnchorsFromPrimitives(
     return isDisplayFormulaLine(line);
   });
 
-  // Merge vertically adjacent formula lines into single anchors
+  // Merge vertically adjacent formula lines in the same column into single anchors
   const formulaGroups: NormalizedLine[][] = [];
   for (const line of formulaLines) {
-    const lastGroup = formulaGroups[formulaGroups.length - 1];
-    if (lastGroup) {
-      const prev = lastGroup[lastGroup.length - 1];
-      if (line.top - prev.bottom <= 0.025 && line.top >= prev.top - 0.005) {
-        lastGroup.push(line);
-        continue;
+    let targetGroup: NormalizedLine[] | undefined;
+    for (let i = formulaGroups.length - 1; i >= 0; i--) {
+      const group = formulaGroups[i];
+      const prev = group[group.length - 1];
+      if (line.top - prev.bottom > 0.025 || line.top < prev.top - 0.005) continue;
+      const gLeft = Math.min(...group.map((l) => l.left));
+      const gRight = Math.max(...group.map((l) => l.right));
+      const gCenter = (gLeft + gRight) / 2;
+      const lineCenter = (line.left + line.right) / 2;
+      const hasHorizOverlap = horizOverlapRatio(gLeft, gRight, line.left, line.right) >= 0.15;
+      const sameColumn = Math.abs(gCenter - lineCenter) <= 0.22;
+      if (hasHorizOverlap && sameColumn) {
+        targetGroup = group;
+        break;
       }
     }
-    formulaGroups.push([line]);
+    if (targetGroup) {
+      targetGroup.push(line);
+    } else {
+      formulaGroups.push([line]);
+    }
   }
 
   for (const group of formulaGroups) {

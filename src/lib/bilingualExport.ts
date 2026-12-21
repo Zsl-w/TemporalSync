@@ -1,9 +1,31 @@
+import { hashSourceText } from '../../shared/text-protection';
 import type {
   BlockTranslationEntry,
   PageTextBlock,
   PageTextData,
   StructuredDensity,
 } from '../pages/PaperReader/types';
+
+function escapeEmphasisInline(text: string): string {
+  return text
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\*/g, '\\*');
+}
+
+function collapseHeadingLine(text: string): string {
+  return text.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function isValidDoneEntry(
+  block: PageTextBlock,
+  entry: BlockTranslationEntry | undefined,
+): entry is BlockTranslationEntry {
+  if (!entry || entry.status !== 'done') return false;
+  if (!entry.translation.trim()) return false;
+  return entry.sourceHash === hashSourceText(block.text);
+}
 
 function toBlockquote(text: string): string {
   return text
@@ -21,7 +43,7 @@ function shouldIncludeBlock(
     return false;
   }
 
-  const hasManualTranslation = Boolean(entry?.manualOverride && entry.translation.trim());
+  const hasManualTranslation = Boolean(entry?.manualOverride && isValidDoneEntry(block, entry));
 
   if (role === 'formula' || role === 'table_cell' || role === 'figure_label' || role === 'reference') {
     return hasManualTranslation;
@@ -45,15 +67,16 @@ function formatBlockMarkdown(
 ): string {
   const role = block.role ?? 'body';
   const original = block.text.trim();
-  const translated = entry?.translation?.trim() ?? '';
+  const validEntry = isValidDoneEntry(block, entry);
+  const translated = validEntry ? entry.translation.trim() : '';
   const hasTranslation = translated.length > 0;
 
   if (role === 'author') {
     const primary = hasTranslation ? translated : original;
     if (density === 'en-zh' && hasTranslation && translated !== original) {
-      return `*${primary}*\n\n*${original}*`;
+      return `*${escapeEmphasisInline(primary)}*\n\n*${escapeEmphasisInline(original)}*`;
     }
-    return `*${primary}*`;
+    return `*${escapeEmphasisInline(primary)}*`;
   }
 
   const displayText = hasTranslation ? translated : original;
@@ -61,19 +84,19 @@ function formatBlockMarkdown(
   const formatSingle = (text: string): string => {
     switch (role) {
       case 'title':
-        return `# ${text}`;
+        return `# ${collapseHeadingLine(text)}`;
       case 'heading1':
       case 'heading':
       case 'appendix_heading':
-        return `## ${text}`;
+        return `## ${collapseHeadingLine(text)}`;
       case 'heading2':
-        return `### ${text}`;
+        return `### ${collapseHeadingLine(text)}`;
       case 'heading3':
-        return `#### ${text}`;
+        return `#### ${collapseHeadingLine(text)}`;
       case 'abstract':
         return toBlockquote(text);
       case 'caption':
-        return `**${text}**`;
+        return `**${escapeEmphasisInline(text)}**`;
       case 'footnote':
         return `> *脚注*: ${text}`;
       default:
@@ -88,19 +111,19 @@ function formatBlockMarkdown(
   // 'en-zh' paired academic output
   switch (role) {
     case 'title':
-      return `# ${translated}\n\n*${original}*`;
+      return `# ${collapseHeadingLine(translated)}\n\n*${escapeEmphasisInline(original)}*`;
     case 'heading1':
     case 'heading':
     case 'appendix_heading':
-      return `## ${translated}\n\n*${original}*`;
+      return `## ${collapseHeadingLine(translated)}\n\n*${escapeEmphasisInline(original)}*`;
     case 'heading2':
-      return `### ${translated}\n\n*${original}*`;
+      return `### ${collapseHeadingLine(translated)}\n\n*${escapeEmphasisInline(original)}*`;
     case 'heading3':
-      return `#### ${translated}\n\n*${original}*`;
+      return `#### ${collapseHeadingLine(translated)}\n\n*${escapeEmphasisInline(original)}*`;
     case 'abstract':
       return `${toBlockquote(original)}\n>\n${toBlockquote(translated)}`;
     case 'caption':
-      return `**${translated}**\n\n*${original}*`;
+      return `**${escapeEmphasisInline(translated)}**\n\n*${escapeEmphasisInline(original)}*`;
     case 'footnote':
       return `> *脚注*: ${translated}\n>\n${toBlockquote(original)}`;
     default:

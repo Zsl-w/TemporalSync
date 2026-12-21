@@ -1402,23 +1402,37 @@ function clusterRegionIntoBlocks(
 function clampLineRectsToRect(block: PageTextBlock): void {
   if (!block.lineRects?.length) return;
   const maxY = block.rect.y + block.rect.h;
-  block.lineRects = block.lineRects.map((lr) => {
+  const maxX = block.rect.x + block.rect.w;
+  const nextRects: NormalizedRect[] = [];
+  for (const lr of block.lineRects) {
+    if (lr.y >= maxY) continue;
     const ny = Math.max(block.rect.y, lr.y);
     const nBot = Math.min(maxY, lr.y + lr.h);
-    return {
-      x: Math.max(block.rect.x, lr.x),
+    if (nBot <= ny) continue;
+    const nx = Math.max(block.rect.x, lr.x);
+    const nRight = Math.min(maxX, lr.x + lr.w);
+    nextRects.push({
+      x: nx,
       y: ny,
-      w: Math.max(0.002, Math.min(block.rect.x + block.rect.w, lr.x + lr.w) - Math.max(block.rect.x, lr.x)),
+      w: Math.max(0.002, nRight - nx),
       h: Math.max(0.002, nBot - ny),
-    };
-  });
+    });
+  }
+  block.lineRects = nextRects;
 }
 
 function isMergeProtectedRole(role?: BlockRole): boolean {
   return role === 'table_cell' || role === 'formula' || role === 'figure_label';
 }
 
-export function resolveOverlappingBlocks(blocks: PageTextBlock[]): PageTextBlock[] {
+function isBlockProtectedForMerge(block: PageTextBlock): boolean {
+  return block.translatable === false || Boolean(block.role && PROTECTED_ROLES.has(block.role));
+}
+
+export function resolveOverlappingBlocks(
+  blocks: PageTextBlock[],
+  mergedIdMap?: Map<string, string>,
+): PageTextBlock[] {
   const working = blocks.map((b) => ({
     ...b,
     rect: { ...b.rect },
@@ -1443,6 +1457,8 @@ export function resolveOverlappingBlocks(blocks: PageTextBlock[]): PageTextBlock
       if (!deeplyOverlapping) continue;
       if (isMergeProtectedRole(a.role) || isMergeProtectedRole(b.role)) continue;
       if (a.role === 'header_footer' || b.role === 'header_footer') continue;
+      // Never merge across protected/translatable boundaries.
+      if (isBlockProtectedForMerge(a) !== isBlockProtectedForMerge(b)) continue;
 
       // Merge into the larger/earlier container block in vertical line order
       const aLines = a.sourceLines ?? [a.text];
@@ -1470,13 +1486,14 @@ export function resolveOverlappingBlocks(blocks: PageTextBlock[]): PageTextBlock
       a.sourceLines = deduped.map((d) => d.text);
       a.lineRects = deduped.map((d) => d.rect);
       a.text = stitchSelectedText(a.sourceLines.join('\n'));
+      mergedIdMap?.set(b.id, a.id);
       dropped.add(j);
     }
   }
 
   const remaining = working.filter((_, idx) => !dropped.has(idx));
 
-  // Pass 2: Trim minor vertical padding overlaps between stacked blocks
+  // Pass 2: Trim minor vertical (or equal-y horizontal) overlaps between stacked/adjacent blocks
   for (let i = 0; i < remaining.length; i++) {
     const a = remaining[i];
     if (a.role === 'skip') continue;
@@ -1504,6 +1521,33 @@ export function resolveOverlappingBlocks(blocks: PageTextBlock[]): PageTextBlock
           clampLineRectsToRect(topBlock);
           clampLineRectsToRect(botBlock);
         }
+      } else {
+        // Equal rect.y: split horizontally when side-by-side, else split vertically.
+        const leftBlock = a.rect.x <= b.rect.x ? a : b;
+        const rightBlock = a.rect.x <= b.rect.x ? b : a;
+        if (rightBlock.rect.x > leftBlock.rect.x + 0.005) {
+          const leftEnd = leftBlock.rect.x + leftBlock.rect.w;
+          const rightEnd = rightBlock.rect.x + rightBlock.rect.w;
+          const midX = (rightBlock.rect.x + Math.min(leftEnd, rightEnd)) / 2;
+          leftBlock.rect.w = Math.max(0.005, midX - leftBlock.rect.x);
+          const nextRightX = Math.min(rightEnd - 0.005, midX);
+          rightBlock.rect.x = nextRightX;
+          rightBlock.rect.w = Math.max(0.005, rightEnd - nextRightX);
+          clampLineRectsToRect(leftBlock);
+          clampLineRectsToRect(rightBlock);
+        } else {
+          const shorter = leftBlock.rect.h <= rightBlock.rect.h ? leftBlock : rightBlock;
+          const taller = shorter === leftBlock ? rightBlock : leftBlock;
+          const tallerEnd = taller.rect.y + taller.rect.h;
+          const splitY = Math.min(tallerEnd - 0.005, shorter.rect.y + shorter.rect.h);
+          if (splitY > taller.rect.y + 0.005) {
+            shorter.rect.h = Math.max(0.005, splitY - shorter.rect.y);
+            taller.rect.y = splitY;
+            taller.rect.h = Math.max(0.005, tallerEnd - splitY);
+            clampLineRectsToRect(shorter);
+            clampLineRectsToRect(taller);
+          }
+        }
       }
     }
   }
@@ -1526,6 +1570,7 @@ function preventConsecutiveVerticalOverlap(blocks: PageTextBlock[]): void {
         const maxBottom = next.rect.y;
         if (cur.rect.y + cur.rect.h > maxBottom) {
           cur.rect.h = Math.max(0.005, maxBottom - cur.rect.y);
+          clampLineRectsToRect(cur);
         }
         break;
       }
@@ -2077,6 +2122,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
     }
 
     // Merge consecutive page-1 title blocks when vertically adjacent
+    const mergedIdMap = new Map<string, string>();
     const mergedBlocks: PageTextBlock[] = [];
     for (const block of classified) {
       const prev = mergedBlocks[mergedBlocks.length - 1];
@@ -2099,20 +2145,68 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
         if (prev.sourceLines && block.sourceLines) {
           prev.sourceLines = [...prev.sourceLines, ...block.sourceLines];
         }
+        mergedIdMap.set(block.id, prev.id);
         continue;
       }
       mergedBlocks.push(block);
     }
 
     // Enforce zero-overlap invariant on final classified blocks before indexing
-    const resolvedBlocks = resolveOverlappingBlocks(mergedBlocks);
+    const resolvedBlocks = resolveOverlappingBlocks(mergedBlocks, mergedIdMap);
 
     // Re-index blocks cleanly after title merge & overlap resolution
-    const reindexed = resolvedBlocks.map((b, idx) => ({
-      ...b,
-      id: `p${raw.pageNumber}-b${idx}`,
-      index: idx,
-    }));
+    const oldIdToNewId = new Map<string, string>();
+    const reindexed: PageTextBlock[] = resolvedBlocks.map((b, idx) => {
+      const newId = `p${raw.pageNumber}-b${idx}`;
+      oldIdToNewId.set(b.id, newId);
+      return {
+        ...b,
+        id: newId,
+        index: idx,
+      };
+    });
+
+    const resolveMappedId = (id: string | undefined): string | undefined => {
+      if (!id) return undefined;
+      let cur = id;
+      const seen = new Set<string>();
+      while (mergedIdMap.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        cur = mergedIdMap.get(cur)!;
+      }
+      return oldIdToNewId.get(cur);
+    };
+
+    const validIds = new Set(reindexed.map((b) => b.id));
+    for (const block of reindexed) {
+      if (block.continuationOfBlockId) {
+        const mapped = resolveMappedId(block.continuationOfBlockId);
+        if (mapped && mapped !== block.id && validIds.has(mapped)) {
+          block.continuationOfBlockId = mapped;
+        } else {
+          delete block.continuationOfBlockId;
+        }
+      }
+      if (block.continuedByBlockId) {
+        const mapped = resolveMappedId(block.continuedByBlockId);
+        if (mapped && mapped !== block.id && validIds.has(mapped)) {
+          block.continuedByBlockId = mapped;
+        } else {
+          delete block.continuedByBlockId;
+        }
+      }
+    }
+
+    const remappedVisuals: PageVisualAnchor[] = visuals.map((v) => {
+      if (!v.captionBlockId) return v;
+      const mapped = resolveMappedId(v.captionBlockId);
+      if (mapped && validIds.has(mapped)) {
+        return { ...v, captionBlockId: mapped };
+      }
+      const { captionBlockId: _dropped, ...rest } = v;
+      void _dropped;
+      return rest;
+    });
 
     const paragraphs = reindexed.map((b) => b.text);
     pages.push({
@@ -2120,7 +2214,7 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
       text: paragraphs.join('\n\n'),
       paragraphs,
       blocks: reindexed,
-      visuals,
+      visuals: remappedVisuals,
       blocksVersion: BLOCKS_VERSION,
       hasStructTree: draft.hasStructTree,
     });
@@ -2163,6 +2257,34 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
   }
 
   // Phase 2E: Cross-column / cross-page continuation linking
+  recomputeContinuationLinks(pages, true);
+
+  return pages;
+}
+
+export function recomputeContinuationLinks(pages: PageTextData[], preserveValidExisting = false): void {
+  const byId = new Map<string, PageTextBlock>();
+  for (const page of pages) {
+    for (const b of page.blocks ?? []) {
+      byId.set(b.id, b);
+    }
+  }
+
+  // Prune invalid/dangling links (or clear all when doing a full post-audit recompute).
+  for (const b of byId.values()) {
+    if (!preserveValidExisting) {
+      delete b.continuedByBlockId;
+      delete b.continuationOfBlockId;
+      continue;
+    }
+    if (b.continuedByBlockId && (!byId.has(b.continuedByBlockId) || b.continuedByBlockId === b.id)) {
+      delete b.continuedByBlockId;
+    }
+    if (b.continuationOfBlockId && (!byId.has(b.continuationOfBlockId) || b.continuationOfBlockId === b.id)) {
+      delete b.continuationOfBlockId;
+    }
+  }
+
   interface FlatRef {
     block: PageTextBlock;
     order: number;
@@ -2205,8 +2327,6 @@ export function buildDocumentLayout(rawPages: RawPageExtract[], outline: Outline
     prev.continuedByBlockId = next.id;
     next.continuationOfBlockId = prev.id;
   }
-
-  return pages;
 }
 
 function flattenOutline(nodes: OutlineNode[]): OutlineNode[] {

@@ -7,10 +7,15 @@ export interface ReaderAuthStatus {
 }
 
 export class ReaderUnauthorizedError extends Error {
+  readonly status = 401;
   constructor(message = 'Reader access requires unlock.') {
     super(message);
     this.name = 'ReaderUnauthorizedError';
   }
+}
+
+export interface ReaderAuthChangeDetail {
+  unlocked: boolean;
 }
 
 export function hasReaderUnlockHint(): boolean {
@@ -31,21 +36,25 @@ export function setReaderUnlockHint(unlocked: boolean): void {
     // Ignore storage restriction errors.
   }
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new Event(READER_AUTH_EVENT));
+    window.dispatchEvent(new CustomEvent<ReaderAuthChangeDetail>(READER_AUTH_EVENT, { detail: { unlocked } }));
   }
 }
 
-export function subscribeReaderAuthChange(listener: () => void): () => void {
+export function subscribeReaderAuthChange(listener: (detail: ReaderAuthChangeDetail) => void): () => void {
   if (typeof window === 'undefined') return () => {};
+  const onAuthEvent = (event: Event) => {
+    const detail = (event as CustomEvent<Partial<ReaderAuthChangeDetail>>).detail;
+    listener({ unlocked: typeof detail?.unlocked === 'boolean' ? detail.unlocked : hasReaderUnlockHint() });
+  };
   const onStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === READER_UNLOCK_HINT_KEY) {
-      listener();
+      listener({ unlocked: hasReaderUnlockHint() });
     }
   };
-  window.addEventListener(READER_AUTH_EVENT, listener);
+  window.addEventListener(READER_AUTH_EVENT, onAuthEvent);
   window.addEventListener('storage', onStorage);
   return () => {
-    window.removeEventListener(READER_AUTH_EVENT, listener);
+    window.removeEventListener(READER_AUTH_EVENT, onAuthEvent);
     window.removeEventListener('storage', onStorage);
   };
 }

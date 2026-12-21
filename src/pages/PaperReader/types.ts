@@ -114,8 +114,9 @@ export interface StoredPaper {
   lastPage: number;
   lastReadAt: string;
   createdAt: string;
+  updatedAt?: string;
   bibtex: string;
-  pdfBlob: Blob;
+  pdfBlob?: Blob;
   extractedPages?: PageTextData[];
 }
 

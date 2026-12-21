@@ -45,6 +45,7 @@ const PageThumbnail: React.FC<{
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
+    let renderTask: ReturnType<Awaited<ReturnType<PdfDocumentProxy['getPage']>>['render']> | null = null;
     (async () => {
       const page = await pdfDoc.getPage(pageNumber);
       if (cancelled || !canvasRef.current) return;
@@ -56,9 +57,15 @@ const PageThumbnail: React.FC<{
       canvas.height = Math.floor(viewport.height);
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-    })();
-    return () => { cancelled = true; };
+      renderTask = page.render({ canvasContext: ctx, canvas, viewport });
+      await renderTask.promise;
+    })().catch(() => {
+      // Ignore canceled thumbnail renders on scroll/unmount/switch.
+    });
+    return () => {
+      cancelled = true;
+      renderTask?.cancel();
+    };
   }, [pdfDoc, pageNumber, visible]);
 
   return (
@@ -171,7 +178,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
   return (
     <div className="flex h-full shrink-0 items-stretch gap-2">
       {/* Far-left vertical icon rail (symmetric with RightAssistantPanel) */}
-      <div className="liquid-card flex h-full w-11 shrink-0 flex-col items-center gap-1.5 rounded-2xl py-2" role="tablist" aria-label="Document navigation tabs">
+      <div className="liquid-card hidden h-full w-11 shrink-0 flex-col items-center gap-1.5 rounded-2xl py-2 lg:flex" role="tablist" aria-label="Document navigation tabs">
         {tabs.map((tab) => {
           const active = isOpen && tab.key === activeTab;
           return (
@@ -198,7 +205,26 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
       </div>
 
       {isOpen && (
-        <aside className="liquid-card flex h-full w-60 shrink-0 flex-col overflow-hidden rounded-2xl" aria-label="Document navigation">
+        <aside className="liquid-card flex h-full w-72 max-w-[85vw] shrink-0 flex-col overflow-hidden rounded-2xl lg:w-60 lg:max-w-none" aria-label="Document navigation">
+          {/* Mobile tab switcher inside slide-over */}
+          <div className="flex items-center gap-1 border-b border-ts-hairline/70 p-2 lg:hidden" role="tablist" aria-label="Document navigation tabs">
+            {tabs.map((tab) => {
+              const active = tab.key === activeTab;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onTabChange(tab.key)}
+                  className={`liquid-pill flex flex-1 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10px] font-medium ${active ? 'liquid-pill-active text-ts-ink' : 'text-ts-muted hover:text-ts-ink'}`}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
           <div className="flex items-center justify-between gap-2 border-b border-ts-hairline/70 px-3 py-2">
             <h2 className="font-display text-xs font-semibold uppercase tracking-wider text-ts-muted">
               {activeLabel}
