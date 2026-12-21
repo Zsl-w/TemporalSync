@@ -9,3 +9,4 @@ dist/
 .local-blog-store/
 .tef_dist/
 coverage/
+dist-server/

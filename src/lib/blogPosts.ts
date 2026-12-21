@@ -1,4 +1,4 @@
-import { extractSafeCoverUrl, getReadTime } from './markdown';
+import { extractSafeCoverUrl, getReadTime } from '../../shared/markdown-text';
 
 export interface BlogPostSummary {
   id: string;

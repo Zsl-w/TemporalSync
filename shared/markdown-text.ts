@@ -1,9 +1,10 @@
 import { marked, type MarkedToken, type Token } from 'marked';
 
-const firstImage = /!\[.*?\]\((.*?)\)|<img\b[^>]*>/i;
+const htmlImgTag = /<img\b[^>]*>/i;
+const htmlSrcAttr = /\s+src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
 
 // Reject executable schemes even when disguised with URL control characters.
-function isSafeUrl(url: string): boolean {
+export function isSafeUrl(url: string): boolean {
   const normalized = url.replace(/[\u0000-\u0020\u007f]/g, '');
   return !/\\/.test(normalized)
     && !/^\/\//.test(normalized)
@@ -11,15 +12,94 @@ function isSafeUrl(url: string): boolean {
       || /^(?:https?|mailto|tel):/i.test(normalized));
 }
 
-export function extractSafeCoverUrl(markdown: string): string | null {
-  const match = markdown.match(firstImage);
-  if (!match) return null;
-  const source = match[1] ?? match[0].match(/\s+src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i)
-    ?.slice(1).find((value) => value !== undefined);
+function stripFrontmatter(markdown: string): string {
+  return markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+    .replace(/^---\n[\s\S]*?^---[ \t]*(?:\n|$)/m, (match, offset: number) => offset === 0 ? '' : match);
+}
+
+function extractSrcFromHtmlToken(rawHtml: string): string | null | undefined {
+  const cleaned = rawHtml
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style|code|pre)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  const match = cleaned.match(htmlImgTag);
+  if (!match) return undefined;
+  const source = match[0].match(htmlSrcAttr)?.slice(1).find((value) => value !== undefined);
+  return source ?? null;
+}
+
+function findFirstImageSource(tokens: readonly Token[]): string | null | undefined {
+  for (const token of tokens) {
+    const item = token as MarkedToken;
+    switch (item.type) {
+      case 'code':
+      case 'codespan':
+      case 'def':
+      case 'checkbox':
+      case 'hr':
+      case 'space':
+      case 'br':
+      case 'escape':
+        continue;
+      case 'image':
+        return item.href;
+      case 'html': {
+        const htmlSrc = extractSrcFromHtmlToken(item.text);
+        if (htmlSrc !== undefined) return htmlSrc;
+        continue;
+      }
+      case 'list':
+        for (const entry of item.items) {
+          const found = findFirstImageSource(entry.tokens);
+          if (found !== undefined) return found;
+        }
+        continue;
+      case 'table':
+        for (const row of [item.header, ...item.rows]) {
+          for (const cell of row) {
+            const found = findFirstImageSource(cell.tokens);
+            if (found !== undefined) return found;
+          }
+        }
+        continue;
+      case 'heading':
+      case 'paragraph':
+      case 'blockquote':
+      case 'strong':
+      case 'em':
+      case 'del':
+      case 'link': {
+        const found = findFirstImageSource(item.tokens);
+        if (found !== undefined) return found;
+        continue;
+      }
+      case 'text':
+        if (item.tokens) {
+          const found = findFirstImageSource(item.tokens);
+          if (found !== undefined) return found;
+        }
+        continue;
+      default:
+        if ('tokens' in item && Array.isArray(item.tokens)) {
+          const found = findFirstImageSource(item.tokens);
+          if (found !== undefined) return found;
+        }
+    }
+  }
+  return undefined;
+}
+
+export function validateCoverUrl(source: string | null | undefined): string | null {
   if (!source) return null;
   const url = source.trim();
   return /^(?:https?:\/\/|\/)/i.test(url) && isSafeUrl(url)
     && !/[\u0000-\u0020\u007f]/.test(url) ? url : null;
+}
+
+export function extractSafeCoverUrl(markdown: string): string | null {
+  if (!markdown) return null;
+  const body = stripFrontmatter(markdown);
+  const firstSource = findFirstImageSource(marked.lexer(body));
+  return validateCoverUrl(firstSource);
 }
 
 function tokensToPlainText(tokens: readonly Token[]): string {
