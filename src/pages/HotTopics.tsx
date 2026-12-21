@@ -82,6 +82,7 @@ export const HotTopics = () => {
   const [loading, setLoading] = useState(() => !initialNews);
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [loadingLong, setLoadingLong] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -105,6 +106,7 @@ export const HotTopics = () => {
       setLoading(false);
       setIsRevalidating(false);
       setLoadError(false);
+      setRefreshError(false);
       return;
     }
 
@@ -113,6 +115,7 @@ export const HotTopics = () => {
       setLoading(false);
       setIsRevalidating(false);
       setLoadError(false);
+      setRefreshError(false);
       return;
     }
 
@@ -134,9 +137,11 @@ export const HotTopics = () => {
         hintTimer = setTimeout(() => { if (active) setLoadingLong(true); }, 5000);
         setLoading(true);
       } else {
+        setLoading(false);
         setIsRevalidating(true);
       }
       setLoadError(false);
+      setRefreshError(false);
       try {
         if (view === "timeline") {
           const items = await fetchNews(force);
@@ -147,7 +152,10 @@ export const HotTopics = () => {
         }
       } catch (error) {
         console.error("Failed to fetch AI HOT data:", error);
-        if (active && !hasExisting) setLoadError(true);
+        if (active) {
+          if (!hasExisting) setLoadError(true);
+          else setRefreshError(true);
+        }
       } finally {
         clearTimeout(hintTimer);
         if (active) {
@@ -181,18 +189,18 @@ export const HotTopics = () => {
   }, [view]);
 
   const filteredNews = useMemo(() => news.filter((item) => {
-    const query = searchQuery.toLowerCase();
+    const query = searchQuery.trim().toLowerCase();
     const matchesSearch = !query || [item.title, item.summary, item.source].some((value) => value.toLowerCase().includes(query));
     return matchesSearch && (selectedCategory === "all" || item.category === selectedCategory);
   }), [news, searchQuery, selectedCategory]);
 
   const filteredHotTopics = useMemo(() => hotTopics.filter((item) => {
-    const query = searchQuery.toLowerCase();
+    const query = searchQuery.trim().toLowerCase();
     return !query || [item.title, item.source, ...item.sourceNames].some((value) => value.toLowerCase().includes(query));
   }), [hotTopics, searchQuery]);
 
   const dateFormatter = useMemo(
-    () => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }),
+    () => new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric" }),
     [],
   );
   const timeFormatter = useMemo(
@@ -331,6 +339,20 @@ export const HotTopics = () => {
         {view === "neuro" ? <NeuroFeed /> : <>
         {!loading && !loadError && <p className="text-xs text-ts-muted" aria-live="polite">{activeResultCount} {t.results}</p>}
 
+        {!loading && !loadError && refreshError && (
+          <div role="alert" className="liquid-glass-thin flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm text-ts-body">
+            <p>{t.errorTitle}. Showing cached items.</p>
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={isRevalidating}
+              className="liquid-btn min-h-11 rounded-full px-4 text-xs font-semibold text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary disabled:opacity-60"
+            >
+              {t.retry}
+            </button>
+          </div>
+        )}
+
         <div className="relative">
           {loading ? (
             <div className="grid gap-6 md:grid-cols-2 motion-safe:animate-pulse">
@@ -411,7 +433,14 @@ export const HotTopics = () => {
                   </div>
                 )}
               </div>
-            ) : <EmptyState title={t.emptyNewsTitle} description={t.emptyNewsDesc} actionLabel={t.reset} onAction={() => { setSearchQuery(""); setSelectedCategory("all"); }} />
+            ) : (
+              <EmptyState
+                title={t.emptyNewsTitle}
+                description={t.emptyNewsDesc}
+                actionLabel={isFilteringNews ? t.reset : t.refresh}
+                onAction={isFilteringNews ? () => { setSearchQuery(""); setSelectedCategory("all"); } : handleRefresh}
+              />
+            )
           ) : filteredHotTopics.length > 0 ? (
             <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
               {filteredHotTopics.map((item, index) => (
@@ -443,7 +472,14 @@ export const HotTopics = () => {
                 </m.article>
               ))}
             </div>
-          ) : <EmptyState title={t.emptyHotTitle} description={t.emptyHotDesc} actionLabel={t.reset} onAction={() => setSearchQuery("")} />}
+          ) : (
+            <EmptyState
+              title={t.emptyHotTitle}
+              description={t.emptyHotDesc}
+              actionLabel={searchQuery.trim() ? t.reset : t.refresh}
+              onAction={searchQuery.trim() ? () => setSearchQuery("") : handleRefresh}
+            />
+          )}
         </div>
 
         <p className="pt-2 text-center text-xs text-ts-muted">

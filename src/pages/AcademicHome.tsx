@@ -244,9 +244,18 @@ export const AcademicHome = () => {
     const audio = new Audio(meetMe.audioUrl);
     audioRef.current = audio;
     setIsPlayingIntro(true);
-    audio.onended = stopIntro;
-    audio.onerror = () => speakText(meetMe.transcript, true);
-    void audio.play().catch(() => speakText(meetMe.transcript, true));
+    let fellBackToSpeech = false;
+    const fallbackToSpeech = () => {
+      if (audioRef.current !== audio || fellBackToSpeech) return;
+      fellBackToSpeech = true;
+      speakText(meetMe.transcript, true);
+    };
+    audio.onended = () => {
+      if (audioRef.current !== audio) return;
+      stopIntro();
+    };
+    audio.onerror = fallbackToSpeech;
+    void audio.play().catch(fallbackToSpeech);
   };
 
   const copyBibtex = async (id: string, bibtex: string) => {

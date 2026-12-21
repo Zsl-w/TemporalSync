@@ -10,10 +10,16 @@ export function NeuroFeed() {
   const searchRef = useRef<HTMLInputElement>(null);
   const initialFeed = useMemo(() => getCachedNeuroFeed() ?? getStaleCachedNeuroFeed(), []);
   const [feed, setFeed] = useState<NeuroFeedResponse | null>(() => initialFeed);
+  const feedRef = useRef<NeuroFeedResponse | null>(initialFeed);
   const [loading, setLoading] = useState(() => !initialFeed);
   const [error, setError] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
   const [query, setQuery] = useState("");
   const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    feedRef.current = feed;
+  }, [feed]);
 
   const forceRefresh = useRef(false);
   const checkForUpdates = useCallback(() => {
@@ -32,23 +38,32 @@ export function NeuroFeed() {
     if (!isForced) {
       const fresh = getCachedNeuroFeed();
       if (fresh) {
+        feedRef.current = fresh;
         setFeed(fresh);
         setLoading(false);
         setError(false);
+        setRefreshError(false);
         return;
       }
     }
     setLoading(true);
     setError(false);
+    setRefreshError(false);
     void fetchNeuroFeed(isForced).then((data) => {
-      if (active) setFeed(data);
+      if (active) {
+        feedRef.current = data;
+        setFeed(data);
+      }
     }).catch(() => {
-      if (active && !initialFeed) setError(true);
+      if (active) {
+        if (!feedRef.current) setError(true);
+        else setRefreshError(true);
+      }
     }).finally(() => {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [attempt, initialFeed]);
+  }, [attempt]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -135,6 +150,10 @@ export function NeuroFeed() {
         <p>Unable to load papers. Please try again.</p>
         <button type="button" onClick={refresh} className="liquid-btn min-h-11 rounded-full px-4 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Retry</button>
       </div>}
+      {!error && refreshError && feed && <div role="alert" className="liquid-glass-thin flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 text-sm text-ts-body sm:px-5">
+        <p>Unable to refresh papers. Showing cached results.</p>
+        <button type="button" onClick={refresh} disabled={loading} className="liquid-btn min-h-11 rounded-full px-4 font-medium disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Retry</button>
+      </div>}
       {unavailable.length > 0 && <div role="status" className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 text-sm leading-6 text-ts-body sm:p-5">
         <p>Unavailable sources: {unavailable.map((source) => source.name).join(", ")}
           {unavailable.some((source) => source.status === "stale") && " (showing cached)"}</p>
@@ -176,8 +195,8 @@ export function NeuroFeed() {
         </div>)}
       </div> : !loading && !error && unavailable.length === 0 ?
         <div className="liquid-glass rounded-[24px] px-6 py-16 text-center text-sm text-ts-muted">
-          <p>{query ? "No matching papers." : "No recent papers."}</p>
-          {query && <button type="button" onClick={clearSearch} className="liquid-btn mt-4 min-h-11 rounded-full px-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Reset</button>}
+          <p>{query.trim() ? "No matching papers." : "No recent papers."}</p>
+          {query.trim() && <button type="button" onClick={clearSearch} className="liquid-btn mt-4 min-h-11 rounded-full px-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary">Reset</button>}
         </div> : null}
 
       <p className="pt-2 text-center text-xs text-ts-muted">

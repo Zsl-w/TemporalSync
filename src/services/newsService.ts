@@ -13,6 +13,8 @@ let newsUpdatedAt = 0;
 let topicsUpdatedAt = 0;
 let newsPromise: Promise<NewsItem[]> | null = null;
 let hotTopicsPromise: Promise<HotTopicItem[]> | null = null;
+let newsGeneration = 0;
+let hotTopicsGeneration = 0;
 
 function readStorageCache<T>(
   storageKey: string,
@@ -59,12 +61,15 @@ async function requestItems<T>(endpoint: string, parse: (value: unknown) => T[],
 function loadNews(force = false): Promise<NewsItem[]> {
   if (!force && getCachedNews()) return Promise.resolve(cachedNews!);
   if (!force && newsPromise) return newsPromise;
+  const gen = ++newsGeneration;
   const promise = requestItems("/api/ai-news", parseNewsCards, force)
     .then((items) => {
-      const updatedAt = Date.now();
-      cachedNews = items;
-      newsUpdatedAt = updatedAt;
-      writeStorageCache(NEWS_STORAGE_KEY, items, updatedAt);
+      if (gen === newsGeneration) {
+        const updatedAt = Date.now();
+        cachedNews = items;
+        newsUpdatedAt = updatedAt;
+        writeStorageCache(NEWS_STORAGE_KEY, items, updatedAt);
+      }
       return items;
     })
     .finally(() => {
@@ -77,12 +82,15 @@ function loadNews(force = false): Promise<NewsItem[]> {
 function loadHotTopics(force = false): Promise<HotTopicItem[]> {
   if (!force && getCachedHotTopics()) return Promise.resolve(cachedHotTopics!);
   if (!force && hotTopicsPromise) return hotTopicsPromise;
+  const gen = ++hotTopicsGeneration;
   const promise = requestItems("/api/ai-hot-topics", parseHotTopicCards, force)
     .then((items) => {
-      const updatedAt = Date.now();
-      cachedHotTopics = items;
-      topicsUpdatedAt = updatedAt;
-      writeStorageCache(TOPICS_STORAGE_KEY, items, updatedAt);
+      if (gen === hotTopicsGeneration) {
+        const updatedAt = Date.now();
+        cachedHotTopics = items;
+        topicsUpdatedAt = updatedAt;
+        writeStorageCache(TOPICS_STORAGE_KEY, items, updatedAt);
+      }
       return items;
     })
     .finally(() => {

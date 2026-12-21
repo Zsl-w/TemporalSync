@@ -64,7 +64,9 @@ const AppContent = () => {
   useEffect(() => {
     const route = Object.keys(routeMetadata).find((pattern) => matchPath(pattern, location.pathname)) ?? '*';
     const [title, description] = routeMetadata[route];
-    document.title = title;
+    if (route !== '/blog/:id') {
+      document.title = title;
+    }
 
     let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
     if (!meta) {
@@ -75,7 +77,7 @@ const AppContent = () => {
     meta.content = description;
 
     let robots = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
-    if (route === '/reader') {
+    if (route === '/reader' || route === '/admin') {
       if (!robots) {
         robots = document.createElement('meta');
         robots.name = 'robots';

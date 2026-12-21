@@ -56,14 +56,27 @@ export const Navbar = () => {
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node
+        && !mobileMenuRef.current?.contains(event.target)
+        && !mobileTriggerRef.current?.contains(event.target)
+      ) {
+        setMobileMenuOpen(false);
+      }
+    };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (mobileMenuRef.current?.contains(document.activeElement)) mobileTriggerRef.current?.focus();
         setMobileMenuOpen(false);
       }
     };
+    document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, [mobileMenuOpen]);
 
   const onToolsMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

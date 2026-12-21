@@ -36,7 +36,7 @@ import {
 } from '../services/blogService';
 import { parseStoredPosts } from '../lib/blogPosts';
 import { parseMarkdownFile } from '../lib/frontmatter';
-import { formatDate, getReadTime, renderSafeMarkdown } from '../lib/markdown';
+import { extractSafeCoverUrl, formatDate, getReadTime, markdownToPlainText, renderSafeMarkdown } from '../lib/markdown';
 
 type Editor = {
   id: string | null;
@@ -69,6 +69,17 @@ const existingImagePattern = /!\[[^\]]*\]\([^)]+\)|<img\b[^>]*>/i;
 
 function uniqueTags(tags: string[]) {
   return [...new Set(tags.map(tag => tag.trim()).filter(Boolean))];
+}
+
+function shouldFallbackToLocal(err: unknown): boolean {
+  if (err instanceof BlogApiError) {
+    return err.status >= 500;
+  }
+  return true;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message.trim() ? err.message : fallback;
 }
 
 function isEditor(value: unknown): value is Editor {
@@ -229,8 +240,34 @@ export const AdminPage = () => {
   }, [draftKey, editor, savedEditor, isDirty]);
 
   useEffect(() => {
+    if (!isDirty || !storageWarning) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty, storageWarning]);
+
+  useEffect(() => {
     if (authenticated) void fetchPosts({ fresh: true });
   }, [authenticated, fetchPosts]);
+
+  const handleSessionExpired = useCallback(() => {
+    try {
+      if (isDirty) {
+        localStorage.setItem(draftStorageKey, JSON.stringify({ editor, baseline: savedEditor }));
+        hasStoredDraft.current = true;
+      }
+    } catch {
+      setStorageWarning(true);
+    }
+    postRequestSeq.current += 1;
+    setLoadingPostId(null);
+    dismissStatus();
+    setAuthError(zh ? '登录已过期，请重新输入口令。草稿已保留在本地。' : 'Session expired. Please sign in again. Your draft is saved locally.');
+    setAuthenticated(false);
+  }, [editor, savedEditor, isDirty, zh]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -326,9 +363,9 @@ export const AdminPage = () => {
     } catch (err: unknown) {
       if (postRequestSeq.current !== requestId) return;
       if (err instanceof BlogApiError && err.status === 401) {
-        showStatus('error', zh ? '登录已过期，请重新输入口令。' : 'Session expired. Please sign in again.');
+        handleSessionExpired();
       } else {
-        showStatus('error', err instanceof Error ? err.message : (zh ? '无法加载文章内容。' : 'Could not load post content.'));
+        showStatus('error', getErrorMessage(err, zh ? '无法加载文章内容。' : 'Could not load post content.'));
       }
     } finally {
       if (postRequestSeq.current === requestId) {
@@ -358,11 +395,17 @@ export const AdminPage = () => {
     setSaving(true);
     try {
       const parsed = parseMarkdownFile(file.name, await file.text());
-      setEditor(current => ({
-        ...current,
-        ...parsed,
+      postRequestSeq.current += 1;
+      setLoadingPostId(null);
+      setRecovered(false);
+      setEditor({
+        id: null,
+        title: parsed.title,
+        summary: parsed.summary,
         tags: uniqueTags(parsed.tags).join(', '),
-      }));
+        content: parsed.content,
+        createdAt: '',
+      });
     } catch {
       showStatus('error', zh ? '无法读取 Markdown 文件。' : 'Could not read the Markdown file.');
     } finally {
@@ -417,12 +460,14 @@ export const AdminPage = () => {
         zh ? '图片已上传到 EdgeOne 并插入正文。' : 'Image uploaded to EdgeOne and inserted.',
       );
     } catch (err: unknown) {
-      showStatus(
-        'error',
-        err instanceof Error
-          ? err.message
-          : (zh ? '图片上传失败，请重试。' : 'Image upload failed. Please try again.'),
-      );
+      if (err instanceof BlogApiError && err.status === 401) {
+        handleSessionExpired();
+      } else {
+        showStatus(
+          'error',
+          getErrorMessage(err, zh ? '图片上传失败，请重试。' : 'Image upload failed. Please try again.'),
+        );
+      }
     } finally {
       setUploadingImage(false);
     }
@@ -440,9 +485,13 @@ export const AdminPage = () => {
     const updatedAt = new Date().toISOString();
     const wasLocal = activePostId?.startsWith('local_') ?? false;
     const savedDate = createdAt || updatedAt;
+    const plainSummary = markdownToPlainText(content).replace(/\s+/g, ' ').trim();
+    const fallbackSummary = plainSummary.length > 120
+      ? `${plainSummary.slice(0, 120).trimEnd()}...`
+      : plainSummary;
     const postInput = {
       title: title.trim(),
-      summary: summary.trim() || `${content.slice(0, 120)}${content.length > 120 ? '...' : ''}`,
+      summary: summary.trim() || fallbackSummary,
       tags: parsedTags,
       content,
       createdAt: savedDate,
@@ -459,7 +508,10 @@ export const AdminPage = () => {
         try {
           const inserted = await createBlogPost(postInput);
           id = inserted.id;
-        } catch {
+        } catch (err: unknown) {
+          if (!shouldFallbackToLocal(err)) {
+            throw err;
+          }
           id = activePostId ?? `local_${crypto.randomUUID()}`;
           try {
             const localPosts = parseStoredPosts(localStorage.getItem(localPostsKey));
@@ -478,7 +530,7 @@ export const AdminPage = () => {
             savedLocally = true;
           } catch {
             setStorageWarning(true);
-            throw new Error('Local fallback could not be written.');
+            throw new Error(zh ? '本地保存失败，编辑内容已保留。' : 'Local fallback could not be written.');
           }
         }
 
@@ -516,21 +568,28 @@ export const AdminPage = () => {
         showStatus('success', zh ? '文章已发布到 EdgeOne。' : 'Post published to EdgeOne.');
       }
       await fetchPosts({ fresh: true });
-    } catch {
-      showStatus(
-        'error',
-        activePostId && !wasLocal
-          ? (zh ? 'EdgeOne 更新失败，编辑内容已保留。' : 'EdgeOne update failed. Your edits are still open.')
-          : (zh ? '发布及本地保存均失败，编辑内容已保留。' : 'Publishing and local save failed. Your edits are still open.'),
-      );
+    } catch (err: unknown) {
+      if (err instanceof BlogApiError && err.status === 401) {
+        handleSessionExpired();
+        return;
+      }
+      const fallback = activePostId && !wasLocal
+        ? (zh ? 'EdgeOne 更新失败，编辑内容已保留。' : 'EdgeOne update failed. Your edits are still open.')
+        : (zh ? '发布失败，编辑内容已保留。' : 'Publish failed. Your edits are still open.');
+      showStatus('error', getErrorMessage(err, fallback));
     } finally {
       setSaving(false);
     }
   };
 
   const handleDeletePost = async (id: string) => {
-    if (busy || (activePostId === id && !confirmDiscard())) return;
+    if (busy || (loadingPostId !== null && loadingPostId !== id) || (activePostId === id && !confirmDiscard())) return;
     if (!window.confirm(zh ? '确定要删除这篇文章吗？此操作无法撤销。' : 'Delete this post permanently?')) return;
+
+    if (loadingPostId === id) {
+      postRequestSeq.current += 1;
+      setLoadingPostId(null);
+    }
 
     setSaving(true);
     const isLocal = id.startsWith('local_');
@@ -541,7 +600,7 @@ export const AdminPage = () => {
           localStorage.setItem(localPostsKey, JSON.stringify(localPosts.filter(post => post.id !== id)));
         } catch {
           setStorageWarning(true);
-          throw new Error('Local post could not be deleted.');
+          throw new Error(zh ? '无法删除本地文章。' : 'Local post could not be deleted.');
         }
       } else {
         await deleteBlogPost(id);
@@ -560,8 +619,12 @@ export const AdminPage = () => {
           : (zh ? 'EdgeOne 云端文章已删除。' : 'EdgeOne post deleted.'),
       );
       await fetchPosts({ fresh: true });
-    } catch {
-      showStatus('error', zh ? '删除文章失败，请重试。' : 'Could not delete the post. Please try again.');
+    } catch (err: unknown) {
+      if (err instanceof BlogApiError && err.status === 401) {
+        handleSessionExpired();
+        return;
+      }
+      showStatus('error', getErrorMessage(err, zh ? '删除文章失败，请重试。' : 'Could not delete the post. Please try again.'));
     } finally {
       setSaving(false);
     }
@@ -578,7 +641,15 @@ export const AdminPage = () => {
     );
   }, [posts, searchQuery]);
 
-  const previewHtml = useMemo(() => renderSafeMarkdown(content, { stripFirstImage: true, cleanCodeFences: true }), [content]);
+  const previewCover = useMemo(() => extractSafeCoverUrl(content), [content]);
+  const previewHtml = useMemo(
+    () => renderSafeMarkdown(content, {
+      stripFirstImage: Boolean(previewCover),
+      stripCoverUrl: previewCover,
+      cleanCodeFences: true,
+    }),
+    [content, previewCover],
+  );
   const readTime = useMemo(() => getReadTime(content, zh), [content, zh]);
 
   if (authChecking) {
@@ -683,6 +754,7 @@ export const AdminPage = () => {
         className="liquid-glass flex shrink-0 items-center gap-2 rounded-2xl p-2.5 sm:px-3"
       >
         <button
+          type="button"
           onClick={handleNewPost}
           disabled={busy}
           className="liquid-btn-primary mr-auto flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-full px-4 text-sm font-semibold disabled:opacity-50"
@@ -692,8 +764,10 @@ export const AdminPage = () => {
         </button>
 
         <button
+          type="button"
           onClick={() => void fetchPosts({ fresh: true })}
           disabled={busy}
+          aria-label={zh ? '刷新列表' : 'Refresh'}
           title={zh ? '刷新列表' : 'Refresh'}
           className="liquid-btn flex size-11 cursor-pointer items-center justify-center rounded-full text-ts-ink disabled:opacity-50"
         >
@@ -701,8 +775,10 @@ export const AdminPage = () => {
         </button>
 
         <button
+          type="button"
           onClick={handleLogout}
           disabled={busy}
+          aria-label={zh ? '退出登录' : 'Logout'}
           title={zh ? '退出登录' : 'Logout'}
           className="liquid-btn flex size-11 cursor-pointer items-center justify-center rounded-full text-ts-ink disabled:opacity-50"
         >
@@ -745,15 +821,20 @@ export const AdminPage = () => {
               return (
                 <div
                   key={p.id}
-                  onClick={() => void handleSelectPost(p)}
                   className={cn(
-                    'flex cursor-pointer items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors',
+                    'flex items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors',
                     isActive
                       ? 'liquid-glass-thin border-ts-primary-ink/60 ring-1 ring-inset ring-ts-primary-ink/25'
                       : 'border-transparent hover:border-ts-hairline hover:bg-ts-surface-elevated/60',
                   )}
                 >
-                  <div className="space-y-1 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    aria-current={isActive ? 'true' : undefined}
+                    onClick={() => void handleSelectPost(p)}
+                    className="min-w-0 flex-1 cursor-pointer space-y-1 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary disabled:cursor-not-allowed disabled:opacity-60"
+                  >
                     <h4 className="flex items-center gap-1.5 text-sm leading-tight font-semibold text-ts-ink">
                       <span className="line-clamp-1 flex-1">{p.title}</span>
                       {isLoadingItem && (
@@ -769,18 +850,17 @@ export const AdminPage = () => {
                         <span className="liquid-glass-thin rounded-full px-2 py-0.5 text-ts-ink">{zh ? '本地' : 'Local'}</span>
                       )}
                     </div>
-                  </div>
+                  </button>
 
                   <button
-                    disabled={busy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeletePost(p.id);
-                    }}
+                    type="button"
+                    disabled={busy || (loadingPostId !== null && loadingPostId !== p.id)}
+                    onClick={() => void handleDeletePost(p.id)}
                     className="liquid-btn flex size-8 min-h-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-red-800 hover:bg-red-700/10 dark:text-red-200 dark:hover:bg-red-400/15 disabled:opacity-50"
+                    aria-label={zh ? `删除文章：${p.title}` : `Delete ${p.title}`}
                     title={zh ? '删除文章' : 'Delete'}
                   >
-                    <Trash2 size={14} />
+                    <Trash2 size={14} aria-hidden="true" />
                   </button>
                 </div>
               );
@@ -971,6 +1051,12 @@ export const AdminPage = () => {
                 </div>
               )}
             </div>
+
+            {previewCover && (
+              <div className="overflow-hidden rounded-[22px] border border-ts-hairline/70 shadow-md">
+                <img src={previewCover} alt="" decoding="async" className="max-h-[420px] w-full object-cover" />
+              </div>
+            )}
 
             <div
               className="blog-content max-w-none space-y-4 text-left text-sm leading-relaxed text-ts-ink [&_a]:text-ts-ink [&_a]:underline [&_a]:decoration-ts-primary-ink [&_a]:underline-offset-2

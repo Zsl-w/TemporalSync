@@ -30,6 +30,12 @@ const lightAccentInk: Record<string, string> = {
   '#e5a952': '#9A6300',
   '#e87b95': '#B52B49',
 };
+const hexToRgba = (hex: string, alpha: number): string => {
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+};
 const sanitizeAccentColor = (value: string | null | undefined): string => {
   if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) && Object.hasOwn(lightAccentInk, value.toLowerCase())) {
     return value;
@@ -70,6 +76,11 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const setTheme = useCallback((newTheme: Theme) => {
     if (newTheme === theme) return;
+    const nextResolved: ResolvedTheme = newTheme === 'system' ? (systemDark ? 'dark' : 'light') : newTheme;
+    if (nextResolved === resolvedTheme) {
+      updateTheme(newTheme);
+      return;
+    }
     if (transitionTimeout.current !== null) window.clearTimeout(transitionTimeout.current);
     document.documentElement.classList.add('theme-swapping');
     updateTheme(newTheme);
@@ -77,7 +88,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       document.documentElement.classList.remove('theme-swapping');
       transitionTimeout.current = null;
     }, 700);
-  }, [theme]);
+  }, [theme, systemDark, resolvedTheme]);
 
   useEffect(() => () => {
     if (transitionTimeout.current !== null) window.clearTimeout(transitionTimeout.current);
@@ -87,11 +98,15 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   useEffect(() => {
     writeStorage('ts-accent', accentColor);
     const root = document.documentElement;
-    const ink = resolvedTheme === 'dark' ? accentColor : lightAccentInk[accentColor.toLowerCase()] ?? '#2558D4';
+    const isDark = resolvedTheme === 'dark';
+    const ink = isDark ? accentColor : lightAccentInk[accentColor.toLowerCase()] ?? '#2558D4';
     root.style.setProperty('--color-ts-primary', accentColor);
     root.style.setProperty('--ts-primary-ink', ink);
     root.style.setProperty('--ts-primary-surface', ink);
-    root.style.setProperty('--ts-primary-on-surface', resolvedTheme === 'dark' ? '#0B0D12' : '#FFFFFF');
+    root.style.setProperty('--ts-primary-on-surface', isDark ? '#0B0D12' : '#FFFFFF');
+    root.style.setProperty('--ts-accent', ink);
+    root.style.setProperty('--ts-accent-soft', hexToRgba(ink, isDark ? 0.12 : 0.08));
+    root.style.setProperty('--ts-accent-border', hexToRgba(ink, isDark ? 0.24 : 0.20));
   }, [accentColor, resolvedTheme]);
 
   useEffect(() => {

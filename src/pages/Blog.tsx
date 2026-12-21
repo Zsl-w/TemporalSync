@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BlogMasonry } from '../components/blog/BlogMasonry';
 import { BlogTagNav } from '../components/blog/BlogTagNav';
 import { SiteFooter } from '../components/SiteFooter';
@@ -9,9 +9,11 @@ import { usePost, usePosts } from '../hooks/usePosts';
 import { formatDate as formatMetaDate, renderSafeMarkdown } from '../lib/markdown';
 
 const POSTS_PER_PAGE = 12;
+let lastBlogListSearch = '';
 
 export const Blog = () => {
   const { id } = useParams<{ id?: string }>();
+  const location = useLocation();
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
   const { posts, loading, error, refetch } = usePosts();
@@ -26,20 +28,39 @@ export const Blog = () => {
   const pageParam = searchParams.get('page') ?? '';
   const previousPageParam = useRef(pageParam);
   const selectedContent = selectedPost?.content;
-  const articleHtml = useMemo(
-    () => ({ __html: renderSafeMarkdown(selectedContent ?? '', { stripFirstImage: true, cleanCodeFences: true }) }),
-    [selectedContent],
-  );
   const articleCover = selectedPost?.coverUrl ?? null;
+  const articleHtml = useMemo(
+    () => ({
+      __html: renderSafeMarkdown(selectedContent ?? '', {
+        stripFirstImage: Boolean(articleCover),
+        stripCoverUrl: articleCover,
+        cleanCodeFences: true,
+      }),
+    }),
+    [selectedContent, articleCover],
+  );
   const articleReadTime = selectedPost?.readTime ?? '1 min read';
+
+  useEffect(() => {
+    if (!id) {
+      lastBlogListSearch = location.search;
+    }
+  }, [id, location.search]);
 
   useEffect(() => {
     if (id && !postLoading && postNotFound) navigate('/blog', { replace: true });
   }, [id, postLoading, postNotFound, navigate]);
 
   useEffect(() => {
-    if (selectedPost) document.title = `${selectedPost.title} · TemporalSync`;
-  }, [selectedPost]);
+    if (!id) return;
+    document.title = selectedPost ? `${selectedPost.title} · TemporalSync` : 'Blog Article · TemporalSync';
+  }, [id, selectedPost]);
+
+  const locationStateSearch =
+    typeof (location.state as { fromSearch?: unknown } | null)?.fromSearch === 'string'
+      ? (location.state as { fromSearch: string }).fromSearch
+      : '';
+  const backToBlogTo = `/blog${location.search || locationStateSearch || lastBlogListSearch}`;
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
@@ -215,7 +236,7 @@ export const Blog = () => {
         ) : (
           <div className="mx-auto max-w-5xl space-y-5">
             <Link
-              to="/blog"
+              to={backToBlogTo}
               className="liquid-btn inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-xs font-display font-bold text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
             >
               <ArrowLeft size={16} aria-hidden="true" />

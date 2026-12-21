@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   parseStoredPosts,
   toBlogPostSummary,
@@ -142,6 +142,7 @@ export function usePosts() {
   const [posts, setPosts] = useState<BlogPostSummary[]>(() => getCachedSummaries() ?? []);
   const [loading, setLoading] = useState(() => getCachedSummaries() === null);
   const [error, setError] = useState<string | null>(null);
+  const requestSeq = useRef(0);
 
   const applyResult = useCallback((result: PostsResult) => {
     setPosts(result.posts);
@@ -151,16 +152,18 @@ export function usePosts() {
 
   const fetchPosts = useCallback(async (options?: { fresh?: boolean }) => {
     const fresh = options?.fresh ?? true;
+    const seq = ++requestSeq.current;
     setLoading(true);
-    applyResult(await loadPosts(fresh));
+    const result = await loadPosts(fresh);
+    if (requestSeq.current === seq) applyResult(result);
   }, [applyResult]);
 
   useEffect(() => {
-    let active = true;
+    const seq = ++requestSeq.current;
     void loadPosts(false).then((result) => {
-      if (active) applyResult(result);
+      if (requestSeq.current === seq) applyResult(result);
     });
-    return () => { active = false; };
+    return () => { requestSeq.current += 1; };
   }, [applyResult]);
 
   const refetch = useCallback(() => fetchPosts({ fresh: true }), [fetchPosts]);
@@ -200,8 +203,11 @@ export function usePost(id: string | undefined) {
   const currentError = state.id === id ? state.error : null;
   const currentNotFound = state.id === id ? state.notFound : resolveInitial(id).notFound;
 
+  const requestSeq = useRef(0);
+
   const refetch = useCallback(async () => {
     if (!id) return;
+    const seq = ++requestSeq.current;
     setState((prev) => ({
       id,
       post: prev.id === id ? prev.post : null,
@@ -210,18 +216,20 @@ export function usePost(id: string | undefined) {
       notFound: false,
     }));
     const result = await loadPostDetail(id, true);
-    setState({ id, ...result, loading: false });
+    if (requestSeq.current === seq) {
+      setState({ id, ...result, loading: false });
+    }
   }, [id]);
 
   useEffect(() => {
     if (!id) return;
-    let active = true;
+    const seq = ++requestSeq.current;
     void loadPostDetail(id, false).then((result) => {
-      if (active) {
+      if (requestSeq.current === seq) {
         setState({ id, ...result, loading: false });
       }
     });
-    return () => { active = false; };
+    return () => { requestSeq.current += 1; };
   }, [id]);
 
   return {
