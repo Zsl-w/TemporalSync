@@ -140,6 +140,7 @@ function ConceptContent({ concept, onUpdateLearningState, onSelectRelation, mess
         speech.onend = finish;
         speech.onerror = finish;
         speechRef.current = speech;
+        setIsPlayingAudio(true);
         window.speechSynthesis.speak(speech);
       } catch {
         finish();

@@ -19,6 +19,12 @@ export async function fetchConceptExplanation(query: string): Promise<Concept> {
   return parseConcept(await response.json());
 }
 
+function clampText(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value;
+  const sliced = value.slice(0, maxLength);
+  return /[\uD800-\uDBFF]$/.test(sliced) ? sliced.slice(0, -1) : sliced;
+}
+
 export async function askLexoraTutor(
   concept: Concept,
   question: string
@@ -29,9 +35,9 @@ export async function askLexoraTutor(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      conceptEnglish: concept.english,
-      conceptChinese: concept.chinese,
-      conciseDefinition: concept.conciseDefinition,
+      conceptEnglish: clampText(concept.english, 200),
+      conceptChinese: clampText(concept.chinese, 200),
+      conciseDefinition: clampText(concept.conciseDefinition, 600),
       question,
     }),
     signal: AbortSignal.timeout(30_000),

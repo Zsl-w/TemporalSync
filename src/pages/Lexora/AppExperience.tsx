@@ -102,6 +102,8 @@ export const LexoraExperience: React.FC = () => {
   const [hasSearchError, setHasSearchError] = useState(false);
   const [conversations, setConversations] = useState(() => new Map<string, TutorConversation>());
   const nextMessageId = useRef(0);
+  const searchInFlight = useRef(false);
+  const tutorInFlight = useRef(new Set<string>());
 
   const activeConcept = concepts.find((concept) => concept.id === activeConceptId) ?? concepts[0];
   const selectedId = activeConcept?.id ?? '';
@@ -118,7 +120,7 @@ export const LexoraExperience: React.FC = () => {
 
   const handleSearch = async (query: string) => {
     const normalized = normalize(query);
-    if (!normalized || isLoading) return;
+    if (!normalized || searchInFlight.current) return;
     const existing = concepts.find((concept) =>
       [concept.id, concept.english, concept.chinese].some((value) => normalize(value) === normalized),
     );
@@ -127,6 +129,7 @@ export const LexoraExperience: React.FC = () => {
       return;
     }
 
+    searchInFlight.current = true;
     setIsLoading(true);
     setHasSearchError(false);
     try {
@@ -135,7 +138,7 @@ export const LexoraExperience: React.FC = () => {
         concepts: previous.concepts.some((concept) => concept.id === generated.id)
           ? previous.concepts : [generated, ...previous.concepts],
         recentSearches: [
-          { id: generated.id, english: generated.english, chinese: generated.chinese, time: '刚刚' },
+          { id: generated.id, english: generated.english, chinese: generated.chinese, time: new Date().toISOString() },
           ...previous.recentSearches.filter((item) => item.id !== generated.id),
         ],
       }));
@@ -143,6 +146,7 @@ export const LexoraExperience: React.FC = () => {
     } catch {
       setHasSearchError(true);
     } finally {
+      searchInFlight.current = false;
       setIsLoading(false);
     }
   };
@@ -176,12 +180,15 @@ export const LexoraExperience: React.FC = () => {
       }));
     };
 
-    if (conversations.get(concept.id)?.pending) return;
+    if (tutorInFlight.current.has(concept.id)) return;
+    tutorInFlight.current.add(concept.id);
     appendMessage('user', question, true);
     try {
       appendMessage('tutor', await askLexoraTutor(concept, question), false);
     } catch {
       appendMessage('error', '', false);
+    } finally {
+      tutorInFlight.current.delete(concept.id);
     }
   };
 

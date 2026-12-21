@@ -56,6 +56,7 @@ const draftKey = 'ts-wechat-markdown';
 
 function safeUrl(value: string): boolean {
   if (/[\u0000-\u0020\u007f\\]/.test(value)) return false;
+  if (/^\/\//.test(value)) return false;
   try {
     const url = new URL(value, 'https://example.invalid/');
     return ['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol);
@@ -74,7 +75,7 @@ const inlineParser = new Marked({
     link({ href, tokens }) {
       const label = this.parser.parseInline(tokens);
       return safeUrl(href)
-        ? `<a href="${escapeHtml(href)}" style="color:${colors.greenText};text-decoration:underline;">${label}</a>`
+        ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:${colors.greenText};text-decoration:underline;">${label}</a>`
         : label;
     },
     image: ({ text }) => escapeHtml(text),
@@ -227,7 +228,7 @@ function convertMarkdownToWechatHtml(markdown: string) {
       continue;
     }
 
-    const fence = trimmed.match(/^```(\w+)?/);
+    const fence = trimmed.match(/^```([A-Za-z0-9_+.#-]*)\s*$/);
     if (fence) {
       flushParagraph();
       flushQuote();
@@ -367,7 +368,7 @@ export const WeChatConverter = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const previewHtml = useMemo(() => {
-    return DOMPurify.sanitize(convertMarkdownToWechatHtml(markdown));
+    return DOMPurify.sanitize(convertMarkdownToWechatHtml(markdown), { ADD_ATTR: ['target'] });
   }, [markdown]);
 
   useEffect(() => {
@@ -581,7 +582,8 @@ export const WeChatConverter = () => {
             <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 select-text scrollbar-thin">
               <div
                 ref={previewRef}
-                className="max-w-[620px] mx-auto rounded-xl bg-white shadow-lg ring-1 ring-black/10 dark:ring-white/15 overflow-hidden [overflow-wrap:anywhere] [&>section]:bg-white!"
+                className="max-w-[620px] mx-auto rounded-xl shadow-lg ring-1 ring-black/10 dark:ring-white/15 overflow-hidden [overflow-wrap:anywhere]"
+                style={{ backgroundColor: colors.paper }}
                 dangerouslySetInnerHTML={{ __html: previewHtml }}
               />
             </div>

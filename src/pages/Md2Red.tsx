@@ -22,6 +22,8 @@ const themes = [
 const draftKey = 'ts-md2red-draft';
 const defaultDraft = { markdown: initialSample, authorHandle: '时韵.md', themeIndex: 0 };
 const cardFont = 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
+const monoFont = 'ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace';
+const maxImportBytes = 2 * 1024 * 1024;
 
 function loadDraft() {
   try {
@@ -51,15 +53,43 @@ function downloadCard(html: string, author: string, theme: (typeof themes)[numbe
   const commands: (() => void)[] = [];
   let y = 108;
 
-  function textBlock(text: string, x: number, size: number, weight = 400, color: string = theme.ink, quote = false) {
+  function textBlock(
+    text: string,
+    x: number,
+    size: number,
+    weight = 400,
+    color: string = theme.ink,
+    quote = false,
+    monospace = false,
+  ) {
     if (!text.trim()) return;
-    const font = `${weight} ${size}px ${cardFont}`;
+    const font = `${weight} ${size}px ${monospace ? monoFont : cardFont}`;
     const lineHeight = Math.ceil(size * 1.52);
     const maxWidth = width - padding - x;
     const lines: string[] = [];
     const start = y;
     ctx.font = font;
     for (const paragraph of text.split('\n')) {
+      if (monospace) {
+        const normalized = paragraph.replace(/\t/g, '  ');
+        if (!normalized.length) {
+          lines.push('');
+          continue;
+        }
+        let line = '';
+        const graphemes = segmenter
+          ? Array.from(segmenter.segment(normalized), entry => entry.segment)
+          : Array.from(normalized);
+        for (const segment of graphemes) {
+          if (line && ctx.measureText(line + segment).width > maxWidth) {
+            lines.push(line);
+            line = '';
+          }
+          line += segment;
+        }
+        lines.push(line);
+        continue;
+      }
       let line = '';
       for (const word of paragraph.match(/[^\s\p{Script=Han}]+|[\s\p{Script=Han}]/gu) ?? []) {
         if (line && ctx.measureText(line + word).width > maxWidth) {
@@ -128,7 +158,22 @@ function downloadCard(html: string, author: string, theme: (typeof themes)[numbe
       } else if (tag === 'BLOCKQUOTE') {
         flush();
         drawBlocks(node, indent + 16, true);
-      } else if (tag === 'P' || tag === 'DIV' || tag === 'PRE') {
+      } else if (tag === 'PRE' || (tag === 'CODE' && (node.parentElement?.tagName === 'PRE' || (node.textContent ?? '').includes('\n')))) {
+        flush();
+        const rawCode = (node.textContent ?? '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+        textBlock(prefix + rawCode, x, 15, 400, quoted ? theme.accent : theme.ink, quoted, true);
+        prefix = '';
+      } else if (tag === 'TABLE') {
+        flush();
+        const rows = Array.from(node.querySelectorAll('tr'))
+          .filter((row): row is HTMLTableRowElement => row.closest('table') === node)
+          .map(row => Array.from(row.cells).map(cell => (cell.textContent ?? '').replace(/\s+/g, ' ').trim()).join(' | '))
+          .filter(row => row.length > 0);
+        if (rows.length > 0) {
+          textBlock(prefix + rows.join('\n'), x, 16, 400, quoted ? theme.accent : theme.ink, quoted);
+          prefix = '';
+        }
+      } else if (tag === 'P' || tag === 'DIV') {
         flush();
         drawBlocks(node, indent, quoted, prefix);
         prefix = '';
@@ -245,17 +290,34 @@ export const Md2Red = () => {
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (file.size > maxImportBytes) {
+      showToast(language === 'zh' ? '文件过大，请选择不超过 2 MB 的 Markdown 文件' : 'File is too large. Choose a Markdown file up to 2 MB.', true);
+      return;
+    }
+    if (markdown.trim() && markdown !== defaultDraft.markdown) {
+      const confirmed = window.confirm(
+        language === 'zh'
+          ? '导入将覆盖当前编辑器中的内容，是否继续？'
+          : 'Importing will overwrite the current editor content. Continue?',
+      );
+      if (!confirmed) return;
+    }
     const reader = new FileReader();
     reader.onload = (event) => {
       const text = event.target?.result;
       if (typeof text === 'string') {
         setMarkdown(text);
         showToast(language === 'zh' ? '导入成功' : 'Imported successfully');
+      } else {
+        showToast(language === 'zh' ? '导入失败，无法读取文件内容' : 'Import failed. Could not read file contents.', true);
       }
     };
+    reader.onerror = () => {
+      showToast(language === 'zh' ? '导入失败，无法读取文件' : 'Import failed. Could not read the file.', true);
+    };
     reader.readAsText(file);
-    e.target.value = '';
   };
 
   const copyText = async (raw = false) => {

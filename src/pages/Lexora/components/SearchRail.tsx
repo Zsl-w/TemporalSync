@@ -10,6 +10,23 @@ const englishTimes = new Map([
   ['1天前', '1d ago'],
 ]);
 
+function formatRelativeTime(value: string, isZh: boolean): string {
+  if (!value) return '';
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(value)) {
+    return isZh ? value : englishTimes.get(value) ?? value;
+  }
+  const timestamp = Date.parse(value);
+  if (Number.isNaN(timestamp)) return isZh ? value : englishTimes.get(value) ?? value;
+  const diffMinutes = Math.floor((Date.now() - timestamp) / 60_000);
+  if (diffMinutes < 1) return isZh ? '刚刚' : 'Just now';
+  if (diffMinutes < 60) return isZh ? `${diffMinutes}分钟前` : `${diffMinutes}m ago`;
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) return isZh ? `${diffHours}小时前` : `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 30) return isZh ? `${diffDays}天前` : `${diffDays}d ago`;
+  return new Intl.DateTimeFormat(isZh ? 'zh-CN' : 'en-US', { month: 'short', day: 'numeric' }).format(timestamp);
+}
+
 interface SearchRailProps {
   concepts: Concept[];
   recentSearches: RecentSearch[];
@@ -107,7 +124,7 @@ export const SearchRail: React.FC<SearchRailProps> = ({
         <div className="relative flex flex-col gap-2">
           {visibleSearches.map((concept) => {
             const isActive = concept.id === activeConceptId;
-            const time = isZh ? concept.time : englishTimes.get(concept.time) ?? concept.time;
+            const time = formatRelativeTime(concept.time, isZh);
             return (
               <div
                 key={concept.id}
