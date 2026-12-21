@@ -1,4 +1,5 @@
 import { getStore } from '@edgeone/pages-blob';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -71,7 +72,7 @@ export function createLocalFileFeedCache(baseDir: string): FeedCacheStore {
         assertValidKey(key);
         await fs.mkdir(cacheDir, { recursive: true });
         const target = filePath(key);
-        const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
+        const temp = `${target}.${randomUUID()}.tmp`;
         const entry: FeedCacheEntry<T> = { value, updatedAt };
         await fs.writeFile(temp, JSON.stringify(entry), 'utf8');
         await fs.rename(temp, target);

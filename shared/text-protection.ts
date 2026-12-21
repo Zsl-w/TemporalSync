@@ -9,7 +9,7 @@ const TOKEN_CLOSE = '⟧';
 const URL_RE = /https?:\/\/[^\s<>()]+/gi;
 const DOI_RE = /\b10\.\d{4,9}\/[^\s,;()<>[\]]+/g;
 const INLINE_LATEX_RE = /\$([^\s$\n](?:[^$\n]{0,78}[^\s$\n])?)\$/g;
-const SUB_SUP_VAR_RE = /\b[A-Za-zΑ-Ωα-ω](?:_\{[A-Za-z0-9,+\-]{1,10}\}|\^\{[A-Za-z0-9,+\-*†‡]{1,10}\}){1,2}/g;
+const SUB_SUP_VAR_RE = /(?<![A-Za-z0-9_Α-Ωα-ω])[A-Za-zΑ-Ωα-ω](?:_\{[A-Za-z0-9,+\-]{1,10}\}|\^\{[A-Za-z0-9,+\-*†‡]{1,10}\}){1,2}/g;
 const CITATION_RE = /\[\s*\d+(?:\s*[-–—,]\s*\d+)*\s*\]/g;
 const STAT_EXPR_RE =
   /\b(?:p\s*[<>=≤≥]\s*(?:0?\.\d+(?:[eE][-+]?\d+)?|\d+\.\d+[eE][-+]?\d+)|R(?:\^2|²)\s*=\s*\d+(?:\.\d+)?|CI\s*:?\s*-?\d+(?:\.\d+)?\s*(?:[-–—]|\bto\b)\s*-?\d+(?:\.\d+)?)/gi;
@@ -214,11 +214,21 @@ export function validateTranslationQuality(
       ).trim(),
     ),
   );
+  // Exempt tokens literally present in the source text (e.g. 〖...〗 notation).
+  const sourceLiterals = new Set<string>();
+  TOKEN_PATTERN_RE.lastIndex = 0;
+  let sourceMatch: RegExpExecArray | null;
+  while ((sourceMatch = TOKEN_PATTERN_RE.exec(source)) !== null) {
+    if (sourceMatch[0].startsWith('〖') && sourceMatch[0].endsWith('〗')) {
+      sourceLiterals.add(sourceMatch[0].slice(1, -1).trim());
+    }
+  }
   TOKEN_PATTERN_RE.lastIndex = 0;
   let strayMatch: RegExpExecArray | null;
   while ((strayMatch = TOKEN_PATTERN_RE.exec(translated)) !== null) {
     const inner = strayMatch[0].slice(1, -1).trim();
-    if (!allowedInner.has(inner)) {
+    const isSourceLiteral = strayMatch[0].startsWith('〖') && strayMatch[0].endsWith('〗') && sourceLiterals.has(inner);
+    if (!allowedInner.has(inner) && !isSourceLiteral) {
       return { ok: false, reason: `Unexpected hallucinated placeholder token: ${strayMatch[0]}` };
     }
   }

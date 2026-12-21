@@ -27,7 +27,45 @@ function fromBase64Url(value: string): Uint8Array | null {
   }
 }
 
-async function importSessionKey(passcode: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {
+function toHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+async function importSessionKey(
+  passcode: string,
+  usage: 'sign' | 'verify',
+  sessionSecret?: string,
+): Promise<CryptoKey> {
+  const secret = sessionSecret?.trim();
+  if (secret) {
+    const passcodeDigest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      encoder.encode(`ts-blog-admin-key:${passcode}`),
+    );
+    const masterKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const derived = await globalThis.crypto.subtle.sign(
+      'HMAC',
+      masterKey,
+      encoder.encode(`ts-blog-admin-session-key-v1:${toHex(new Uint8Array(passcodeDigest))}`),
+    );
+    return globalThis.crypto.subtle.importKey(
+      'raw',
+      derived,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      [usage],
+    );
+  }
   return globalThis.crypto.subtle.importKey(
     'raw',
     encoder.encode(passcode),
@@ -64,11 +102,15 @@ export async function verifyBlogAdminPasscode(candidate: string, expected: strin
   return diff === 0;
 }
 
-export async function createBlogAdminSessionToken(passcode: string, nowMs = Date.now()): Promise<string> {
+export async function createBlogAdminSessionToken(
+  passcode: string,
+  nowMs = Date.now(),
+  sessionSecret?: string,
+): Promise<string> {
   const issuedAt = Math.floor(nowMs);
   const expiresAt = issuedAt + BLOG_ADMIN_SESSION_TTL_MS;
   const payload = `${issuedAt}.${expiresAt}`;
-  const key = await importSessionKey(passcode, 'sign');
+  const key = await importSessionKey(passcode, 'sign', sessionSecret);
   const signature = await globalThis.crypto.subtle.sign(
     'HMAC',
     key,
@@ -81,6 +123,7 @@ export async function verifyBlogAdminSessionCookie(
   cookieHeader: string | null,
   passcode: string,
   nowMs = Date.now(),
+  sessionSecret?: string,
 ): Promise<boolean> {
   if (!passcode.trim() || !cookieHeader) return false;
   const token = parseCookieValue(cookieHeader, BLOG_ADMIN_SESSION_COOKIE);
@@ -106,7 +149,7 @@ export async function verifyBlogAdminSessionCookie(
   const sigBytes = fromBase64Url(sigStr);
   if (!sigBytes) return false;
 
-  const key = await importSessionKey(passcode, 'verify');
+  const key = await importSessionKey(passcode, 'verify', sessionSecret);
   return globalThis.crypto.subtle.verify(
     'HMAC',
     key,

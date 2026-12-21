@@ -15,7 +15,7 @@ export function parseTutorInput(value: unknown): { question: string; conceptEngl
   const result = { question: value.question.trim(), conceptEnglish: '', conceptChinese: '', conciseDefinition: '' };
   for (const key of ['conceptEnglish', 'conceptChinese', 'conciseDefinition'] as const) {
     if (value[key] === undefined) continue;
-    if (typeof value[key] !== 'string' || value[key].length > (key === 'conciseDefinition' ? 600 : 200)) throw new Error('Invalid concept context');
+    if (typeof value[key] !== 'string' || value[key].length > (key === 'conciseDefinition' ? 1200 : 200)) throw new Error('Invalid concept context');
     result[key] = value[key];
   }
   return result;
@@ -33,17 +33,26 @@ export function parseConcept(value: unknown): Concept {
     !value.deepExplanation.every((text): text is string => typeof text === 'string') ||
     !Array.isArray(value.relations)) throw new Error('Invalid concept response');
   return {
-    id, domain: stringField(value, 'domain'), english: stringField(value, 'english'),
-    chinese: stringField(value, 'chinese'), pronunciation: stringField(value, 'pronunciation'),
-    conciseDefinition: stringField(value, 'conciseDefinition'),
-    deepExplanation: value.deepExplanation.map((text) => text), learningState: 'new',
-    relations: value.relations.map((relation) => {
+    id: id.trim().slice(0, 120),
+    domain: stringField(value, 'domain').trim().slice(0, 120),
+    english: stringField(value, 'english').trim().slice(0, 200),
+    chinese: stringField(value, 'chinese').trim().slice(0, 200),
+    pronunciation: stringField(value, 'pronunciation').trim().slice(0, 120),
+    conciseDefinition: stringField(value, 'conciseDefinition').trim().slice(0, 1200),
+    deepExplanation: value.deepExplanation.slice(0, 12).map((text) => text.trim().slice(0, 4000)),
+    learningState: 'new',
+    relations: value.relations.slice(0, 20).map((relation) => {
       if (!isRecord(relation)) throw new Error('Invalid concept response');
       const type = relation.type;
       if (type !== 'prerequisite' && type !== 'current' && type !== 'derived' && type !== 'analogy') {
         throw new Error('Invalid concept response');
       }
-      return { id: stringField(relation, 'id'), type, english: stringField(relation, 'english'), chinese: stringField(relation, 'chinese') };
+      return {
+        id: stringField(relation, 'id').trim().slice(0, 120),
+        type,
+        english: stringField(relation, 'english').trim().slice(0, 200),
+        chinese: stringField(relation, 'chinese').trim().slice(0, 200),
+      };
     }),
   };
 }

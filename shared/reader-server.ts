@@ -18,6 +18,8 @@ import {
 import { completionText } from './lexora-validation';
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const MAX_PDF_REDIRECTS = 4;
+const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
 
 function decodeXmlEntities(value: string): string {
   return value
@@ -107,54 +109,71 @@ export async function resolvePaperByIdentifier(
   let abstract: string | undefined;
   let pdfUrl: string | undefined;
 
+  let crossrefOk = false;
+  let openAlexOk = false;
+
   if (crossrefRes.status === 'fulfilled' && crossrefRes.value.ok) {
-    const payload = (await crossrefRes.value.json()) as {
-      message?: {
-        title?: string[];
-        author?: { given?: string; family?: string; name?: string }[];
-        'container-title'?: string[];
-        published?: { 'date-parts'?: number[][] };
-        abstract?: string;
-        link?: { URL?: string; 'content-type'?: string }[];
+    try {
+      const payload = (await crossrefRes.value.json()) as {
+        message?: {
+          title?: string[];
+          author?: { given?: string; family?: string; name?: string }[];
+          'container-title'?: string[];
+          published?: { 'date-parts'?: number[][] };
+          abstract?: string;
+          link?: { URL?: string; 'content-type'?: string }[];
+        };
       };
-    };
-    const msg = payload.message;
-    if (msg) {
-      title = msg.title?.[0]?.trim() || '';
-      authors = (msg.author ?? [])
-        .map((a) => [a.given, a.family].filter(Boolean).join(' ').trim() || a.name?.trim() || '')
-        .filter(Boolean);
-      year = msg.published?.['date-parts']?.[0]?.[0];
-      venue = msg['container-title']?.[0]?.trim() || undefined;
-      abstract = msg.abstract ? msg.abstract.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
-      const pdfCandidate = msg.link?.find((l) => l['content-type']?.includes('pdf') && l.URL)?.URL;
-      if (pdfCandidate && isAllowedPdfUrl(pdfCandidate)) pdfUrl = pdfCandidate;
+      crossrefOk = true;
+      const msg = payload.message;
+      if (msg) {
+        title = msg.title?.[0]?.trim() || '';
+        authors = (msg.author ?? [])
+          .map((a) => [a.given, a.family].filter(Boolean).join(' ').trim() || a.name?.trim() || '')
+          .filter(Boolean);
+        year = msg.published?.['date-parts']?.[0]?.[0];
+        venue = msg['container-title']?.[0]?.trim() || undefined;
+        abstract = msg.abstract ? msg.abstract.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : undefined;
+        const pdfCandidate = msg.link?.find((l) => l['content-type']?.includes('pdf') && l.URL)?.URL;
+        if (pdfCandidate && isAllowedPdfUrl(pdfCandidate)) pdfUrl = pdfCandidate;
+      }
+    } catch {
+      // Treat malformed Crossref JSON as an upstream failure without blocking OpenAlex.
     }
+  } else if (crossrefRes.status === 'fulfilled' && crossrefRes.value.status === 404) {
+    crossrefOk = true;
   }
 
   if (openAlexRes.status === 'fulfilled' && openAlexRes.value.ok) {
-    const work = (await openAlexRes.value.json()) as {
-      title?: string;
-      publication_year?: number;
-      primary_location?: {
-        pdf_url?: string | null;
-        source?: { display_name?: string | null } | null;
-      } | null;
-      best_oa_location?: { pdf_url?: string | null } | null;
-      authorships?: { author?: { display_name?: string | null } | null }[];
-    };
-    if (!title && work.title) title = work.title.trim();
-    if (!authors.length && Array.isArray(work.authorships)) {
-      authors = work.authorships.map((a) => a.author?.display_name?.trim() || '').filter(Boolean);
+    try {
+      const work = (await openAlexRes.value.json()) as {
+        title?: string;
+        publication_year?: number;
+        primary_location?: {
+          pdf_url?: string | null;
+          source?: { display_name?: string | null } | null;
+        } | null;
+        best_oa_location?: { pdf_url?: string | null } | null;
+        authorships?: { author?: { display_name?: string | null } | null }[];
+      };
+      openAlexOk = true;
+      if (!title && work.title) title = work.title.trim();
+      if (!authors.length && Array.isArray(work.authorships)) {
+        authors = work.authorships.map((a) => a.author?.display_name?.trim() || '').filter(Boolean);
+      }
+      if (!year && typeof work.publication_year === 'number') year = work.publication_year;
+      if (!venue && work.primary_location?.source?.display_name) {
+        venue = work.primary_location.source.display_name.trim();
+      }
+      const oaCandidate = work.best_oa_location?.pdf_url || work.primary_location?.pdf_url;
+      if (!pdfUrl && oaCandidate && isAllowedPdfUrl(oaCandidate)) {
+        pdfUrl = oaCandidate;
+      }
+    } catch {
+      // Treat malformed OpenAlex JSON as an upstream failure without blocking Crossref.
     }
-    if (!year && typeof work.publication_year === 'number') year = work.publication_year;
-    if (!venue && work.primary_location?.source?.display_name) {
-      venue = work.primary_location.source.display_name.trim();
-    }
-    const oaCandidate = work.best_oa_location?.pdf_url || work.primary_location?.pdf_url;
-    if (!pdfUrl && oaCandidate && isAllowedPdfUrl(oaCandidate)) {
-      pdfUrl = oaCandidate;
-    }
+  } else if (openAlexRes.status === 'fulfilled' && openAlexRes.value.status === 404) {
+    openAlexOk = true;
   }
 
   if (!pdfUrl && /^10\.1371\/journal\.pone\./i.test(identifier.id)) {
@@ -162,7 +181,10 @@ export async function resolvePaperByIdentifier(
     if (isAllowedPdfUrl(plosPdf)) pdfUrl = plosPdf;
   }
 
-  if (!title) throw new Error('NotFound');
+  if (!title) {
+    if (!crossrefOk && !openAlexOk) throw new Error('UpstreamError');
+    throw new Error('NotFound');
+  }
 
   return {
     id: `doi:${identifier.id.toLowerCase()}`,
@@ -178,35 +200,135 @@ export async function resolvePaperByIdentifier(
   };
 }
 
+function hasPdfMagic(header: Uint8Array, length: number): boolean {
+  if (length < PDF_MAGIC.byteLength) return false;
+  for (let i = 0; i < PDF_MAGIC.byteLength; i++) {
+    if (header[i] !== PDF_MAGIC[i]) return false;
+  }
+  return true;
+}
+
 export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Promise<Response> {
   if (!isAllowedPdfUrl(pdfUrl)) {
     return Response.json({ error: 'PDF host is not in the open-access allowlist' }, { status: 400 });
   }
-  const response = await fetcher(pdfUrl, {
-    signal: AbortSignal.timeout(20_000),
-    headers: { Accept: 'application/pdf,application/octet-stream;q=0.9' },
-  });
-  if (!response.ok) throw new Error('UpstreamError');
+
+  let currentUrl = pdfUrl;
+  let response: Response | undefined;
+
+  for (let hop = 0; hop <= MAX_PDF_REDIRECTS; hop++) {
+    if (!isAllowedPdfUrl(currentUrl)) {
+      return Response.json({ error: 'PDF host is not in the open-access allowlist' }, { status: 400 });
+    }
+    const res = await fetcher(currentUrl, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20_000),
+      headers: { Accept: 'application/pdf,application/octet-stream;q=0.9' },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      void res.body?.cancel().catch(() => {});
+      if (hop >= MAX_PDF_REDIRECTS) {
+        throw new Error('UpstreamError');
+      }
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error('UpstreamError');
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        return Response.json({ error: 'Invalid PDF redirect URL' }, { status: 400 });
+      }
+      if (!isAllowedPdfUrl(nextUrl)) {
+        return Response.json({ error: 'PDF host is not in the open-access allowlist' }, { status: 400 });
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    response = res;
+    break;
+  }
+
+  if (!response || !response.ok) {
+    void response?.body?.cancel().catch(() => {});
+    throw new Error('UpstreamError');
+  }
 
   const contentLength = Number(response.headers.get('content-length') || '0');
-  if (contentLength > MAX_PDF_BYTES) {
+  if (Number.isFinite(contentLength) && contentLength > MAX_PDF_BYTES) {
+    void response.body?.cancel().catch(() => {});
     return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
   }
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (contentType && !contentType.includes('pdf') && !contentType.includes('octet-stream')) {
+    void response.body?.cancel().catch(() => {});
     throw new Error('UpstreamError');
   }
 
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > MAX_PDF_BYTES) {
-    return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
-  }
-  const magic = new TextDecoder('ascii').decode(buffer.slice(0, 5));
-  if (!magic.startsWith('%PDF-')) {
-    throw new Error('UpstreamError');
+  const headerBuf = new Uint8Array(PDF_MAGIC.byteLength);
+  let headerLen = 0;
+  let totalBytes = 0;
+  let merged: Uint8Array;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+
+        if (headerLen < PDF_MAGIC.byteLength) {
+          const take = Math.min(PDF_MAGIC.byteLength - headerLen, value.byteLength);
+          headerBuf.set(value.subarray(0, take), headerLen);
+          headerLen += take;
+          if (headerLen === PDF_MAGIC.byteLength && !hasPdfMagic(headerBuf, headerLen)) {
+            await reader.cancel().catch(() => {});
+            throw new Error('UpstreamError');
+          }
+        }
+
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_PDF_BYTES) {
+          await reader.cancel().catch(() => {});
+          return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
+        }
+        chunks.push(value);
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      throw error;
+    }
+
+    if (!hasPdfMagic(headerBuf, headerLen)) {
+      throw new Error('UpstreamError');
+    }
+    if (chunks.length === 1) {
+      merged = chunks[0];
+    } else {
+      merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+  } else {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > MAX_PDF_BYTES) {
+      return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
+    }
+    merged = new Uint8Array(buffer);
+    if (!hasPdfMagic(merged, merged.byteLength)) {
+      throw new Error('UpstreamError');
+    }
   }
 
-  return new Response(buffer, {
+  const outBody = new Uint8Array(merged.byteLength);
+  outBody.set(merged);
+  return new Response(outBody.buffer, {
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
@@ -371,10 +493,11 @@ async function translateKeyedBatch(
   fetcher: typeof fetch,
   domain?: string,
   glossary?: GlossaryTerm[],
+  timeoutMs = 35_000,
 ): Promise<KeyedBatchResult> {
   const userContent = formatKeyedTranslateUserContent(paperTitle, items, domain, glossary);
   const hasPlaceholders = items.some((it) => it.text.includes('⟦'));
-  const { signal, cleanup } = createTimeoutSignal(35_000);
+  const { signal, cleanup } = createTimeoutSignal(Math.max(1_000, timeoutMs));
   try {
     const response = await fetcher('https://api.deepseek.com/chat/completions', {
       method: 'POST',
@@ -418,6 +541,7 @@ export async function runReaderAi(
   const input: ReaderAiInput = parseReaderAiInput(rawBody);
 
   if (input.mode === 'translate' && input.items?.length) {
+    const TOTAL_BUDGET_MS = 35_000;
     const startedAt = Date.now();
     const initial = await translateKeyedBatch(
       input.paperTitle,
@@ -427,13 +551,15 @@ export async function runReaderAi(
       fetcher,
       input.domain,
       input.glossary,
+      TOTAL_BUDGET_MS,
     );
     const translationsById: Record<string, string> = { ...initial.translationsById };
     let truncated = initial.truncated;
     const missing = input.items.filter((it) => !translationsById[it.id]?.trim());
     const elapsedMs = Date.now() - startedAt;
+    const remainingBudgetMs = TOTAL_BUDGET_MS - elapsedMs;
 
-    if (missing.length > 0 && missing.length <= 2 && elapsedMs < 18_000 && !truncated) {
+    if (missing.length > 0 && missing.length <= 2 && remainingBudgetMs > 3_000 && elapsedMs < 18_000 && !truncated) {
       const recovered = await translateKeyedBatch(
         input.paperTitle,
         missing,
@@ -442,6 +568,7 @@ export async function runReaderAi(
         fetcher,
         input.domain,
         input.glossary,
+        remainingBudgetMs,
       );
       Object.assign(translationsById, recovered.translationsById);
       if (recovered.truncated) truncated = true;
@@ -506,12 +633,15 @@ export async function runReaderAi(
 
   const jsonMode = input.mode === 'guide' || input.mode === 'mindmap' || input.mode === 'translate' || input.mode === 'glossary';
 
+  const translateItems = input.mode === 'translate'
+    ? (input.paragraphs.length ? input.paragraphs : [input.selection])
+    : [];
+
   let userContent = `<paper_title>${xml(input.paperTitle)}</paper_title>\n`;
   if (input.excerpt) userContent += `<paper_excerpt>\n${xml(input.excerpt)}\n</paper_excerpt>\n`;
   if (input.selection) userContent += `<selected_text>\n${xml(input.selection)}\n</selected_text>\n`;
   if (input.mode === 'translate') {
-    const items = input.paragraphs.length ? input.paragraphs : [input.selection];
-    userContent += `<paragraphs>\n${items.map((p, idx) => `<item index="${idx}">${xml(p)}</item>`).join('\n')}\n</paragraphs>`;
+    userContent += `<paragraphs>\n${translateItems.map((p, idx) => `<item index="${idx}">${xml(p)}</item>`).join('\n')}\n</paragraphs>`;
   } else if (input.question) {
     userContent += `<user_question>${xml(input.question)}</user_question>`;
   }
@@ -531,11 +661,7 @@ export async function runReaderAi(
       max_tokens: input.mode === 'translate' ? 4096 : input.mode === 'guide' || input.mode === 'mindmap' ? 2200 : 1400,
       temperature: jsonMode ? 0.25 : 0.45,
       ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPTS[input.mode] },
-        ...(input.mode === 'chat' ? input.history : []),
-        { role: 'user', content: userContent },
-      ],
+      messages,
     }),
   });
   if (!response.ok) throw new Error('UpstreamError');
@@ -544,6 +670,6 @@ export async function runReaderAi(
   if (input.mode === 'glossary') return { glossary: parseGlossaryJson(text) };
   if (input.mode === 'guide') return { guide: parseGuideJson(text) };
   if (input.mode === 'mindmap') return { mindMap: parseMindMapJson(text) };
-  if (input.mode === 'translate') return parseTranslationJson(text);
+  if (input.mode === 'translate') return parseTranslationJson(text, translateItems.length);
   return { answer: text };
 }

@@ -123,6 +123,16 @@ const ALLOWED_PDF_HOSTS = new Set([
 const ARXIV_ID_RE = /^(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?\/\d{7}(?:v\d+)?)$/i;
 const DOI_RE = /^10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+$/;
 const ALLOWED_MODES = new Set<ReaderAiMode>(['guide', 'mindmap', 'translate', 'explain', 'chat', 'glossary', 'layout_audit']);
+const ALLOWED_LAYOUT_ROLES = new Set([
+  'title', 'heading', 'heading1', 'heading2', 'heading3', 'abstract', 'body',
+  'caption', 'footnote', 'appendix_heading', 'glossary', 'author',
+  'header_footer', 'formula', 'table_cell', 'figure_label', 'reference', 'skip',
+]);
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: string): boolean {
+  return key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -170,7 +180,11 @@ export function parsePaperIdentifier(raw: string): { kind: 'arxiv'; id: string }
       if (!pathMatch) throw new Error('Invalid arXiv URL');
       candidate = pathMatch[1];
     } else if (host === 'doi.org' || host === 'dx.doi.org') {
-      candidate = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+      try {
+        candidate = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+      } catch {
+        throw new Error('Invalid DOI URL encoding');
+      }
     } else {
       throw new Error('Unsupported identifier URL host');
     }
@@ -367,7 +381,7 @@ export function parseLayoutAuditJson(text: string): LayoutAuditResult {
       const rolesRaw = Array.isArray(item.roles) ? item.roles : [];
       const r0 = typeof rolesRaw[0] === 'string' ? rolesRaw[0].trim().slice(0, 32) : 'heading2';
       const r1 = typeof rolesRaw[1] === 'string' ? rolesRaw[1].trim().slice(0, 32) : 'body';
-      if (id && afterLine >= 1 && r0 && r1) {
+      if (isSafeObjectKey(id) && afterLine >= 1 && ALLOWED_LAYOUT_ROLES.has(r0) && ALLOWED_LAYOUT_ROLES.has(r1)) {
         splits.push({ id, afterLine, roles: [r0, r1] });
       }
     }
@@ -376,8 +390,11 @@ export function parseLayoutAuditJson(text: string): LayoutAuditResult {
   const roles: Record<string, string> = {};
   if (isRecord(parsed.roles)) {
     for (const [key, val] of Object.entries(parsed.roles).slice(0, 80)) {
-      if (typeof val === 'string' && key.trim() && val.trim()) {
-        roles[key.trim().slice(0, 64)] = val.trim().slice(0, 32);
+      if (typeof val !== 'string') continue;
+      const safeKey = key.trim().slice(0, 64);
+      const safeRole = val.trim().slice(0, 32);
+      if (isSafeObjectKey(safeKey) && ALLOWED_LAYOUT_ROLES.has(safeRole)) {
+        roles[safeKey] = safeRole;
       }
     }
   }
@@ -385,8 +402,10 @@ export function parseLayoutAuditJson(text: string): LayoutAuditResult {
   const order: string[] = [];
   if (Array.isArray(parsed.order)) {
     for (const id of parsed.order.slice(0, 80)) {
-      if (typeof id === 'string' && id.trim() && !order.includes(id.trim())) {
-        order.push(id.trim().slice(0, 64));
+      if (typeof id !== 'string') continue;
+      const safeId = id.trim().slice(0, 64);
+      if (isSafeObjectKey(safeId) && !order.includes(safeId)) {
+        order.push(safeId);
       }
     }
   }
@@ -457,7 +476,7 @@ export function parseMindMapJson(text: string): MindMapNode {
   return sanitizeMindMapNode(root, 0, { value: 0 });
 }
 
-export function parseTranslationJson(text: string): { translations: string[] } {
+export function parseTranslationJson(text: string, expectedLength?: number): { translations: string[] } {
   const parsed: unknown = JSON.parse(stripJsonFence(text));
   if (!isRecord(parsed) || !Array.isArray(parsed.translations)) {
     throw new Error('Invalid translation payload');
@@ -466,6 +485,9 @@ export function parseTranslationJson(text: string): { translations: string[] } {
     if (typeof item !== 'string') throw new Error('Invalid translated paragraph');
     return item.trim();
   });
+  if (expectedLength !== undefined && translations.length !== expectedLength) {
+    throw new Error('Translation count mismatch');
+  }
   return { translations };
 }
 

@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" id="theme-color-meta" content="#F7F8FA" />
     <link rel="icon" type="image/png" href="/logo-mark.png" />
-    <link rel="preload" as="image" href="/assets/avatar.webp" type="image/webp" fetchpriority="high" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link id="ts-fonts" rel="stylesheet" media="print" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&amp;family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&amp;display=swap" />
@@ -16,11 +15,11 @@
     <meta property="og:site_name" content="TemporalSync" />
     <meta property="og:title" content="TemporalSync — Junli Wang" />
     <meta property="og:description" content="TemporalSync — Academic homepage, AI blog, curated feed, and lightweight research tools." />
-    <meta property="og:image" content="/logo-mark.png" />
+    <meta property="og:image" content="https://temporalsync.online/logo-mark.png" />
     <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content="TemporalSync — Junli Wang" />
     <meta name="twitter:description" content="TemporalSync — Academic homepage, AI blog, curated feed, and lightweight research tools." />
-    <meta name="twitter:image" content="/logo-mark.png" />
+    <meta name="twitter:image" content="https://temporalsync.online/logo-mark.png" />
     <title>TemporalSync — Junli Wang</title>
     <style>
       html {
@@ -33,34 +32,7 @@
         background-color: transparent;
       }
     </style>
-    <script>
-      (function() {
-        let theme = 'light';
-        try {
-          const stored = localStorage.getItem('ts-theme');
-          if (stored === 'light' || stored === 'dark' || stored === 'system') theme = stored;
-        } catch { /* Keep the default when browser storage is unavailable. */ }
-        const isDark = theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-        const meta = document.getElementById('theme-color-meta');
-        if (isDark) {
-          document.documentElement.classList.add('dark');
-          document.documentElement.classList.remove('light');
-          document.documentElement.style.backgroundColor = '#0B0D12';
-          if (meta) meta.setAttribute('content', '#0B0D12');
-        } else {
-          document.documentElement.classList.add('light');
-          document.documentElement.classList.remove('dark');
-          document.documentElement.style.backgroundColor = '#F7F8FA';
-          if (meta) meta.setAttribute('content', '#F7F8FA');
-        }
-        var fontLink = document.getElementById('ts-fonts');
-        if (fontLink) {
-          var activateFonts = function() { fontLink.media = 'all'; };
-          if (fontLink.sheet) activateFonts();
-          else fontLink.addEventListener('load', activateFonts, { once: true });
-        }
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

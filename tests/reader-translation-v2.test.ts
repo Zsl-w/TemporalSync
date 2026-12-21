@@ -472,3 +472,24 @@ test('validateTranslationQuality rejects hallucinated ⟦U1⟧ tokens when sourc
   assert.equal(res.ok, false);
   assert.match(res.reason ?? '', /hallucinated placeholder/i);
 });
+
+test('protectInlineFragments masks Greek subscript/superscript variables and validateTranslationQuality exempts source 〖...〗 literals', () => {
+  const source = 'We estimate parameters α_{i} and variance σ^{2} across trials.';
+  const { maskedText, tokens } = protectInlineFragments(source);
+  const values = Object.values(tokens);
+  assert.equal(values.includes('α_{i}'), true);
+  assert.equal(values.includes('σ^{2}'), true);
+  const restored = restoreInlineFragments(maskedText, tokens);
+  assert.deepEqual(restored.missingTokens, []);
+  assert.equal(restored.text, source);
+
+  const sourceWithLiteral = 'Compare marker 〖A1〗 across groups in the experiment.';
+  assert.equal(
+    validateTranslationQuality(sourceWithLiteral, '比较实验各组中的标记 〖A1〗。', {}).ok,
+    true,
+  );
+  assert.equal(
+    validateTranslationQuality('Compare marker across groups.', '比较各组中的标记 〖A1〗。', {}).ok,
+    false,
+  );
+});

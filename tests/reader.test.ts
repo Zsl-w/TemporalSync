@@ -656,3 +656,133 @@ test('reader auth allows EdgeOne internal proxy requests with Sec-Fetch-Site: sa
   );
   assert.equal(crossSite.status, 403);
 });
+
+test('proxyAllowedPdf follows allowed redirects, blocks SSRF hops, caps size while streaming, and checks magic bytes', async () => {
+  const { proxyAllowedPdf, resolvePaperByIdentifier } = await import('../shared/reader-server');
+  const { parseLayoutAuditJson, parseTranslationJson } = await import('../shared/reader-validation');
+
+  // Allowed relative redirect succeeds with manual redirect mode
+  let hop = 0;
+  const okRedirect = await proxyAllowedPdf('https://arxiv.org/pdf/1706.03762', async (_input, init) => {
+    assert.equal(init?.redirect, 'manual');
+    hop++;
+    if (hop === 1) {
+      return new Response(null, { status: 302, headers: { Location: '/pdf/1706.03762.pdf' } });
+    }
+    return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/pdf' },
+    });
+  });
+  assert.equal(okRedirect.status, 200);
+  assert.equal(hop, 2);
+
+  // Redirect to disallowed internal host returns 400
+  const ssrfRedirect = await proxyAllowedPdf('https://arxiv.org/pdf/1706.03762.pdf', async () =>
+    new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data' } }),
+  );
+  assert.equal(ssrfRedirect.status, 400);
+
+  // Too many redirects throws UpstreamError
+  await assert.rejects(() =>
+    proxyAllowedPdf('https://arxiv.org/pdf/1706.03762.pdf', async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://arxiv.org/pdf/loop.pdf' } }),
+    ),
+  );
+
+  // Chunked stream exceeding 25 MB cancels immediately and returns 413
+  let streamCancelled = false;
+  const oversized = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const first = new Uint8Array(1024 * 1024);
+      first.set([0x25, 0x50, 0x44, 0x46, 0x2d], 0);
+      for (let i = 0; i < 30; i++) {
+        controller.enqueue(i === 0 ? first : new Uint8Array(1024 * 1024));
+      }
+      controller.close();
+    },
+    cancel() { streamCancelled = true; },
+  });
+  const tooLarge = await proxyAllowedPdf('https://arxiv.org/pdf/big.pdf', async () =>
+    new Response(oversized, { status: 200, headers: { 'Content-Type': 'application/pdf' } }),
+  );
+  assert.equal(tooLarge.status, 413);
+  assert.equal(streamCancelled, true);
+
+  // Bad magic header rejects with UpstreamError
+  await assert.rejects(() =>
+    proxyAllowedPdf('https://arxiv.org/pdf/html.pdf', async () =>
+      new Response('<html>not a pdf</html>', { status: 200, headers: { 'Content-Type': 'application/pdf' } }),
+    ),
+  );
+
+  // Both DOI upstreams failing / returning invalid JSON -> UpstreamError (not NotFound)
+  await assert.rejects(
+    () => resolvePaperByIdentifier('10.1234/both-fail', async () => new Response('not-json', { status: 200 })),
+    /UpstreamError/,
+  );
+
+  // Malformed percent encoding in DOI URL -> 400 Invalid error
+  assert.throws(() => parsePaperIdentifier('https://doi.org/%ZZ'), /Invalid/);
+
+  // parseLayoutAuditJson rejects prototype-pollution keys and unknown roles
+  const audit = parseLayoutAuditJson(JSON.stringify({
+    splits: [{ id: '__proto__', afterLine: 1, roles: ['heading2', 'body'] }, { id: 'p1-b1', afterLine: 1, roles: ['evil_role', 'body'] }],
+    roles: { __proto__: 'body', constructor: 'title', 'p1-b0': 'author', 'p1-b2': 'script_tag' },
+    order: ['constructor', 'p1-b0'],
+  }));
+  assert.equal(audit.splits.length, 0);
+  assert.deepEqual(audit.roles, { 'p1-b0': 'author' });
+  assert.deepEqual(audit.order, ['p1-b0']);
+
+  // parseTranslationJson enforces expectedLength
+  assert.throws(() => parseTranslationJson('{"translations":["one"]}', 2), /count mismatch/i);
+  assert.deepEqual(parseTranslationJson('{"translations":["one","two"]}', 2), { translations: ['one', 'two'] });
+});
+
+test('reader resolve, pdf rate limits, and 128 KB AI body limit are enforced', async () => {
+  const handler = createApiHandler({
+    readerResolveRateLimit: { maxRequests: 1, windowMs: 60_000 },
+    readerPdfRateLimit: { maxRequests: 1, windowMs: 60_000 },
+    fetcher: async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://export.arxiv.org/api/query')) {
+        return new Response('<feed><entry><title>P</title><published>2020-01-01</published></entry></feed>', { status: 200 });
+      }
+      if (url.startsWith('https://arxiv.org/pdf/')) {
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31]), { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+      }
+      return Response.json({ choices: [{ message: { content: 'ok' } }] });
+    },
+  });
+  const cookie = await unlockCookie(handler);
+  const env = { DEEPSEEK_API_KEY: 'test-key', READER_ACCESS_PASSCODE: TEST_PASSCODE };
+
+  assert.equal((await handler(new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762', { headers: { Cookie: cookie } }), env, { clientIp: '10.1.0.1' })).status, 200);
+  assert.equal((await handler(new Request('https://temporalsync.online/api/reader/resolve?q=1706.03762', { headers: { Cookie: cookie } }), env, { clientIp: '10.1.0.1' })).status, 429);
+
+  assert.equal((await handler(new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`, { headers: { Cookie: cookie } }), env, { clientIp: '10.1.0.2' })).status, 200);
+  assert.equal((await handler(new Request(`https://temporalsync.online/api/reader/pdf?url=${encodeURIComponent('https://arxiv.org/pdf/1706.03762.pdf')}`, { headers: { Cookie: cookie } }), env, { clientIp: '10.1.0.2' })).status, 429);
+
+  // /api/reader/ai allows >32 KB (up to 128 KB) and rejects >128 KB with 413
+  const mediumPayload = JSON.stringify({ mode: 'translate', paperTitle: 'T', paragraphs: ['a'.repeat(40 * 1024)] });
+  assert.equal((await handler(new Request('https://temporalsync.online/api/reader/ai', {
+    method: 'POST',
+    headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
+    body: mediumPayload,
+  }), env, { clientIp: '10.1.0.3' })).status, 502); // Passed 128 KB cap & validation; mock returns non-JSON for translate
+
+  const hugePayload = JSON.stringify({ mode: 'chat', paperTitle: 'T', question: 'a'.repeat(130 * 1024) });
+  assert.equal((await handler(new Request('https://temporalsync.online/api/reader/ai', {
+    method: 'POST',
+    headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
+    body: hugePayload,
+  }), env, { clientIp: '10.1.0.4' })).status, 413);
+
+  // Validation error -> 400 (not 502)
+  assert.equal((await handler(new Request('https://temporalsync.online/api/reader/ai', {
+    method: 'POST',
+    headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ mode: 'invalid-mode' }),
+  }), env, { clientIp: '10.1.0.5' })).status, 400);
+});

@@ -96,3 +96,34 @@ test('local file feed cache persists and reloads JSON entries safely', async () 
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('edgeone waitUntil receives L2 persistence and SWR background refresh promises', async () => {
+  const feedCacheStore = createInMemoryFeedCache();
+  let now = 1_000_000;
+  let calls = 0;
+  const scheduled: Promise<unknown>[] = [];
+  const waitUntil = (p: Promise<unknown>) => { scheduled.push(p); };
+  const fetcher: typeof fetch = async () => {
+    calls += 1;
+    return Response.json({ items: [{ ...sampleNewsItem, title: `W${calls}` }] });
+  };
+
+  const h1 = createApiHandler({ clock: () => now, fetcher, feedCacheStore, runtime: 'edgeone' });
+  const r1 = await h1(new Request('https://example.com/api/ai-news'), {}, { runtime: 'edgeone', waitUntil });
+  assert.equal(r1.status, 200);
+  assert.ok(scheduled.length >= 1, 'waitUntil should receive l2.set promise');
+  await Promise.all(scheduled);
+
+  now += 10 * 60 * 1000;
+  const swrScheduled: Promise<unknown>[] = [];
+  const h2 = createApiHandler({ clock: () => now, fetcher, feedCacheStore, runtime: 'edgeone' });
+  const r2 = await h2(new Request('https://example.com/api/ai-news'), {}, {
+    runtime: 'edgeone',
+    waitUntil: (p) => { swrScheduled.push(p); },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get('X-Cache'), 'STALE');
+  assert.ok(swrScheduled.length >= 1, 'waitUntil should receive SWR refresh promise');
+  await Promise.all(swrScheduled);
+  assert.equal(calls, 2);
+});

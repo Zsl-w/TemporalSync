@@ -106,7 +106,7 @@ test('health, method dispatch, OPTIONS, retirement and unknown routes are consis
   noStore(health, 200);
   assert.deepEqual(await health.json(), { ok: true, runtime: 'test', timestamp: '1970-01-01T00:00:00.000Z' });
   assert.equal((await (await handleApiRequest(request('health'), {}, { runtime: 'edgeone' })).json()).runtime, 'edgeone');
-  for (const [route, method] of [['health', 'GET'], ['neuro-feed', 'GET'], ['ai-news', 'GET'], ['ai-hot-topics', 'GET'], ['blogs', 'GET, POST'], ['blogs/admin/auth', 'GET, POST, DELETE'], ['blogs/media', 'POST'], ['blogs/media/1234-abcd.png', 'GET'], ['blogs/sample-post', 'GET, PUT, DELETE'], ['lexora/explain', 'POST'], ['lexora/tutor', 'POST'], ['content-studio/generate', 'POST']]) {
+  for (const [route, method] of [['health', 'GET'], ['neuro-feed', 'GET'], ['ai-news', 'GET'], ['ai-hot-topics', 'GET'], ['blogs', 'GET, POST'], ['blogs/admin/auth', 'GET, POST, DELETE'], ['blogs/admin/gc-media', 'POST'], ['blogs/admin/rebuild-index', 'POST'], ['blogs/media', 'POST'], ['blogs/media/1234-abcd.png', 'GET'], ['blogs/sample-post', 'GET, PUT, DELETE'], ['lexora/explain', 'POST'], ['lexora/tutor', 'POST'], ['content-studio/generate', 'POST']]) {
     const wrong = await handler(new Request(`https://example.com/api/${route}`, { method: 'PATCH' }));
     noStore(wrong, 405);
     assert.equal(wrong.headers.get('Allow'), `${method}, OPTIONS`);
@@ -131,7 +131,7 @@ test('Lexora rejects malformed, oversized and invalid input before upstream acce
     noStore(await handler(new Request('https://example.com/api/lexora/explain', { method: 'POST', body: raw }), credentials), 400);
   }
   noStore(await handler(request('lexora/explain', { query: '中'.repeat(12000) }), credentials), 413);
-  for (const [field, cap] of [['conceptEnglish', 200], ['conceptChinese', 200], ['conciseDefinition', 600]] as const) {
+  for (const [field, cap] of [['conceptEnglish', 200], ['conceptChinese', 200], ['conciseDefinition', 1200]] as const) {
     assert.equal(parseTutorInput({ question: ' Q ', [field]: 'x'.repeat(cap) }).question, 'Q');
     assert.throws(() => parseTutorInput({ question: 'Q', [field]: 'x'.repeat(cap + 1) }));
     noStore(await handler(request('lexora/tutor', { question: 'Q', [field]: 'x'.repeat(cap + 1) }), credentials), 400);
@@ -153,15 +153,64 @@ test('Lexora enforces origins for POST and preflight and accepts same-origin, pr
     }
   }
   assert.equal(calls, 0);
-  for (const [url, headers, env] of [
-    ['https://example.com', { Origin: 'https://example.com' }, credentials],
-    ['https://example.com', { Origin: 'https://allowed.example' }, { ...credentials, ALLOWED_ORIGINS: 'https://another.example, https://allowed.example' }],
-    ['http://internal:3000', { Origin: 'https://public.example', 'X-Forwarded-Host': 'public.example', 'X-Forwarded-Proto': 'https' }, credentials],
-    ['http://internal:3000', { Origin: 'https://public.example', Host: 'public.example' }, credentials],
+  const edgeoneHandler = createApiHandler({ runtime: 'edgeone', fetcher: async () => { calls++; return completion('回答'); } });
+  const expressHandler = createApiHandler({ runtime: 'express', fetcher: async () => { calls++; return completion('回答'); } });
+  for (const [url, headers, env, target] of [
+    ['https://example.com', { Origin: 'https://example.com' }, credentials, handler],
+    ['https://example.com', { Origin: 'https://allowed.example' }, { ...credentials, ALLOWED_ORIGINS: 'https://another.example, https://allowed.example' }, handler],
+    ['http://internal:3000', { Origin: 'https://public.example', 'X-Forwarded-Host': 'public.example', 'X-Forwarded-Proto': 'https' }, credentials, edgeoneHandler],
+    ['http://internal:3000', { Origin: 'https://public.example', Host: 'public.example' }, credentials, handler],
   ] as const) {
-    noStore(await handler(new Request(`${url}/api/lexora/tutor`, { method: 'POST', headers, body: '{"question":"Q"}' }), env), 200);
+    noStore(await target(new Request(`${url}/api/lexora/tutor`, { method: 'POST', headers, body: '{"question":"Q"}' }), env), 200);
   }
   assert.equal(calls, 4);
+  // Express runtime must NOT trust spoofed forwarded-host headers.
+  noStore(await expressHandler(new Request('http://internal:3000/api/lexora/tutor', {
+    method: 'POST',
+    headers: { Origin: 'https://evil.example', 'X-Forwarded-Host': 'evil.example', 'X-Forwarded-Proto': 'https' },
+    body: '{"question":"Q"}',
+  }), credentials), 403);
+  assert.equal(calls, 4);
+});
+
+test('clientIp trust is scoped strictly by runtime (express vs edgeone)', async () => {
+  const expressHandler = createApiHandler({
+    runtime: 'express',
+    lexoraRateLimit: { maxRequests: 1, windowMs: 60_000 },
+    fetcher: async () => completion('ok'),
+  });
+  noStore(await expressHandler(
+    request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': '1.1.1.1', 'x-forwarded-for': '2.2.2.2' }),
+    credentials,
+    { clientIp: '9.9.9.9' },
+  ), 200);
+  // Changing spoofed headers must NOT bypass rate limit for the same socket clientIp.
+  noStore(await expressHandler(
+    request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': '3.3.3.3', 'cf-connecting-ip': '4.4.4.4', 'x-real-ip': '5.5.5.5', 'x-forwarded-for': '6.6.6.6' }),
+    credentials,
+    { clientIp: '9.9.9.9' },
+  ), 429);
+
+  const edgeoneHandler = createApiHandler({
+    runtime: 'edgeone',
+    lexoraRateLimit: { maxRequests: 1, windowMs: 60_000 },
+    fetcher: async () => completion('ok'),
+  });
+  noStore(await edgeoneHandler(
+    request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': '8.8.8.8', 'x-forwarded-for': '1.2.3.4' }),
+    credentials,
+    { clientIp: 'fallback-ip' },
+  ), 200);
+  // Changing x-forwarded-for must NOT bypass rate limit for the same eo-connecting-ip.
+  noStore(await edgeoneHandler(
+    request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': '8.8.8.8', 'x-forwarded-for': '9.8.7.6' }),
+    credentials,
+    { clientIp: 'other-fallback' },
+  ), 429);
+  noStore(await edgeoneHandler(
+    request('lexora/tutor', { question: 'Q' }, { 'eo-connecting-ip': '7.7.7.7' }),
+    credentials,
+  ), 200);
 });
 
 test('Lexora sliding window is shared across routes, isolated per IP and expires at the boundary', async () => {
@@ -333,6 +382,13 @@ test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte
   // Oversized JSON body returns 413
   noStore(await handler(request('blogs', { title: 'Big', content: 'a'.repeat(520 * 1024) }, { Cookie: cookie }), env), 413);
 
+  // Duplicate explicit ID on POST returns 409 Conflict
+  noStore(await handler(request('blogs', {
+    id: 'hello-world',
+    title: 'Duplicate',
+    content: 'Should fail',
+  }, { Cookie: cookie, Origin: 'https://example.com' }), env), 409);
+
   // Public list returns slim summaries (no content) with public caching
   const listRes = await handler(request('blogs'), env);
   assert.equal(listRes.status, 200);
@@ -352,7 +408,7 @@ test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte
   assert.equal(getRes.headers.get('Cache-Control'), 'public, s-maxage=300, max-age=60, stale-while-revalidate=600');
   assert.match((await getRes.json()).content, /Hello \*\*markdown\*\* world!/);
 
-  // PUT updates fields and preserves createdAt
+  // PUT updates fields, preserves createdAt and existing coverUrl unless explicitly updated
   now += 60_000;
   const putRes = await handler(new Request('https://example.com/api/blogs/hello-world', {
     method: 'PUT',
@@ -362,9 +418,18 @@ test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte
   noStore(putRes, 200);
   const updated = await putRes.json();
   assert.equal(updated.title, 'Updated Title');
-  assert.equal(updated.coverUrl, null);
+  assert.equal(updated.coverUrl, '/api/blogs/media/1234-abcd.png');
   assert.equal(updated.createdAt, '2026-09-01T00:00:00.000Z');
   assert.equal(updated.updatedAt, new Date(now).toISOString());
+
+  // Explicitly setting coverUrl: null clears the cover
+  const clearCoverRes = await handler(new Request('https://example.com/api/blogs/hello-world', {
+    method: 'PUT',
+    headers: { Cookie: cookie, Origin: 'https://example.com', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ coverUrl: null }),
+  }), env);
+  noStore(clearCoverRes, 200);
+  assert.equal((await clearCoverRes.json()).coverUrl, null);
 
   // Media upload rejects unauthenticated, SVG, spoofed MIME, and oversized bytes
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
@@ -397,6 +462,32 @@ test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte
   noStore(await handler(request('blogs/media/..%2Fsecret.png'), env), 400);
   noStore(await handler(request('blogs/media/9999-missing.png'), env), 404);
 
+  // Admin gc-media deletes orphan images and keeps referenced ones
+  await store.putMedia('1111-keep.png', pngBytes, 'image/png');
+  await store.putMedia('2222-orphan.png', pngBytes, 'image/png');
+  await handler(new Request('https://example.com/api/blogs/hello-world', {
+    method: 'PUT',
+    headers: { Cookie: cookie, Origin: 'https://example.com', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ coverUrl: '/api/blogs/media/1111-keep.png' }),
+  }), env);
+  noStore(await handler(new Request('https://example.com/api/blogs/admin/gc-media', { method: 'POST', headers: { Origin: 'https://example.com' } }), env), 401);
+  const gcRes = await handler(new Request('https://example.com/api/blogs/admin/gc-media', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.com' },
+  }), env);
+  noStore(gcRes, 200);
+  const gcBody = await gcRes.json() as { deleted: string[]; kept: number; total: number };
+  assert.equal(gcBody.deleted.includes('2222-orphan.png'), true);
+  assert.equal(gcBody.deleted.includes('1111-keep.png'), false);
+  assert.equal(await store.getMedia('1111-keep.png') !== null, true);
+  assert.equal(await store.getMedia('2222-orphan.png'), null);
+
+  // Admin rebuild-index returns count and ids
+  const rebuildRes = await handler(new Request('https://example.com/api/blogs/admin/rebuild-index', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.com' },
+  }), env);
+  noStore(rebuildRes, 200);
+  assert.deepEqual(await rebuildRes.json(), { count: 1, ids: ['hello-world'] });
+
   // DELETE removes post and returns 404 on repeat
   const delRes = await handler(new Request('https://example.com/api/blogs/hello-world', {
     method: 'DELETE', headers: { Cookie: cookie, Origin: 'https://example.com' },
@@ -416,14 +507,103 @@ test('blogs routes enforce admin auth, slim summaries, CRUD and media magic-byte
   assert.match(logoutRes.headers.get('Set-Cookie') || '', /Max-Age=0/);
 });
 
-test('neuro feed caching depends on every source being healthy', async () => {
+test('neuro feed caching depends on every source being healthy and falls back to stale cache', async () => {
   for (const status of ['ready', 'stale', 'error'] as const) {
     const handler = createApiHandler({ neuroFeedLoader: async () => ({ items: [], fetchedAt: new Date(0).toISOString(), sources: [{ id: 'test', name: 'Test', kind: 'paper', status }] }) });
     const result = await handler(request('neuro-feed'));
-    assert.equal(result.status, 200);
+    assert.equal(result.status, status === 'error' ? 503 : 200);
     assert.equal(result.headers.get('Cache-Control'), status === 'ready' ? 'public, s-maxage=300, max-age=60, stale-while-revalidate=300, stale-if-error=86400' : 'no-store');
   }
   noStore(await createApiHandler({ neuroFeedLoader: async () => { throw new Error('failure'); } })(request('neuro-feed')), 502);
+
+  // Degraded refresh with warm cache returns STALE fallback with source status 'stale'
+  let now = Date.parse('2026-10-01T02:00:00Z');
+  let fail = false;
+  const handler = createApiHandler({
+    clock: () => now,
+    neuroFeedLoader: async () => ({
+      items: fail ? [] : [{
+        id: 'p1', title: 'Good Paper', summary: 'S', source: 'J', link: 'https://doi.org/10.1/a',
+        time: '2026-10-01T00:00:00Z', kind: 'paper' as const,
+      }],
+      fetchedAt: new Date(now).toISOString(),
+      sources: [{ id: 'europe-pmc', name: 'Europe PMC', kind: 'paper' as const, status: fail ? 'error' as const : 'ready' as const }],
+    }),
+  });
+  const ok = await handler(request('neuro-feed'));
+  assert.equal(ok.status, 200);
+  fail = true;
+  now += 2 * 60 * 60 * 1000;
+  const stale = await handler(request('neuro-feed'));
+  assert.equal(stale.status, 200);
+  assert.equal(stale.headers.get('X-Cache'), 'STALE');
+  const staleBody = await stale.json() as { items: unknown[]; sources: { status: string }[] };
+  assert.equal(staleBody.items.length, 1);
+  assert.equal(staleBody.sources[0].status, 'stale');
+
+  // Re-check L2 when L1 expires before hitting upstream
+  const { createInMemoryFeedCache } = await import('../shared/feed-cache');
+  const l2 = createInMemoryFeedCache();
+  let l2LoaderCalls = 0;
+  let t = Date.parse('2026-10-01T02:00:00Z');
+  const l2Handler = createApiHandler({
+    clock: () => t,
+    feedCacheStore: l2,
+    neuroFeedLoader: async () => {
+      l2LoaderCalls += 1;
+      return {
+        items: [{
+          id: `p${l2LoaderCalls}`, title: `Paper ${l2LoaderCalls}`, summary: 'S', source: 'J',
+          link: `https://doi.org/10.1/${l2LoaderCalls}`, time: new Date(t).toISOString(), kind: 'paper' as const,
+        }],
+        fetchedAt: new Date(t).toISOString(),
+        sources: [{ id: 'europe-pmc', name: 'Europe PMC', kind: 'paper' as const, status: 'ready' as const }],
+      };
+    },
+  });
+  assert.equal((await l2Handler(request('neuro-feed'))).status, 200);
+  assert.equal(l2LoaderCalls, 1);
+  // Advance past L1 TTL, write a newer fresh entry directly into L2
+  t += 2 * 60 * 60 * 1000;
+  await l2.set('neuro-feed', {
+    items: [{
+      id: 'p-l2', title: 'Fresh L2 Paper', summary: 'S', source: 'J',
+      link: 'https://doi.org/10.1/l2', time: new Date(t).toISOString(), kind: 'paper' as const,
+    }],
+    fetchedAt: new Date(t).toISOString(),
+    sources: [{ id: 'europe-pmc', name: 'Europe PMC', kind: 'paper' as const, status: 'ready' as const }],
+  }, t);
+  const fromL2 = await l2Handler(request('neuro-feed'));
+  assert.equal(fromL2.status, 200);
+  assert.equal(fromL2.headers.get('X-Cache'), 'L2-HIT');
+  assert.equal(((await fromL2.json()) as { items: { id: string }[] }).items[0].id, 'p-l2');
+  assert.equal(l2LoaderCalls, 1);
+});
+
+test('streaming body cap aborts chunked requests exceeding limit', async () => {
+  let cancelled = false;
+  let chunksProduced = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksProduced += 1;
+      controller.enqueue(new Uint8Array(20 * 1024).fill(0x61));
+      if (chunksProduced >= 10) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const handler = createApiHandler({ fetcher: async () => { throw new Error('must not fetch'); } });
+  const req = new Request('https://example.com/api/lexora/explain', {
+    method: 'POST',
+    headers: { Origin: 'https://example.com', 'Content-Type': 'application/json' },
+    body: stream,
+    duplex: 'half',
+  } as RequestInit);
+  const res = await handler(req, credentials);
+  noStore(res, 413);
+  assert.equal(cancelled, true);
+  assert.ok(chunksProduced < 10, `expected early abort, produced ${chunksProduced} chunks`);
 });
 
 test('avatar path owners are encoded for both X and GitHub', () => {

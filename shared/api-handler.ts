@@ -3,6 +3,7 @@ import { completionText, parseConceptJson, parseExplainInput, parseTutorInput } 
 import { loadNeuroFeed } from './neuro-feed-server';
 import type { NeuroFeedResponse } from './neuro-feed';
 import { proxyAllowedPdf, resolvePaperByIdentifier, runReaderAi } from './reader-server';
+import { parseReaderAiInput, type ReaderAiInput } from './reader-validation';
 import {
   buildClearReaderSessionCookie,
   buildReaderSessionCookie,
@@ -13,7 +14,7 @@ import {
 } from './reader-auth';
 import type { Concept } from '../src/pages/Lexora/types';
 import { isSafeCoverUrl, isValidBlogId, type BlogPost } from '../src/lib/blogPosts';
-import { extractSafeCoverUrl, getReadTime, markdownToPlainText } from '../src/lib/markdown';
+import { extractSafeCoverUrl, getReadTime, markdownToPlainText } from './markdown-text';
 import {
   buildBlogAdminSessionCookie,
   buildClearBlogAdminSessionCookie,
@@ -36,26 +37,38 @@ export interface ApiHandlerOptions {
   neuroFeedLoader?: () => Promise<NeuroFeedResponse>;
   lexoraRateLimit?: { maxRequests: number; windowMs: number };
   readerAuthRateLimit?: { maxRequests: number; windowMs: number };
+  readerResolveRateLimit?: { maxRequests: number; windowMs: number };
+  readerPdfRateLimit?: { maxRequests: number; windowMs: number };
   blogAdminAuthRateLimit?: { maxRequests: number; windowMs: number };
   blogStore?: BlogStore;
   feedCacheStore?: FeedCacheStore | null;
   runtime?: string;
 }
 type Environment = Record<string, string | undefined>;
-type RequestContext = { clientIp?: string; runtime?: string };
+export type RequestContext = {
+  clientIp?: string;
+  runtime?: string;
+  waitUntil?: (promise: Promise<unknown>) => void;
+};
 const MAX_BLOG_JSON_BYTES = 512 * 1024;
 const MAX_BLOG_MEDIA_BYTES = 4 * 1024 * 1024;
+const MAX_READER_AI_BYTES = 128 * 1024;
+const MAX_LEXORA_BYTES = 32 * 1024;
+const MAX_AUTH_BYTES = 4 * 1024;
 const MAX_BLOG_TITLE_LEN = 200;
 const MAX_BLOG_SUMMARY_LEN = 600;
 const MAX_BLOG_CONTENT_LEN = 400_000;
 const MAX_BLOG_TAGS = 20;
 const MAX_BLOG_TAG_LEN = 40;
 const MAX_BLOG_USERNAME_LEN = 80;
+const MEDIA_URL_KEY_RE = /\/api\/blogs\/media\/([a-zA-Z0-9_-]{4,80}\.(?:png|jpe?g|webp|gif|avif))/g;
 const METHODS: Record<string, readonly string[]> = {
   '/api/health': ['GET'], '/api/neuro-feed': ['GET'], '/api/ai-news': ['GET'],
   '/api/ai-hot-topics': ['GET'],
   '/api/blogs': ['GET', 'POST'],
   '/api/blogs/admin/auth': ['GET', 'POST', 'DELETE'],
+  '/api/blogs/admin/gc-media': ['POST'],
+  '/api/blogs/admin/rebuild-index': ['POST'],
   '/api/blogs/media': ['POST'],
   '/api/lexora/explain': ['POST'],
   '/api/lexora/tutor': ['POST'], '/api/content-studio/generate': ['POST'],
@@ -74,7 +87,96 @@ const xml = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g
 function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return Response.json(data, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
 }
-function originAllowed(request: Request, env: Environment): boolean {
+function runInBackground(
+  ctx: RequestContext | undefined,
+  promise: Promise<unknown>,
+  opts?: { boundWaitMs?: number },
+): Promise<void> {
+  const safe = promise.catch(() => {});
+  if (ctx?.waitUntil) {
+    try {
+      ctx.waitUntil(safe);
+    } catch {
+      // Ignore host waitUntil errors.
+    }
+    return Promise.resolve();
+  }
+  if (opts?.boundWaitMs && opts.boundWaitMs > 0) {
+    return Promise.race([
+      safe.then(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, opts.boundWaitMs)),
+    ]);
+  }
+  return Promise.resolve();
+}
+
+async function readBoundedBytes(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413 }> {
+  const contentLengthHeader = request.headers.get('Content-Length');
+  if (contentLengthHeader) {
+    const parsed = Number(contentLengthHeader);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      void request.body?.cancel().catch(() => {});
+      return { ok: false, status: 413 };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400 };
+  }
+  if (chunks.length === 1) {
+    return { ok: true, bytes: chunks[0] };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
+async function readBoundedText(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: 400 | 413 }> {
+  const res = await readBoundedBytes(request, maxBytes);
+  if (!res.ok) return res;
+  return { ok: true, text: new TextDecoder('utf-8').decode(res.bytes) };
+}
+
+function resolveClientIp(request: Request, ctx: RequestContext, runtime?: string): string {
+  if (runtime === 'express') {
+    return ctx.clientIp || 'unknown';
+  }
+  if (runtime === 'edgeone') {
+    return request.headers.get('eo-connecting-ip')?.split(',')[0].trim() || ctx.clientIp || 'unknown';
+  }
+  return ['eo-connecting-ip', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']
+    .map((header) => request.headers.get(header)?.split(',')[0].trim())
+    .find(Boolean) || ctx.clientIp || 'unknown';
+}
+
+function originAllowed(request: Request, env: Environment, runtime?: string): boolean {
   const origin = request.headers.get('Origin');
   if (origin === null) return true;
   try {
@@ -85,13 +187,19 @@ function originAllowed(request: Request, env: Environment): boolean {
     if (request.headers.get('Sec-Fetch-Site')?.trim().toLowerCase() === 'same-origin') return true;
     const stripDefaultPort = (host: string) => host.replace(/:(?:80|443)$/, '').toLowerCase();
     const sourceHost = stripDefaultPort(source.host);
-    const hosts = ['Host', 'X-Forwarded-Host', 'X-Original-Host', 'EO-Host']
+    const hostHeaders = runtime === 'edgeone'
+      ? ['Host', 'X-Forwarded-Host', 'X-Original-Host', 'EO-Host']
+      : ['Host'];
+    const hosts = hostHeaders
       .map((name) => request.headers.get(name)?.split(',')[0].trim())
       .filter((host): host is string => Boolean(host))
       .map(stripDefaultPort);
-    const proto = request.headers.get('X-Forwarded-Proto')?.split(',')[0].trim().toLowerCase();
+    const proto = runtime === 'edgeone'
+      ? request.headers.get('X-Forwarded-Proto')?.split(',')[0].trim().toLowerCase()
+      : undefined;
     if (hosts.includes(sourceHost) && (source.protocol === target.protocol ||
-      source.protocol === `${proto}:` || (target.protocol === 'http:' && source.protocol === 'https:'))) return true;
+      (proto !== undefined && source.protocol === `${proto}:`) ||
+      (target.protocol === 'http:' && source.protocol === 'https:'))) return true;
     return (env.ALLOWED_ORIGINS || '').split(',').some((allowed) => allowed.trim().replace(/\/+$/, '') === source.origin);
   } catch { return false; }
 }
@@ -102,11 +210,15 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   const limits = options.lexoraRateLimit ?? { maxRequests: 20, windowMs: 10 * 60 * 1000 };
   const readerLimits = options.lexoraRateLimit ?? { maxRequests: 120, windowMs: 10 * 60 * 1000 };
   const readerAuthLimits = options.readerAuthRateLimit ?? { maxRequests: 10, windowMs: 15 * 60 * 1000 };
+  const readerResolveLimits = options.readerResolveRateLimit ?? { maxRequests: 60, windowMs: 10 * 60 * 1000 };
+  const readerPdfLimits = options.readerPdfRateLimit ?? { maxRequests: 30, windowMs: 10 * 60 * 1000 };
   const blogWriteLimits = { maxRequests: 60, windowMs: 10 * 60 * 1000 };
   const blogAdminAuthLimits = options.blogAdminAuthRateLimit ?? { maxRequests: 10, windowMs: 15 * 60 * 1000 };
   const clients = new Map<string, number[]>();
   const readerClients = new Map<string, number[]>();
   const readerAuthClients = new Map<string, number[]>();
+  const readerResolveClients = new Map<string, number[]>();
+  const readerPdfClients = new Map<string, number[]>();
   const blogClients = new Map<string, number[]>();
   const blogAdminAuthClients = new Map<string, number[]>();
   let resolvedBlogStore: BlogStore | undefined = options.blogStore;
@@ -127,7 +239,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   function cachedLoader<T>(cacheKey: string, url: string, parse: (data: unknown) => T, parseCached: (data: unknown) => T) {
     let cached: { value: T; time: number } | undefined;
     let pending: Promise<T> | undefined;
-    const refreshUpstream = (l2: FeedCacheStore | null): Promise<T> => {
+    const refreshUpstream = (l2: FeedCacheStore | null, ctx?: RequestContext, runtime?: string): Promise<T> => {
       if (!pending) {
         pending = (async () => {
           const response = await fetcher(url, { signal: AbortSignal.timeout(10_000) });
@@ -135,14 +247,24 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
           const value = parse(await response.json());
           const updatedAt = clock();
           cached = { value, time: updatedAt };
-          if (l2) void l2.set(cacheKey, value, updatedAt).catch(() => {});
+          if (l2) {
+            await runInBackground(
+              ctx,
+              l2.set(cacheKey, value, updatedAt),
+              { boundWaitMs: runtime === 'edgeone' ? 1500 : undefined },
+            );
+          }
           return value;
         })().finally(() => { pending = undefined; });
       }
       return pending;
     };
 
-    return async (l2: FeedCacheStore | null): Promise<{ value: T; stale: boolean; cacheSource?: 'L2-HIT' }> => {
+    return async (
+      l2: FeedCacheStore | null,
+      ctx?: RequestContext,
+      runtime?: string,
+    ): Promise<{ value: T; stale: boolean; cacheSource?: 'L2-HIT' }> => {
       const now = clock();
       if (cached && now - cached.time < ttl) return { value: cached.value, stale: false };
       if (!cached && l2) {
@@ -156,7 +278,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
               return { value: parsed, stale: false, cacheSource: 'L2-HIT' };
             }
             if (age <= ttl + 24 * 60 * 60 * 1000) {
-              void refreshUpstream(l2).catch(() => {});
+              void runInBackground(ctx, refreshUpstream(l2, ctx, runtime));
               return { value: parsed, stale: true };
             }
           }
@@ -165,7 +287,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         }
       }
       try {
-        return { value: await refreshUpstream(l2), stale: false };
+        return { value: await refreshUpstream(l2, ctx, runtime), stale: false };
       } catch (error) {
         if (cached && clock() - cached.time <= ttl + 24 * 60 * 60 * 1000) return { value: cached.value, stale: true };
         throw error;
@@ -178,8 +300,14 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   return async (request: Request, env: Environment = {}, requestContext: RequestContext = {}): Promise<Response> => {
     const start = clock();
     const route = new URL(request.url).pathname;
+    const runtime = requestContext.runtime || options.runtime;
     const setting = (key: string) => env[key] || (typeof process !== 'undefined' ? process.env[key] : undefined);
     const environment: Environment = { ALLOWED_ORIGINS: setting('ALLOWED_ORIGINS') };
+    const cacheEnv: Environment = {
+      FEED_BLOB_STORE: setting('FEED_BLOB_STORE'),
+      LOCAL_BLOG_STORE_DIR: setting('LOCAL_BLOG_STORE_DIR'),
+    };
+    const sessionSecret = setting('SESSION_SECRET');
     const fail = (error: unknown, message: string): Response => {
       // Do not log upstream messages or arbitrary error names: either can contain secrets.
       const errorType = error instanceof SyntaxError ? 'SyntaxError' : error instanceof TypeError ? 'TypeError' :
@@ -195,7 +323,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
     const allowHeader = `${allowedMethods.join(', ')}, OPTIONS`;
     if (request.method === 'OPTIONS') {
       const origin = request.headers.get('Origin');
-      const permitted = originAllowed(request, environment);
+      const permitted = originAllowed(request, environment, runtime);
       if ((route.startsWith('/api/lexora/') || route === '/api/reader/ai' || route === '/api/reader/auth' || route.startsWith('/api/blogs')) && !permitted) {
         return json({ error: 'Forbidden origin' }, 403);
       }
@@ -206,20 +334,33 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       } });
     }
     if (!allowedMethods.includes(request.method)) return json({ error: 'Method not allowed' }, 405, { Allow: allowHeader });
-    if (route === '/api/health') return json({ ok: true, runtime: requestContext.runtime || options.runtime || 'web', timestamp: new Date(clock()).toISOString() });
+    if (route === '/api/health') return json({ ok: true, runtime: runtime || 'web', timestamp: new Date(clock()).toISOString() });
     if (route === '/api/content-studio/generate') return json({ error: 'Content Studio 已迁移至独立服务。' }, 410);
     if (route === '/api/neuro-feed') {
-      const runtime = requestContext.runtime || options.runtime;
-      const l2 = options.neuroFeedLoader ? (options.feedCacheStore ?? null) : getFeedCache(env, runtime);
+      const l2 = options.neuroFeedLoader ? (options.feedCacheStore ?? null) : getFeedCache(cacheEnv, runtime);
+      const staleFallbackResponse = (value: NeuroFeedResponse): Response => json({
+        ...value,
+        sources: value.sources.map((s) => ({ ...s, status: 'stale' as const })),
+      }, 200, {
+        'Cache-Control': `public, max-age=30, ${REVALIDATE}`,
+        'X-Cache': 'STALE',
+        'X-Response-Time': String(clock() - start),
+      });
       const runNeuroRefresh = (store: FeedCacheStore | null): Promise<NeuroFeedResponse> => {
         if (!neuroPending) {
           neuroPending = (options.neuroFeedLoader ?? loadNeuroFeed)()
-            .then((feed) => {
+            .then(async (feed) => {
               const healthy = feed.sources.every((s) => s.status === 'ready');
               if (healthy) {
                 const updatedAt = clock();
                 neuroCached = { value: feed, time: updatedAt };
-                if (store) void store.set('neuro-feed', feed, updatedAt).catch(() => {});
+                if (store) {
+                  await runInBackground(
+                    requestContext,
+                    store.set('neuro-feed', feed, updatedAt),
+                    { boundWaitMs: runtime === 'edgeone' ? 1500 : undefined },
+                  );
+                }
               }
               return feed;
             })
@@ -236,49 +377,66 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
               'X-Response-Time': String(clock() - start),
             });
           }
-          if (!neuroCached) {
-            try {
-              const entry = await l2.get<unknown>('neuro-feed');
-              if (entry) {
-                const parsed = parseNeuroFeedResponse(entry.value);
-                const age = now - entry.updatedAt;
-                neuroCached = { value: parsed, time: entry.updatedAt };
-                if (age < neuroTtl && shanghaiDay(entry.updatedAt) === shanghaiDay(now)) {
-                  return json(parsed, 200, {
-                    'Cache-Control': `public, s-maxage=300, max-age=60, ${REVALIDATE}`,
-                    'X-Cache': 'L2-HIT',
-                    'X-Response-Time': String(clock() - start),
-                  });
-                }
-                if (age <= neuroStaleWindow) {
-                  void runNeuroRefresh(l2).catch(() => {});
-                  return json(parsed, 200, {
-                    'Cache-Control': `public, max-age=30, ${REVALIDATE}`,
-                    'X-Cache': 'STALE',
-                    'X-Response-Time': String(clock() - start),
-                  });
-                }
-              }
-            } catch {
-              // Ignore malformed/unreachable L2 entry and fetch live.
+          try {
+            const entry = await l2.get<unknown>('neuro-feed');
+            if (entry && (!neuroCached || entry.updatedAt > neuroCached.time)) {
+              const parsed = parseNeuroFeedResponse(entry.value);
+              neuroCached = { value: parsed, time: entry.updatedAt };
+            }
+          } catch {
+            // Ignore malformed/unreachable L2 entry and fall through.
+          }
+          if (neuroCached) {
+            const age = now - neuroCached.time;
+            if (age < neuroTtl && shanghaiDay(neuroCached.time) === shanghaiDay(now)) {
+              return json(neuroCached.value, 200, {
+                'Cache-Control': `public, s-maxage=300, max-age=60, ${REVALIDATE}`,
+                'X-Cache': 'L2-HIT',
+                'X-Response-Time': String(clock() - start),
+              });
+            }
+            if (age <= neuroStaleWindow) {
+              void runInBackground(requestContext, runNeuroRefresh(l2));
+              return json(neuroCached.value, 200, {
+                'Cache-Control': `public, max-age=30, ${REVALIDATE}`,
+                'X-Cache': 'STALE',
+                'X-Response-Time': String(clock() - start),
+              });
             }
           }
         }
         const feed = await runNeuroRefresh(l2);
+        const healthy = feed.sources.every((s) => s.status === 'ready');
+        if (!healthy) {
+          if (neuroCached && clock() - neuroCached.time <= neuroStaleWindow) {
+            return staleFallbackResponse(neuroCached.value);
+          }
+          const allFailed = feed.sources.length > 0 && feed.sources.every((s) => s.status === 'error');
+          if (allFailed) {
+            return json(feed, 503, {
+              'Cache-Control': 'no-store',
+              'X-Response-Time': String(clock() - start),
+            });
+          }
+        }
         return json(feed, 200, {
-          'Cache-Control': feed.sources.every((s) => s.status === 'ready')
+          'Cache-Control': healthy
             ? `public, s-maxage=300, max-age=60, ${REVALIDATE}`
             : 'no-store',
           'X-Response-Time': String(clock() - start),
         });
-      } catch (error) { return fail(error, 'Failed to fetch neuro feed'); }
+      } catch (error) {
+        if (neuroCached && clock() - neuroCached.time <= neuroStaleWindow) {
+          return staleFallbackResponse(neuroCached.value);
+        }
+        return fail(error, 'Failed to fetch neuro feed');
+      }
     }
     if (route === '/api/ai-news' || route === '/api/ai-hot-topics') {
       const isNews = route === '/api/ai-news';
-      const runtime = requestContext.runtime || options.runtime;
-      const l2 = getFeedCache(env, runtime);
+      const l2 = getFeedCache(cacheEnv, runtime);
       try {
-        const result = await (isNews ? news(l2) : topics(l2));
+        const result = await (isNews ? news(l2, requestContext, runtime) : topics(l2, requestContext, runtime));
         const cacheHeader = result.stale ? 'STALE' : result.cacheSource;
         return json(result.value, 200, {
           'Cache-Control': result.stale ? `public, max-age=30, ${REVALIDATE}` :
@@ -287,8 +445,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         });
       } catch (error) { return fail(error, isNews ? 'Failed to fetch news' : 'Failed to fetch hot topics'); }
     }
-    const clientIp = ['eo-connecting-ip', 'cf-connecting-ip', 'x-real-ip', 'x-forwarded-for']
-      .map((header) => request.headers.get(header)?.split(',')[0].trim()).find(Boolean) || requestContext.clientIp || 'unknown';
+    const clientIp = resolveClientIp(request, requestContext, runtime);
     const checkRateLimit = (bucket: Map<string, number[]>, limit: { maxRequests: number; windowMs: number }): Response | null => {
       const now = clock();
       for (const [ip, times] of bucket) {
@@ -313,7 +470,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       const blogAdminPasscode = (setting('BLOG_ADMIN_PASSCODE') || '').trim();
       const isBlogAdmin = async (): Promise<boolean> => {
         if (!blogAdminPasscode) return false;
-        return verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock());
+        return verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock(), sessionSecret);
       };
       const getBlogStore = (): BlogStore => {
         if (!resolvedBlogStore) {
@@ -322,7 +479,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
             EDGEONE_PROJECT_ID: setting('EDGEONE_PROJECT_ID'),
             EDGEONE_API_TOKEN: setting('EDGEONE_API_TOKEN'),
             LOCAL_BLOG_STORE_DIR: setting('LOCAL_BLOG_STORE_DIR'),
-          }, requestContext.runtime || options.runtime);
+          }, runtime);
         }
         return resolvedBlogStore;
       };
@@ -337,18 +494,19 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         return json({ error: message }, 500);
       };
       const readBlogJson = async (): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> => {
-        let raw: string;
-        try {
-          raw = await request.text();
-        } catch {
-          return { ok: false, response: json({ error: 'Invalid JSON body' }, 400) };
-        }
-        if (new TextEncoder().encode(raw).byteLength > MAX_BLOG_JSON_BYTES) {
-          return { ok: false, response: json({ error: 'Request body too large' }, 413) };
+        const readResult = await readBoundedText(request, MAX_BLOG_JSON_BYTES);
+        if (!readResult.ok) {
+          return {
+            ok: false,
+            response: json(
+              { error: readResult.status === 413 ? 'Request body too large' : 'Invalid JSON body' },
+              readResult.status,
+            ),
+          };
         }
         let parsed: unknown;
         try {
-          parsed = JSON.parse(raw);
+          parsed = JSON.parse(readResult.text);
         } catch {
           return { ok: false, response: json({ error: 'Invalid JSON body' }, 400) };
         }
@@ -391,11 +549,11 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         if (request.method === 'GET') {
           const configured = Boolean(blogAdminPasscode);
           const authenticated = configured
-            ? await verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock())
+            ? await verifyBlogAdminSessionCookie(request.headers.get('Cookie'), blogAdminPasscode, clock(), sessionSecret)
             : false;
           return json({ authenticated, configured });
         }
-        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
         if (request.method === 'DELETE') {
           return json({ authenticated: false }, 200, { 'Set-Cookie': buildClearBlogAdminSessionCookie(secure) });
         }
@@ -404,11 +562,13 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         if (!blogAdminPasscode) {
           return json({ error: 'Blog admin passcode is not configured on server.' }, 503);
         }
+        const rawAuth = await readBoundedText(request, MAX_AUTH_BYTES);
+        if (!rawAuth.ok) {
+          return json({ error: rawAuth.status === 413 ? 'Request body too large' : 'Invalid JSON body' }, rawAuth.status);
+        }
         let authBody: unknown;
         try {
-          const raw = await request.text();
-          if (new TextEncoder().encode(raw).byteLength > 4 * 1024) return json({ error: 'Request body too large' }, 413);
-          authBody = JSON.parse(raw);
+          authBody = JSON.parse(rawAuth.text);
         } catch {
           return json({ error: 'Invalid JSON body' }, 400);
         }
@@ -421,28 +581,87 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         if (!(await verifyBlogAdminPasscode(candidate, blogAdminPasscode))) {
           return json({ error: 'Invalid passcode.' }, 401);
         }
-        const token = await createBlogAdminSessionToken(blogAdminPasscode, clock());
+        const token = await createBlogAdminSessionToken(blogAdminPasscode, clock(), sessionSecret);
         return json({ authenticated: true }, 200, { 'Set-Cookie': buildBlogAdminSessionCookie(token, secure) });
       }
 
-      if (route === '/api/blogs/media' && request.method === 'POST') {
-        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+      if (route === '/api/blogs/admin/rebuild-index' && request.method === 'POST') {
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
         if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
         const limited = checkRateLimit(blogClients, blogWriteLimits);
         if (limited) return limited;
-        const contentLength = Number(request.headers.get('Content-Length') || '');
-        if (Number.isFinite(contentLength) && contentLength > MAX_BLOG_MEDIA_BYTES) {
-          return json({ error: 'Image exceeds 4 MB limit.' }, 413);
+        const store = getBlogStore();
+        if (!store.rebuildIndex) {
+          return json({ error: 'Index rebuild is not supported by this blog store.' }, 501);
         }
-        let buffer: ArrayBuffer;
         try {
-          buffer = await request.arrayBuffer();
-        } catch {
-          return json({ error: 'Failed to read image upload.' }, 400);
+          const summaries = await store.rebuildIndex();
+          return json({ count: summaries.length, ids: summaries.map((s) => s.id) }, 200);
+        } catch (error) { return failBlog(error, 'Failed to rebuild blog index.'); }
+      }
+
+      if (route === '/api/blogs/admin/gc-media' && request.method === 'POST') {
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
+        if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
+        const limited = checkRateLimit(blogClients, blogWriteLimits);
+        if (limited) return limited;
+        const store = getBlogStore();
+        if (!store.listMedia || !store.deleteMedia) {
+          return json({ error: 'Media garbage collection is not supported by this blog store.' }, 501);
         }
-        if (buffer.byteLength === 0) return json({ error: 'Image file is empty.' }, 400);
-        if (buffer.byteLength > MAX_BLOG_MEDIA_BYTES) return json({ error: 'Image exceeds 4 MB limit.' }, 413);
-        const bytes = new Uint8Array(buffer);
+        try {
+          const [mediaKeys, summaries] = await Promise.all([store.listMedia(), store.listSummaries()]);
+          const referenced = new Set<string>();
+          const collectFromText = (text: string | null | undefined) => {
+            if (!text) return;
+            MEDIA_URL_KEY_RE.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = MEDIA_URL_KEY_RE.exec(text)) !== null) {
+              referenced.add(match[1]);
+            }
+          };
+          for (const summary of summaries) {
+            collectFromText(summary.coverUrl);
+          }
+          const concurrency = 8;
+          let idx = 0;
+          await Promise.all(
+            Array.from({ length: Math.min(concurrency, summaries.length) }, async () => {
+              while (idx < summaries.length) {
+                const current = summaries[idx++];
+                const post = await store.getPost(current.id);
+                if (post) {
+                  collectFromText(post.coverUrl);
+                  collectFromText(post.content);
+                }
+              }
+            }),
+          );
+          const orphans = mediaKeys.filter((key) => !referenced.has(key));
+          const deleted: string[] = [];
+          for (const key of orphans) {
+            if (await store.deleteMedia(key)) {
+              deleted.push(key);
+            }
+          }
+          return json({ deleted, kept: mediaKeys.length - orphans.length, total: mediaKeys.length }, 200);
+        } catch (error) { return failBlog(error, 'Failed to clean orphan media.'); }
+      }
+
+      if (route === '/api/blogs/media' && request.method === 'POST') {
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
+        if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
+        const limited = checkRateLimit(blogClients, blogWriteLimits);
+        if (limited) return limited;
+        const readResult = await readBoundedBytes(request, MAX_BLOG_MEDIA_BYTES);
+        if (!readResult.ok) {
+          return json(
+            { error: readResult.status === 413 ? 'Image exceeds 4 MB limit.' : 'Failed to read image upload.' },
+            readResult.status,
+          );
+        }
+        const bytes = readResult.bytes;
+        if (bytes.byteLength === 0) return json({ error: 'Image file is empty.' }, 400);
         const detected = detectImageTypeFromMagicBytes(bytes);
         if (!detected) return json({ error: 'Unsupported or invalid image file.' }, 400);
         const declaredType = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
@@ -495,7 +714,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       }
 
       if (route === '/api/blogs' && request.method === 'POST') {
-        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
         if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
         const limited = checkRateLimit(blogClients, blogWriteLimits);
         if (limited) return limited;
@@ -525,12 +744,22 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
           tags = tagResult.tags;
         }
         let id: string;
+        let hasExplicitId = false;
         if (doc.id === undefined || doc.id === null || doc.id === '') {
           id = globalThis.crypto.randomUUID();
         } else if (typeof doc.id === 'string' && isValidBlogId(doc.id)) {
           id = doc.id;
+          hasExplicitId = true;
         } else {
           return json({ error: 'Invalid blog id.' }, 400);
+        }
+        if (hasExplicitId) {
+          try {
+            const existing = await getBlogStore().getPost(id);
+            if (existing) {
+              return json({ error: 'Blog post with this id already exists.' }, 409);
+            }
+          } catch (error) { return failBlog(error, 'Failed to check existing blog post.'); }
         }
         const nowIso = new Date(clock()).toISOString();
         let createdAt = nowIso;
@@ -581,7 +810,7 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
           } catch (error) { return failBlog(error, 'Failed to fetch blog post.'); }
         }
 
-        if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
         if (!(await isBlogAdmin())) return json({ error: 'Admin authentication required.' }, 401);
         const limited = checkRateLimit(blogClients, blogWriteLimits);
         if (limited) return limited;
@@ -647,14 +876,20 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
             }
             userName = doc.userName.trim() || existing.userName;
           }
+          let coverUrl = existing.coverUrl;
+          if (doc.coverUrl !== undefined) {
+            if (doc.coverUrl === null || doc.coverUrl === '') {
+              coverUrl = null;
+            } else {
+              coverUrl = isSafeCoverUrl(doc.coverUrl) ?? existing.coverUrl;
+            }
+          }
           const updated: BlogPost = {
             id,
             title,
             summary,
             tags,
-            coverUrl: doc.coverUrl !== undefined
-              ? (isSafeCoverUrl(doc.coverUrl) ?? extractSafeCoverUrl(content))
-              : extractSafeCoverUrl(content),
+            coverUrl,
             readTime: getReadTime(content, false),
             content,
             userId: existing.userId || 'admin',
@@ -673,18 +908,18 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
     const readerPasscode = (setting('READER_ACCESS_PASSCODE') || '').trim();
     const isReaderAuthorized = async (): Promise<boolean> => {
       if (!readerPasscode) return false;
-      return verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock());
+      return verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock(), sessionSecret);
     };
     if (route === '/api/reader/auth') {
       const secure = isSecureRequest(request);
       if (request.method === 'GET') {
         const configured = Boolean(readerPasscode);
         const authenticated = configured
-          ? await verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock())
+          ? await verifyReaderSessionCookie(request.headers.get('Cookie'), readerPasscode, clock(), sessionSecret)
           : false;
         return json({ authenticated, configured });
       }
-      if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+      if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
       if (request.method === 'DELETE') {
         return json({ authenticated: false }, 200, { 'Set-Cookie': buildClearReaderSessionCookie(secure) });
       }
@@ -693,11 +928,13 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       if (!readerPasscode) {
         return json({ error: 'Paper Reader passcode is not configured on server.' }, 503);
       }
+      const rawAuth = await readBoundedText(request, MAX_AUTH_BYTES);
+      if (!rawAuth.ok) {
+        return json({ error: rawAuth.status === 413 ? 'Request body too large' : 'Invalid JSON body' }, rawAuth.status);
+      }
       let authBody: unknown;
       try {
-        const raw = await request.text();
-        if (new TextEncoder().encode(raw).byteLength > 4 * 1024) return json({ error: 'Request body too large' }, 413);
-        authBody = JSON.parse(raw);
+        authBody = JSON.parse(rawAuth.text);
       } catch {
         return json({ error: 'Invalid JSON body' }, 400);
       }
@@ -710,11 +947,13 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
       if (!(await verifyPasscode(candidate, readerPasscode))) {
         return json({ error: 'Invalid passcode.' }, 401);
       }
-      const token = await createReaderSessionToken(readerPasscode, clock());
+      const token = await createReaderSessionToken(readerPasscode, clock(), sessionSecret);
       return json({ authenticated: true }, 200, { 'Set-Cookie': buildReaderSessionCookie(token, secure) });
     }
     if (route === '/api/reader/resolve') {
       if (!(await isReaderAuthorized())) return json({ error: 'Reader access requires unlock.' }, 401);
+      const limited = checkRateLimit(readerResolveClients, readerResolveLimits);
+      if (limited) return limited;
       const query = new URL(request.url).searchParams.get('q') || '';
       try {
         const paper = await resolvePaperByIdentifier(query, fetcher);
@@ -730,36 +969,43 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
     }
     if (route === '/api/reader/pdf') {
       if (!(await isReaderAuthorized())) return json({ error: 'Reader access requires unlock.' }, 401);
+      const limited = checkRateLimit(readerPdfClients, readerPdfLimits);
+      if (limited) return limited;
       const pdfUrl = new URL(request.url).searchParams.get('url') || '';
       try {
         return await proxyAllowedPdf(pdfUrl, fetcher);
       } catch (error) { return fail(error, 'Failed to fetch remote PDF'); }
     }
-    if (!originAllowed(request, environment)) return json({ error: 'Forbidden origin' }, 403);
+    if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
     if (route === '/api/reader/ai' && !(await isReaderAuthorized())) {
       return json({ error: 'Reader access requires unlock.' }, 401);
     }
     const now = clock();
     const limited = checkRateLimit(route === '/api/reader/ai' ? readerClients : clients, route === '/api/reader/ai' ? readerLimits : limits);
     if (limited) return limited;
+    const maxBodyBytes = route === '/api/reader/ai' ? MAX_READER_AI_BYTES : MAX_LEXORA_BYTES;
+    const rawBody = await readBoundedText(request, maxBodyBytes);
+    if (!rawBody.ok) {
+      return json({ error: rawBody.status === 413 ? 'Request body too large' : 'Invalid JSON body' }, rawBody.status);
+    }
     let body: unknown;
     try {
-      const raw = await request.text();
-      if (new TextEncoder().encode(raw).byteLength > 32 * 1024) return json({ error: 'Request body too large' }, 413);
-      body = JSON.parse(raw);
+      body = JSON.parse(rawBody.text);
     } catch { return json({ error: 'Invalid JSON body' }, 400); }
     if (route === '/api/reader/ai') {
+      let readerInput: ReaderAiInput;
+      try {
+        readerInput = parseReaderAiInput(body);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Invalid reader AI request';
+        return json({ error: msg }, 400);
+      }
       const apiKey = setting('DEEPSEEK_API_KEY');
       if (!apiKey) return json({ error: 'DEEPSEEK_API_KEY is not configured on server.' }, 500);
       try {
-        const payload = await runReaderAi(body, apiKey, setting('DEEPSEEK_MODEL') || 'deepseek-chat', fetcher);
+        const payload = await runReaderAi(readerInput, apiKey, setting('DEEPSEEK_MODEL') || 'deepseek-chat', fetcher);
         return json(payload);
       } catch (error) {
-        if (error instanceof Error && (
-          error.message.includes('required') || error.message.includes('Unsupported') || error.message.includes('Invalid')
-        )) {
-          return json({ error: error.message }, 400);
-        }
         return fail(error, 'Unable to complete AI reading request. Please try again.');
       }
     }

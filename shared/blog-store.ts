@@ -23,6 +23,28 @@ export interface BlogStore {
   deletePost(id: string): Promise<boolean>;
   putMedia(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
   getMedia(key: string): Promise<BlogMediaObject | null>;
+  listMedia?(): Promise<string[]>;
+  deleteMedia?(key: string): Promise<boolean>;
+  rebuildIndex?(): Promise<BlogPostSummary[]>;
+}
+
+const INDEX_REBUILD_CONCURRENCY = 8;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
 }
 
 export const ALLOWED_IMAGE_MIME_TYPES = [
@@ -151,19 +173,17 @@ export function createEdgeOneBlobBlogStore(options: EdgeOneBlobBlogStoreOptions 
 
   async function rebuildIndexFromPosts(): Promise<BlogPostSummary[]> {
     const listed = await store.list({ prefix: POSTS_PREFIX });
-    const summaries: BlogPostSummary[] = [];
-    for (const blob of listed.blobs) {
-      if (!blob.key.startsWith(POSTS_PREFIX) || !blob.key.endsWith('.json')) continue;
-      const raw: unknown = await store.get(blob.key, { type: 'json' });
+    const keys = listed.blobs
+      .map((blob) => blob.key)
+      .filter((key) => key.startsWith(POSTS_PREFIX) && key.endsWith('.json'));
+    const loaded = await mapWithConcurrency(keys, INDEX_REBUILD_CONCURRENCY, async (key) => {
+      const raw: unknown = await store.get(key, { type: 'json' });
       const post = normalizePost(raw);
-      if (post && isValidBlogId(post.id)) {
-        summaries.push(toBlogPostSummary(post));
-      }
-    }
+      return post && isValidBlogId(post.id) ? toBlogPostSummary(post) : null;
+    });
+    const summaries = loaded.filter((item): item is BlogPostSummary => item !== null);
     const sorted = sortSummariesNewestFirst(summaries);
-    if (sorted.length > 0) {
-      await store.setJSON(INDEX_KEY, sorted);
-    }
+    await store.setJSON(INDEX_KEY, sorted);
     return sorted;
   }
 
@@ -231,6 +251,26 @@ export function createEdgeOneBlobBlogStore(options: EdgeOneBlobBlogStoreOptions 
       if (!data) return null;
       return { bytes: new Uint8Array(data), contentType };
     },
+
+    async listMedia(): Promise<string[]> {
+      const listed = await store.list({ prefix: MEDIA_PREFIX });
+      return listed.blobs
+        .map((blob) => blob.key.startsWith(MEDIA_PREFIX) ? blob.key.slice(MEDIA_PREFIX.length) : '')
+        .filter((key) => isValidMediaKey(key));
+    },
+
+    async deleteMedia(key: string): Promise<boolean> {
+      if (!isValidMediaKey(key)) return false;
+      const fullKey = `${MEDIA_PREFIX}${key}`;
+      const existing = await store.getMetadata(fullKey);
+      if (!existing) return false;
+      await store.delete(fullKey);
+      return true;
+    },
+
+    async rebuildIndex(): Promise<BlogPostSummary[]> {
+      return rebuildIndexFromPosts();
+    },
   };
 }
 
@@ -243,6 +283,13 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
   const indexPath = path.join(rootDir, INDEX_KEY);
   const postsDir = path.join(rootDir, 'posts');
   const mediaDir = path.join(rootDir, 'media');
+  let mutationQueue: Promise<unknown> = Promise.resolve();
+
+  function serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = mutationQueue.then(fn, fn);
+    mutationQueue = next.catch(() => {});
+    return next;
+  }
 
   function safeResolve(dir: string, fileName: string): string {
     const resolved = path.resolve(dir, fileName);
@@ -275,37 +322,40 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
     try {
       entries = await readdir(postsDir);
     } catch (error) {
-      if (isEnoent(error)) return [];
+      if (isEnoent(error)) {
+        await writeAtomic(indexPath, JSON.stringify([], null, 2));
+        return [];
+      }
       throw error;
     }
 
-    const summaries: BlogPostSummary[] = [];
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue;
+    const jsonEntries = entries.filter((entry) => entry.endsWith('.json'));
+    const loaded = await mapWithConcurrency(jsonEntries, INDEX_REBUILD_CONCURRENCY, async (entry) => {
       const raw = await readJsonFile(safeResolve(postsDir, entry));
       const post = normalizePost(raw);
-      if (post && isValidBlogId(post.id)) {
-        summaries.push(toBlogPostSummary(post));
-      }
-    }
+      return post && isValidBlogId(post.id) ? toBlogPostSummary(post) : null;
+    });
 
+    const summaries = loaded.filter((item): item is BlogPostSummary => item !== null);
     const sorted = sortSummariesNewestFirst(summaries);
-    if (sorted.length > 0) {
-      await writeAtomic(indexPath, JSON.stringify(sorted, null, 2));
-    }
+    await writeAtomic(indexPath, JSON.stringify(sorted, null, 2));
     return sorted;
+  }
+
+  async function readSummariesUnsafe(): Promise<BlogPostSummary[]> {
+    const rawIndex = await readJsonFile(indexPath);
+    if (Array.isArray(rawIndex)) {
+      const summaries = rawIndex
+        .map(normalizePostSummary)
+        .filter((item): item is BlogPostSummary => item !== null && isValidBlogId(item.id));
+      return sortSummariesNewestFirst(summaries);
+    }
+    return rebuildIndexFromPosts();
   }
 
   return {
     async listSummaries(): Promise<BlogPostSummary[]> {
-      const rawIndex = await readJsonFile(indexPath);
-      if (Array.isArray(rawIndex)) {
-        const summaries = rawIndex
-          .map(normalizePostSummary)
-          .filter((item): item is BlogPostSummary => item !== null && isValidBlogId(item.id));
-        return sortSummariesNewestFirst(summaries);
-      }
-      return rebuildIndexFromPosts();
+      return readSummariesUnsafe();
     },
 
     async getPost(id: string): Promise<BlogPost | null> {
@@ -322,35 +372,41 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
       if (!normalized || !isValidBlogId(normalized.id)) {
         throw new Error('Invalid blog post');
       }
-      await writeAtomic(safeResolve(postsDir, `${normalized.id}.json`), JSON.stringify(normalized, null, 2));
-      const current = await this.listSummaries();
-      const updated = upsertSummary(current, toBlogPostSummary(normalized));
-      await writeAtomic(indexPath, JSON.stringify(updated, null, 2));
-      return normalized;
+      return serialize(async () => {
+        await writeAtomic(safeResolve(postsDir, `${normalized.id}.json`), JSON.stringify(normalized, null, 2));
+        const current = await readSummariesUnsafe();
+        const updated = upsertSummary(current, toBlogPostSummary(normalized));
+        await writeAtomic(indexPath, JSON.stringify(updated, null, 2));
+        return normalized;
+      });
     },
 
     async deletePost(id: string): Promise<boolean> {
       if (!isValidBlogId(id)) return false;
       const postPath = safeResolve(postsDir, `${id}.json`);
-      try {
-        await unlink(postPath);
-      } catch (error) {
-        if (isEnoent(error)) return false;
-        throw error;
-      }
-      const current = await this.listSummaries();
-      const updated = current.filter((item) => item.id !== id);
-      if (updated.length !== current.length) {
-        await writeAtomic(indexPath, JSON.stringify(updated, null, 2));
-      }
-      return true;
+      return serialize(async () => {
+        try {
+          await unlink(postPath);
+        } catch (error) {
+          if (isEnoent(error)) return false;
+          throw error;
+        }
+        const current = await readSummariesUnsafe();
+        const updated = current.filter((item) => item.id !== id);
+        if (updated.length !== current.length) {
+          await writeAtomic(indexPath, JSON.stringify(updated, null, 2));
+        }
+        return true;
+      });
     },
 
     async putMedia(key: string, bytes: Uint8Array, _contentType: string): Promise<void> {
       if (!isValidMediaKey(key)) {
         throw new Error('Invalid media key');
       }
-      await writeAtomic(safeResolve(mediaDir, key), bytes);
+      return serialize(async () => {
+        await writeAtomic(safeResolve(mediaDir, key), bytes);
+      });
     },
 
     async getMedia(key: string): Promise<BlogMediaObject | null> {
@@ -364,6 +420,35 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
         if (isEnoent(error)) return null;
         throw error;
       }
+    },
+
+    async listMedia(): Promise<string[]> {
+      let entries: string[];
+      try {
+        entries = await readdir(mediaDir);
+      } catch (error) {
+        if (isEnoent(error)) return [];
+        throw error;
+      }
+      return entries.filter((entry) => isValidMediaKey(entry)).sort();
+    },
+
+    async deleteMedia(key: string): Promise<boolean> {
+      if (!isValidMediaKey(key)) return false;
+      const mediaPath = safeResolve(mediaDir, key);
+      return serialize(async () => {
+        try {
+          await unlink(mediaPath);
+          return true;
+        } catch (error) {
+          if (isEnoent(error)) return false;
+          throw error;
+        }
+      });
+    },
+
+    async rebuildIndex(): Promise<BlogPostSummary[]> {
+      return serialize(() => rebuildIndexFromPosts());
     },
   };
 }
@@ -420,6 +505,19 @@ export function createInMemoryBlogStore(initialPosts: BlogPost[] = []): BlogStor
       const entry = media.get(key);
       if (!entry) return null;
       return { bytes: new Uint8Array(entry.bytes), contentType: entry.contentType };
+    },
+
+    async listMedia(): Promise<string[]> {
+      return Array.from(media.keys()).sort();
+    },
+
+    async deleteMedia(key: string): Promise<boolean> {
+      if (!isValidMediaKey(key)) return false;
+      return media.delete(key);
+    },
+
+    async rebuildIndex(): Promise<BlogPostSummary[]> {
+      return sortSummariesNewestFirst(Array.from(posts.values(), toBlogPostSummary));
     },
   };
 }

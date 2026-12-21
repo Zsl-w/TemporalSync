@@ -101,3 +101,47 @@ test('rejects malformed local blog storage at the browser trust boundary', () =>
   assert.deepEqual(parseStoredPosts(JSON.stringify([{ title: 'Missing id' }, null])), []);
   assert.equal(parseStoredPosts(JSON.stringify([{ id: '1', title: 'Valid' }]))[0]?.title, 'Valid');
 });
+
+test('SESSION_SECRET derives distinct HMAC session keys for blog and reader cookies', async () => {
+  const { createReaderSessionToken, verifyReaderSessionCookie, READER_SESSION_COOKIE } = await import('../shared/reader-auth');
+  const passcode = 'short-pass';
+  const secret = 'high-entropy-session-secret-0123456789abcdef';
+  const now = 1_700_000_000_000;
+
+  const blogToken = await createBlogAdminSessionToken(passcode, now, secret);
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${blogToken}`, passcode, now + 100, secret), true);
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${blogToken}`, passcode, now + 100, 'wrong-secret'), false);
+  assert.equal(await verifyBlogAdminSessionCookie(`${BLOG_ADMIN_SESSION_COOKIE}=${blogToken}`, passcode, now + 100), false);
+
+  const readerToken = await createReaderSessionToken(passcode, now, secret);
+  assert.equal(await verifyReaderSessionCookie(`${READER_SESSION_COOKIE}=${readerToken}`, passcode, now + 100, secret), true);
+  assert.equal(await verifyReaderSessionCookie(`${READER_SESSION_COOKIE}=${readerToken}`, passcode, now + 100, 'wrong-secret'), false);
+  assert.equal(await verifyReaderSessionCookie(`${READER_SESSION_COOKIE}=${readerToken}`, passcode, now + 100), false);
+});
+
+test('strict CSP removes unsafe-inline from script-src and index.html uses external theme-init.js', async () => {
+  const root = new URL('../', import.meta.url);
+  const edgeone = JSON.parse(await readFile(new URL('edgeone.json', root), 'utf8')) as {
+    headers: { source: string; headers: { key: string; value: string }[] }[];
+    caches: { source: string; cacheTtl: number }[];
+  };
+  const globalCsp = edgeone.headers.find((h) => h.source === '/*')?.headers.find((h) => h.key === 'Content-Security-Policy')?.value ?? '';
+  assert.match(globalCsp, /script-src 'self';/);
+  assert.doesNotMatch(globalCsp, /script-src[^;]*unsafe-inline/);
+  assert.equal(edgeone.headers.find((h) => h.source === '/assets/*')?.headers.find((h) => h.key === 'Cache-Control')?.value, 'public, max-age=31536000, immutable');
+  assert.equal(edgeone.caches.find((c) => c.source === '/api/neuro-feed')?.cacheTtl, 300);
+  assert.equal(edgeone.caches.find((c) => c.source === '/api/ai-news')?.cacheTtl, 60);
+
+  const serverSource = await readFile(new URL('server.ts', root), 'utf8');
+  assert.match(serverSource, /script-src 'self';/);
+  assert.doesNotMatch(serverSource, /script-src[^;]*unsafe-inline/);
+  assert.match(serverSource, /await import\('vite'\)/);
+
+  const html = await readFile(new URL('index.html', root), 'utf8');
+  assert.match(html, /<script src="\/theme-init\.js"><\/script>/);
+  assert.doesNotMatch(html, /avatar\.webp/);
+  assert.match(html, /property="og:image" content="https:\/\/temporalsync\.online\/logo-mark\.png"/);
+  assert.match(html, /name="twitter:image" content="https:\/\/temporalsync\.online\/logo-mark\.png"/);
+  const inlineScript = html.match(/<script(?![^>]*\bsrc=)[^>]*>/i);
+  assert.equal(inlineScript, null, 'index.html must not contain inline scripts');
+});

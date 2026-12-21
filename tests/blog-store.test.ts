@@ -59,7 +59,7 @@ async function exerciseStore(store: BlogStore) {
   assert.equal(afterUpdate.length, 2);
   assert.equal(afterUpdate.find((item) => item.id === 'older-post')?.title, 'Older Revised');
 
-  // Media roundtrip
+  // Media roundtrip + listMedia/deleteMedia
   const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
   await store.putMedia('123456-abcd1234.png', bytes, 'image/png');
   const media = await store.getMedia('123456-abcd1234.png');
@@ -67,6 +67,11 @@ async function exerciseStore(store: BlogStore) {
   assert.equal(media.contentType, 'image/png');
   assert.deepEqual(media.bytes, bytes);
   assert.equal(await store.getMedia('999999-missing.png'), null);
+  assert.deepEqual(await store.listMedia?.(), ['123456-abcd1234.png']);
+  assert.equal(await store.deleteMedia?.('../evil.png'), false);
+  assert.equal(await store.deleteMedia?.('999999-missing.png'), false);
+  assert.equal(await store.deleteMedia?.('123456-abcd1234.png'), true);
+  assert.deepEqual(await store.listMedia?.(), []);
 
   // Reject path traversal / reserved IDs / invalid media keys
   for (const badId of ['admin', 'media', '../secret', 'a/b', 'bad id', '']) {
@@ -89,11 +94,20 @@ test('in-memory blog store supports sorting, updates, media and traversal reject
   await exerciseStore(createInMemoryBlogStore());
 });
 
-test('local file blog store persists atomically and rebuilds deleted index.json', async () => {
+test('local file blog store persists atomically, serializes concurrent writes, and rebuilds empty index.json', async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'temporalsync-blog-store-'));
   try {
     const store = createLocalFileBlogStore(tempDir);
     await exerciseStore(store);
+
+    // Concurrent savePost calls must not lose any entry from index.json
+    await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        store.savePost(makePost({ id: `concurrent-${idx}`, createdAt: `2026-11-${String(idx + 1).padStart(2, '0')}T00:00:00.000Z` })),
+      ),
+    );
+    const afterConcurrent = await store.listSummaries();
+    assert.equal(afterConcurrent.length, 13);
 
     await store.savePost(makePost({ id: 'extra-post', createdAt: '2026-12-01T00:00:00.000Z' }));
     await unlink(path.join(tempDir, 'index.json'));
@@ -101,7 +115,16 @@ test('local file blog store persists atomically and rebuilds deleted index.json'
     // Reopening rebuilds index.json from posts/
     const reopened = createLocalFileBlogStore(tempDir);
     const rebuilt = await reopened.listSummaries();
-    assert.deepEqual(rebuilt.map((item) => item.id), ['extra-post', 'newer-post']);
+    assert.equal(rebuilt[0].id, 'extra-post');
+    assert.equal(rebuilt.length, 14);
+
+    // Deleting all posts and calling rebuildIndex persists []
+    for (const s of rebuilt) {
+      await reopened.deletePost(s.id);
+    }
+    const emptyRebuilt = await reopened.rebuildIndex?.();
+    assert.deepEqual(emptyRebuilt, []);
+    assert.deepEqual(await reopened.listSummaries(), []);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
