@@ -26,6 +26,9 @@ export interface BlogStore {
   listMedia?(): Promise<string[]>;
   deleteMedia?(key: string): Promise<boolean>;
   rebuildIndex?(): Promise<BlogPostSummary[]>;
+  getViews?(id: string): Promise<number>;
+  getViewsMap?(ids: readonly string[]): Promise<Record<string, number>>;
+  incrementViews?(id: string): Promise<number | null>;
 }
 
 const INDEX_REBUILD_CONCURRENCY = 8;
@@ -59,7 +62,21 @@ const MEDIA_KEY_PATTERN = /^[a-zA-Z0-9_-]{4,80}\.(?:png|jpe?g|webp|gif|avif)$/;
 const INDEX_KEY = 'index.json';
 const POSTS_PREFIX = 'posts/';
 const MEDIA_PREFIX = 'media/';
+const VIEWS_PREFIX = 'views/';
 const AVIF_BRANDS = new Set(['avif', 'avis', 'mif1', 'msf1']);
+
+function parseViewCount(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  if (raw && typeof raw === 'object' && 'views' in raw) {
+    const val = (raw as { views?: unknown }).views;
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return Math.floor(val);
+    }
+  }
+  return 0;
+}
 
 export function isValidMediaKey(key: string): boolean {
   return MEDIA_KEY_PATTERN.test(key);
@@ -231,6 +248,7 @@ export function createEdgeOneBlobBlogStore(options: EdgeOneBlobBlogStoreOptions 
       if (updated.length !== current.length) {
         await store.setJSON(INDEX_KEY, updated);
       }
+      await store.delete(`${VIEWS_PREFIX}${id}.json`).catch(() => {});
       return true;
     },
 
@@ -271,6 +289,40 @@ export function createEdgeOneBlobBlogStore(options: EdgeOneBlobBlogStoreOptions 
     async rebuildIndex(): Promise<BlogPostSummary[]> {
       return rebuildIndexFromPosts();
     },
+
+    async getViews(id: string): Promise<number> {
+      if (!isValidBlogId(id)) return 0;
+      const raw: unknown = await store.get(`${VIEWS_PREFIX}${id}.json`, { type: 'json' });
+      return parseViewCount(raw);
+    },
+
+    async getViewsMap(ids: readonly string[]): Promise<Record<string, number>> {
+      const validIds = ids.filter((id) => isValidBlogId(id));
+      const entries = await mapWithConcurrency(validIds, INDEX_REBUILD_CONCURRENCY, async (id) => {
+        try {
+          const raw: unknown = await store.get(`${VIEWS_PREFIX}${id}.json`, { type: 'json' });
+          return [id, parseViewCount(raw)] as const;
+        } catch {
+          return [id, 0] as const;
+        }
+      });
+      const result: Record<string, number> = {};
+      for (const [id, count] of entries) {
+        result[id] = count;
+      }
+      return result;
+    },
+
+    async incrementViews(id: string): Promise<number | null> {
+      if (!isValidBlogId(id)) return null;
+      const exists = await store.getMetadata(`${POSTS_PREFIX}${id}.json`);
+      if (!exists) return null;
+      const viewsKey = `${VIEWS_PREFIX}${id}.json`;
+      const raw: unknown = await store.get(viewsKey, { type: 'json' });
+      const next = parseViewCount(raw) + 1;
+      await store.setJSON(viewsKey, { views: next });
+      return next;
+    },
   };
 }
 
@@ -283,6 +335,7 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
   const indexPath = path.join(rootDir, INDEX_KEY);
   const postsDir = path.join(rootDir, 'posts');
   const mediaDir = path.join(rootDir, 'media');
+  const viewsDir = path.join(rootDir, 'views');
   let mutationQueue: Promise<unknown> = Promise.resolve();
 
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
@@ -396,6 +449,7 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
         if (updated.length !== current.length) {
           await writeAtomic(indexPath, JSON.stringify(updated, null, 2));
         }
+        await unlink(safeResolve(viewsDir, `${id}.json`)).catch(() => {});
         return true;
       });
     },
@@ -450,17 +504,57 @@ export function createLocalFileBlogStore(baseDir: string): BlogStore {
     async rebuildIndex(): Promise<BlogPostSummary[]> {
       return serialize(() => rebuildIndexFromPosts());
     },
+
+    async getViews(id: string): Promise<number> {
+      if (!isValidBlogId(id)) return 0;
+      const raw = await readJsonFile(safeResolve(viewsDir, `${id}.json`));
+      return parseViewCount(raw);
+    },
+
+    async getViewsMap(ids: readonly string[]): Promise<Record<string, number>> {
+      const validIds = ids.filter((id) => isValidBlogId(id));
+      const entries = await mapWithConcurrency(validIds, INDEX_REBUILD_CONCURRENCY, async (id) => {
+        try {
+          const raw = await readJsonFile(safeResolve(viewsDir, `${id}.json`));
+          return [id, parseViewCount(raw)] as const;
+        } catch {
+          return [id, 0] as const;
+        }
+      });
+      const result: Record<string, number> = {};
+      for (const [id, count] of entries) {
+        result[id] = count;
+      }
+      return result;
+    },
+
+    async incrementViews(id: string): Promise<number | null> {
+      if (!isValidBlogId(id)) return null;
+      return serialize(async () => {
+        const post = await readJsonFile(safeResolve(postsDir, `${id}.json`));
+        if (!post) return null;
+        const viewsPath = safeResolve(viewsDir, `${id}.json`);
+        const current = parseViewCount(await readJsonFile(viewsPath));
+        const next = current + 1;
+        await writeAtomic(viewsPath, JSON.stringify({ views: next }));
+        return next;
+      });
+    },
   };
 }
 
 export function createInMemoryBlogStore(initialPosts: BlogPost[] = []): BlogStore {
   const posts = new Map<string, BlogPost>();
   const media = new Map<string, BlogMediaObject>();
+  const views = new Map<string, number>();
 
   for (const raw of initialPosts) {
     const normalized = normalizePost(raw);
     if (normalized && isValidBlogId(normalized.id)) {
       posts.set(normalized.id, normalized);
+      if (normalized.views !== undefined) {
+        views.set(normalized.id, normalized.views);
+      }
     }
   }
 
@@ -489,6 +583,7 @@ export function createInMemoryBlogStore(initialPosts: BlogPost[] = []): BlogStor
 
     async deletePost(id: string): Promise<boolean> {
       if (!isValidBlogId(id)) return false;
+      views.delete(id);
       return posts.delete(id);
     },
 
@@ -518,6 +613,28 @@ export function createInMemoryBlogStore(initialPosts: BlogPost[] = []): BlogStor
 
     async rebuildIndex(): Promise<BlogPostSummary[]> {
       return sortSummariesNewestFirst(Array.from(posts.values(), toBlogPostSummary));
+    },
+
+    async getViews(id: string): Promise<number> {
+      if (!isValidBlogId(id)) return 0;
+      return views.get(id) ?? 0;
+    },
+
+    async getViewsMap(ids: readonly string[]): Promise<Record<string, number>> {
+      const result: Record<string, number> = {};
+      for (const id of ids) {
+        if (isValidBlogId(id)) {
+          result[id] = views.get(id) ?? 0;
+        }
+      }
+      return result;
+    },
+
+    async incrementViews(id: string): Promise<number | null> {
+      if (!isValidBlogId(id) || !posts.has(id)) return null;
+      const next = (views.get(id) ?? 0) + 1;
+      views.set(id, next);
+      return next;
     },
   };
 }

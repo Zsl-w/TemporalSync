@@ -1,15 +1,37 @@
-import { useEffect, useMemo, useRef } from 'react';
-import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Eye, Loader2 } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BlogMasonry } from '../components/blog/BlogMasonry';
 import { BlogTagNav } from '../components/blog/BlogTagNav';
 import { SiteFooter } from '../components/SiteFooter';
-import { usePost, usePosts } from '../hooks/usePosts';
+import { updateCachedPostViews, usePost, usePosts } from '../hooks/usePosts';
+import { formatViewCount } from '../lib/blogPosts';
 import { formatDate as formatMetaDate, renderSafeMarkdown } from '../lib/markdown';
+import { recordBlogPostView } from '../services/blogService';
 
 const POSTS_PER_PAGE = 12;
+const VIEWED_SESSION_PREFIX = 'ts-blog-viewed:';
+const recordedViewIds = new Set<string>();
 let lastBlogListSearch = '';
+
+function hasViewedInSession(id: string): boolean {
+  if (recordedViewIds.has(id)) return true;
+  try {
+    return window.sessionStorage.getItem(`${VIEWED_SESSION_PREFIX}${id}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markViewedInSession(id: string): void {
+  recordedViewIds.add(id);
+  try {
+    window.sessionStorage.setItem(`${VIEWED_SESSION_PREFIX}${id}`, '1');
+  } catch {
+    // Session storage may be disabled; in-memory set still dedupes StrictMode remounts.
+  }
+}
 
 export const Blog = () => {
   const { id } = useParams<{ id?: string }>();
@@ -40,6 +62,28 @@ export const Blog = () => {
     [selectedContent, articleCover],
   );
   const articleReadTime = selectedPost?.readTime ?? '1 min read';
+  const [liveViews, setLiveViews] = useState<{ id: string; views: number } | null>(null);
+  const displayViews = selectedPost
+    ? (liveViews && liveViews.id === selectedPost.id ? liveViews.views : selectedPost.views)
+    : undefined;
+
+  useEffect(() => {
+    if (!selectedPost || selectedPost.id.startsWith('local_')) return;
+    if (hasViewedInSession(selectedPost.id)) return;
+    markViewedInSession(selectedPost.id);
+    const targetId = selectedPost.id;
+    let active = true;
+    void recordBlogPostView(targetId).then((result) => {
+      if (!result) return;
+      updateCachedPostViews(targetId, result.views);
+      if (active) {
+        setLiveViews({ id: targetId, views: result.views });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedPost]);
 
   useEffect(() => {
     if (!id) {
@@ -262,8 +306,20 @@ export const Blog = () => {
                     {selectedPost.tags.map((tag) => (
                       <span key={tag} className="liquid-glass-thin max-w-full break-words rounded-full px-3 py-1 text-ts-primary-ink">{tag}</span>
                     ))}
-                    <span className="liquid-glass-thin rounded-full px-3 py-1 text-ts-muted">
-                      {formatMetaDate(selectedPost.createdAt, 'en')} · {articleReadTime}
+                    <span className="liquid-glass-thin inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-ts-muted">
+                      <span>{formatMetaDate(selectedPost.createdAt, 'en')} · {articleReadTime}</span>
+                      {typeof displayViews === 'number' && !selectedPost.id.startsWith('local_') && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className="inline-flex items-center gap-1 tabular-nums"
+                            aria-label={`${displayViews} views`}
+                          >
+                            <Eye size={13} aria-hidden="true" />
+                            <span>{formatViewCount(displayViews)}</span>
+                          </span>
+                        </>
+                      )}
                     </span>
                   </div>
                   <h1 className="mt-5 font-editorial text-3xl font-medium leading-[1.16] tracking-tight text-ts-ink sm:text-5xl lg:text-[3.5rem]">{selectedPost.title}</h1>

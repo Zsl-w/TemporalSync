@@ -305,6 +305,8 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   const readerResolveLimits = options.readerResolveRateLimit ?? { maxRequests: 60, windowMs: 10 * 60 * 1000 };
   const readerPdfLimits = options.readerPdfRateLimit ?? { maxRequests: 30, windowMs: 10 * 60 * 1000 };
   const blogWriteLimits = { maxRequests: 60, windowMs: 10 * 60 * 1000 };
+  const blogViewLimits = { maxRequests: 60, windowMs: 10 * 60 * 1000 };
+  const VIEW_DEDUPE_WINDOW_MS = 30 * 60 * 1000;
   const blogAdminAuthLimits = options.blogAdminAuthRateLimit ?? { maxRequests: 10, windowMs: 15 * 60 * 1000 };
   const clients = new Map<string, number[]>();
   const readerClients = new Map<string, number[]>();
@@ -312,6 +314,8 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
   const readerResolveClients = new Map<string, number[]>();
   const readerPdfClients = new Map<string, number[]>();
   const blogClients = new Map<string, number[]>();
+  const blogViewClients = new Map<string, number[]>();
+  const blogViewDedupe = new Map<string, number>();
   const blogAdminAuthClients = new Map<string, number[]>();
   let resolvedBlogStore: BlogStore | undefined = options.blogStore;
   const concepts = new Map<string, { value: Concept; time: number }>();
@@ -409,8 +413,9 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
     };
     const staticMethods = Object.hasOwn(METHODS, route) ? METHODS[route] : undefined;
     const mediaKeyMatch = !staticMethods ? route.match(/^\/api\/blogs\/media\/([^/]+)$/) : null;
-    const blogIdMatch = !staticMethods && !mediaKeyMatch ? route.match(/^\/api\/blogs\/([^/]+)$/) : null;
-    const allowedMethods = staticMethods ?? (mediaKeyMatch ? ['GET'] : blogIdMatch ? ['GET', 'PUT', 'DELETE'] : undefined);
+    const blogViewMatch = !staticMethods && !mediaKeyMatch ? route.match(/^\/api\/blogs\/([^/]+)\/view$/) : null;
+    const blogIdMatch = !staticMethods && !mediaKeyMatch && !blogViewMatch ? route.match(/^\/api\/blogs\/([^/]+)$/) : null;
+    const allowedMethods = staticMethods ?? (mediaKeyMatch ? ['GET'] : blogViewMatch ? ['POST'] : blogIdMatch ? ['GET', 'PUT', 'DELETE'] : undefined);
     if (!allowedMethods) return json({ error: 'API route not found' }, 404);
     const allowHeader = `${allowedMethods.join(', ')}, OPTIONS`;
     if (request.method === 'OPTIONS') {
@@ -800,8 +805,16 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
           ? 'private, no-store'
           : 'public, s-maxage=60, max-age=30, stale-while-revalidate=300';
         try {
-          const summaries = await getBlogStore().listSummaries();
-          return json(summaries, 200, { 'Cache-Control': cacheControl });
+          const store = getBlogStore();
+          const summaries = await store.listSummaries();
+          const viewsMap = store.getViewsMap
+            ? await store.getViewsMap(summaries.map((s) => s.id)).catch(() => ({} as Record<string, number>))
+            : ({} as Record<string, number>);
+          const enriched = summaries.map((s) => ({
+            ...s,
+            views: viewsMap[s.id] ?? s.views ?? 0,
+          }));
+          return json(enriched, 200, { 'Cache-Control': cacheControl });
         } catch (error) { return failBlog(error, 'Failed to fetch blogs.'); }
       }
 
@@ -886,6 +899,44 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
         } catch (error) { return failBlog(error, 'Failed to save blog post.'); }
       }
 
+      if (blogViewMatch && request.method === 'POST') {
+        if (!originAllowed(request, environment, runtime)) return json({ error: 'Forbidden origin' }, 403);
+        const id = decodeSegment(blogViewMatch[1]);
+        if (!id || !isValidBlogId(id)) return json({ error: 'Invalid blog id.' }, 400);
+        const limited = checkRateLimit(blogViewClients, blogViewLimits);
+        if (limited) return limited;
+        const now = clock();
+        for (const [key, ts] of blogViewDedupe) {
+          if (now - ts >= VIEW_DEDUPE_WINDOW_MS) blogViewDedupe.delete(key);
+        }
+        const dedupeKey = `${clientIp}:${id}`;
+        const lastSeen = blogViewDedupe.get(dedupeKey);
+        const store = getBlogStore();
+        try {
+          if (lastSeen !== undefined && now - lastSeen < VIEW_DEDUPE_WINDOW_MS) {
+            const existing = await store.getPost(id);
+            if (!existing) return json({ error: 'Blog post not found.' }, 404);
+            const views = store.getViews
+              ? await store.getViews(id).catch(() => existing.views ?? 0)
+              : (existing.views ?? 0);
+            return json({ id, views, counted: false }, 200);
+          }
+          if (!store.incrementViews) {
+            const existing = await store.getPost(id);
+            if (!existing) return json({ error: 'Blog post not found.' }, 404);
+            return json({ id, views: existing.views ?? 0, counted: false }, 200);
+          }
+          const nextViews = await store.incrementViews(id);
+          if (nextViews === null) return json({ error: 'Blog post not found.' }, 404);
+          if (blogViewDedupe.size >= 2000) {
+            const oldest = blogViewDedupe.keys().next().value;
+            if (oldest !== undefined) blogViewDedupe.delete(oldest);
+          }
+          blogViewDedupe.set(dedupeKey, now);
+          return json({ id, views: nextViews, counted: true }, 200);
+        } catch (error) { return failBlog(error, 'Failed to record blog view.'); }
+      }
+
       if (blogIdMatch) {
         const id = decodeSegment(blogIdMatch[1]);
         if (!id || !isValidBlogId(id)) return json({ error: 'Invalid blog id.' }, 400);
@@ -896,9 +947,13 @@ export function createApiHandler(options: ApiHandlerOptions = {}) {
             ? 'private, no-store'
             : 'public, s-maxage=300, max-age=60, stale-while-revalidate=600';
           try {
-            const post = await getBlogStore().getPost(id);
+            const store = getBlogStore();
+            const post = await store.getPost(id);
             if (!post) return json({ error: 'Blog post not found.' }, 404);
-            return json(post, 200, { 'Cache-Control': cacheControl });
+            const views = store.getViews
+              ? await store.getViews(id).catch(() => post.views ?? 0)
+              : (post.views ?? 0);
+            return json({ ...post, views }, 200, { 'Cache-Control': cacheControl });
           } catch (error) { return failBlog(error, 'Failed to fetch blog post.'); }
         }
 

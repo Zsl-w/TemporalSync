@@ -581,6 +581,62 @@ test('neuro feed caching depends on every source being healthy and falls back to
   assert.equal(l2LoaderCalls, 1);
 });
 
+test('blog view endpoint increments, dedupes per IP within 30m, enforces origin/404, and enriches GET responses', async () => {
+  let now = 1_700_000_000_000;
+  const blogStore = createInMemoryBlogStore([{
+    id: 'view-post',
+    title: 'View Post',
+    summary: 'Testing view counter',
+    tags: ['test'],
+    coverUrl: null,
+    readTime: '1 min read',
+    content: 'Hello views',
+    userId: 'admin',
+    userName: 'Admin',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  }]);
+  const handler = createApiHandler({ clock: () => now, blogStore });
+  const viewReq = (id: string, origin = 'https://temporalsync.online', ip = '10.0.0.1') =>
+    handler(new Request(`https://temporalsync.online/api/blogs/${id}/view`, {
+      method: 'POST',
+      headers: { Origin: origin },
+    }), {}, { runtime: 'express', clientIp: ip });
+
+  // Cross-origin rejected
+  noStore(await viewReq('view-post', 'https://evil.example'), 403);
+  // Missing post returns 404
+  noStore(await viewReq('does-not-exist'), 404);
+  // First view counts
+  const firstRes = await viewReq('view-post');
+  noStore(firstRes, 200);
+  assert.deepEqual(await firstRes.json(), { id: 'view-post', views: 1, counted: true });
+  // Repeat from same IP within 30m is deduped
+  const repeatRes = await viewReq('view-post');
+  noStore(repeatRes, 200);
+  assert.deepEqual(await repeatRes.json(), { id: 'view-post', views: 1, counted: false });
+  // Different IP increments
+  const otherIpRes = await viewReq('view-post', 'https://temporalsync.online', '10.0.0.2');
+  noStore(otherIpRes, 200);
+  assert.deepEqual(await otherIpRes.json(), { id: 'view-post', views: 2, counted: true });
+  // Same IP after 30m window increments again
+  now += 31 * 60 * 1000;
+  const afterWindowRes = await viewReq('view-post');
+  noStore(afterWindowRes, 200);
+  assert.deepEqual(await afterWindowRes.json(), { id: 'view-post', views: 3, counted: true });
+
+  // GET /api/blogs and GET /api/blogs/:id include updated views
+  const listRes = await handler(new Request('https://temporalsync.online/api/blogs'), {}, { runtime: 'express' });
+  assert.equal(listRes.status, 200);
+  const summaries = (await listRes.json()) as Array<{ id: string; views?: number }>;
+  assert.equal(summaries[0]?.views, 3);
+
+  const detailRes = await handler(new Request('https://temporalsync.online/api/blogs/view-post'), {}, { runtime: 'express' });
+  assert.equal(detailRes.status, 200);
+  const detail = (await detailRes.json()) as { id: string; views?: number };
+  assert.equal(detail.views, 3);
+});
+
 test('readBoundedBytes handles EdgeOne-style non-Web-stream request bodies', async () => {
   const blogStore = createInMemoryBlogStore();
   const handler = createApiHandler({

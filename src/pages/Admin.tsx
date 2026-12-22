@@ -34,7 +34,7 @@ import {
   updateBlogPost,
   uploadBlogImage,
 } from '../services/blogService';
-import { parseStoredPosts } from '../lib/blogPosts';
+import { formatViewCount, parseStoredPosts } from '../lib/blogPosts';
 import { parseMarkdownFile } from '../lib/frontmatter';
 import { extractSafeCoverUrl, formatDate, getReadTime, markdownToPlainText, renderSafeMarkdown } from '../lib/markdown';
 
@@ -843,6 +843,15 @@ export const AdminPage = () => {
                     </h4>
                     <div className="flex flex-wrap items-center gap-1.5 text-xs text-ts-muted">
                       <span>{formatDate(p.createdAt, language)}</span>
+                      {typeof p.views === 'number' && !p.id.startsWith('local_') && (
+                        <span
+                          className="inline-flex items-center gap-0.5 tabular-nums"
+                          aria-label={`${p.views} views`}
+                        >
+                          <Eye size={11} aria-hidden="true" />
+                          <span>{formatViewCount(p.views)}</span>
+                        </span>
+                      )}
                       {p.tags.length > 0 && (
                         <span className="liquid-glass-thin max-w-full truncate rounded-full px-2 py-0.5 text-ts-body">{p.tags[0]}</span>
                       )}

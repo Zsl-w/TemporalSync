@@ -10,7 +10,7 @@ import {
   isValidMediaKey,
   type BlogStore,
 } from '../shared/blog-store';
-import { isSafeCoverUrl, isValidBlogId, normalizePost, type BlogPost } from '../src/lib/blogPosts';
+import { formatViewCount, isSafeCoverUrl, isValidBlogId, normalizePost, type BlogPost } from '../src/lib/blogPosts';
 
 function makePost(overrides: Partial<BlogPost> & { id: string }): BlogPost {
   return {
@@ -84,9 +84,23 @@ async function exerciseStore(store: BlogStore) {
     await assert.rejects(() => store.putMedia(badKey, bytes, 'image/png'));
   }
 
-  // Delete returns true once, then false, and updates index
+  // View counters stay isolated, return null for missing posts, and clean up on delete
+  assert.equal(await store.getViews?.('newer-post'), 0);
+  assert.equal(await store.incrementViews?.('missing-post'), null);
+  assert.equal(await store.incrementViews?.('../evil'), null);
+  assert.equal(await store.incrementViews?.('older-post'), 1);
+  assert.equal(await store.incrementViews?.('older-post'), 2);
+  assert.equal(await store.getViews?.('older-post'), 2);
+  assert.deepEqual(await store.getViewsMap?.(['older-post', 'newer-post', 'missing-post']), {
+    'older-post': 2,
+    'newer-post': 0,
+    'missing-post': 0,
+  });
+
+  // Delete returns true once, then false, updates index, and cleans up views
   assert.equal(await store.deletePost('older-post'), true);
   assert.equal(await store.deletePost('older-post'), false);
+  assert.equal(await store.getViews?.('older-post'), 0);
   assert.deepEqual((await store.listSummaries()).map((item) => item.id), ['newer-post']);
 }
 
@@ -148,4 +162,12 @@ test('ID, media key and cover URL validators enforce safe formats', () => {
   assert.equal(isSafeCoverUrl('javascript:alert(1)'), null);
   assert.equal(isSafeCoverUrl('https://example.com/\\bad'), null);
   assert.equal(normalizePost({ id: 'x', coverUrl: 'javascript:alert(1)', content: '![ok](/ok.png)' })?.coverUrl, '/ok.png');
+
+  assert.equal(formatViewCount(0), '0');
+  assert.equal(formatViewCount(42), '42');
+  assert.equal(formatViewCount(999), '999');
+  assert.equal(formatViewCount(1000), '1k');
+  assert.equal(formatViewCount(1250), '1.3k');
+  assert.equal(formatViewCount(1240), '1.2k');
+  assert.equal(formatViewCount(-5), '0');
 });

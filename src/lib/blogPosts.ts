@@ -7,6 +7,7 @@ export interface BlogPostSummary {
   tags: string[];
   coverUrl: string | null;
   readTime: string;
+  views?: number;
   userId: string;
   userName: string;
   createdAt: string;
@@ -26,6 +27,18 @@ function readString(value: unknown, fallback = ''): string {
 
 function readTags(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((tag): tag is string => typeof tag === 'string') : [];
+}
+
+function readViews(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
+}
+
+export function formatViewCount(views: number): string {
+  const safe = Number.isFinite(views) && views > 0 ? Math.floor(views) : 0;
+  if (safe < 1000) return String(safe);
+  const compact = (safe / 1000).toFixed(1);
+  return `${compact.endsWith('.0') ? compact.slice(0, -2) : compact}k`;
 }
 
 export function isValidBlogId(id: string): boolean {
@@ -52,6 +65,7 @@ export function normalizePostSummary(value: unknown): BlogPostSummary | null {
   const readTime = typeof doc.readTime === 'string' && doc.readTime.trim()
     ? doc.readTime.trim()
     : '1 min read';
+  const views = readViews(doc.views);
 
   return {
     id,
@@ -60,6 +74,7 @@ export function normalizePostSummary(value: unknown): BlogPostSummary | null {
     tags: readTags(doc.tags),
     coverUrl: isSafeCoverUrl(doc.coverUrl),
     readTime,
+    ...(views !== undefined ? { views } : {}),
     userId: readString(doc.userId),
     userName: readString(doc.userName, 'Anonymous'),
     createdAt,
@@ -76,6 +91,7 @@ export function normalizePost(value: unknown): BlogPost | null {
   const content = readString(doc.content);
   const createdAt = readString(doc.createdAt, new Date().toISOString());
   const explicitReadTime = typeof doc.readTime === 'string' ? doc.readTime.trim() : '';
+  const views = readViews(doc.views);
 
   return {
     id,
@@ -84,6 +100,7 @@ export function normalizePost(value: unknown): BlogPost | null {
     tags: readTags(doc.tags),
     coverUrl: isSafeCoverUrl(doc.coverUrl) ?? extractSafeCoverUrl(content),
     readTime: explicitReadTime || getReadTime(content, false),
+    ...(views !== undefined ? { views } : {}),
     content,
     userId: readString(doc.userId),
     userName: readString(doc.userName, 'Anonymous'),
@@ -100,6 +117,7 @@ export function toBlogPostSummary(post: BlogPost): BlogPostSummary {
     tags: [...post.tags],
     coverUrl: post.coverUrl,
     readTime: post.readTime,
+    ...(post.views !== undefined ? { views: post.views } : {}),
     userId: post.userId,
     userName: post.userName,
     createdAt: post.createdAt,

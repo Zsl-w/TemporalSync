@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Eye } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import {
@@ -8,7 +8,7 @@ import {
   estimateCardWeight,
   type MasonryPostItem,
 } from '../../lib/blogMasonry';
-import type { BlogPostSummary } from '../../lib/blogPosts';
+import { formatViewCount, type BlogPostSummary } from '../../lib/blogPosts';
 
 export interface BlogMasonryProps {
   posts: BlogPostSummary[];
@@ -97,10 +97,35 @@ interface MasonryCardProps {
   readArticleLabel: string;
 }
 
+function CardMeta({ createdAt, readTime, views, isLocal }: {
+  createdAt: string;
+  readTime: string;
+  views?: number;
+  isLocal: boolean;
+}) {
+  return (
+    <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-ts-muted">
+      <span>{formatShortDate(createdAt)} · {readTime}</span>
+      {typeof views === 'number' && !isLocal && (
+        <>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 tabular-nums" aria-label={`${views} views`}>
+            <Eye size={12} aria-hidden="true" />
+            <span>{formatViewCount(views)}</span>
+          </span>
+        </>
+      )}
+    </p>
+  );
+}
+
 function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
   const { post, coverUrl, readTime, index } = item;
   const variant = coverUrl ? item.variant : 'note';
-  const metaLabel = `${formatShortDate(post.createdAt)} · ${readTime}`;
+  const isLocal = post.id.startsWith('local_');
+  const metaNode = (
+    <CardMeta createdAt={post.createdAt} readTime={readTime} views={post.views} isLocal={isLocal} />
+  );
   const isAboveFold = index < 3;
 
   const coverImg = coverUrl ? (
@@ -122,7 +147,7 @@ function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
             {coverImg}
           </div>
           <div className="p-5 sm:p-6">
-            <p className="text-xs font-medium text-ts-muted">{metaLabel}</p>
+            {metaNode}
             <CardTags tags={post.tags} max={3} />
             <h2 className="mt-3 line-clamp-3 font-display text-xl font-semibold leading-snug tracking-tight text-ts-ink">
               {post.title}
@@ -154,7 +179,7 @@ function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
             </div>
           </div>
           <div className="p-4">
-            <p className="text-xs font-medium text-ts-muted">{metaLabel}</p>
+            {metaNode}
             <h2 className="mt-2 line-clamp-2 font-display text-base font-semibold leading-snug tracking-tight text-ts-ink sm:text-[17px]">
               {post.title}
             </h2>
@@ -175,7 +200,7 @@ function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
       <Link to={`/blog/${post.id}`} className={CARD_LINK_CLASS}>
         <article>
           <div className="p-5 pb-3.5">
-            <p className="text-xs font-medium text-ts-muted">{metaLabel}</p>
+            {metaNode}
             <CardTags tags={post.tags} max={2} />
             <h2 className="mt-2.5 line-clamp-3 font-display text-lg font-semibold leading-snug tracking-tight text-ts-ink sm:text-[19px]">
               {post.title}
@@ -204,7 +229,7 @@ function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
             {coverImg}
           </div>
           <div className="p-4 sm:p-5">
-            <p className="text-xs font-medium text-ts-muted">{metaLabel}</p>
+            {metaNode}
             <h2 className="mt-2 line-clamp-2 font-display text-lg font-semibold leading-snug tracking-tight text-ts-ink">
               {post.title}
             </h2>
@@ -221,7 +246,7 @@ function MasonryCard({ item, readArticleLabel }: MasonryCardProps) {
   return (
     <Link to={`/blog/${post.id}`} className={CARD_LINK_CLASS}>
       <article className="bg-[radial-gradient(ellipse_at_20%_0%,var(--ts-accent-soft),transparent_68%)] p-5 sm:p-6">
-        <p className="text-xs font-medium text-ts-muted">{metaLabel}</p>
+        {metaNode}
         <CardTags tags={post.tags} max={2} />
         <h2 className="mt-3 line-clamp-3 font-editorial text-xl font-medium leading-snug tracking-[-0.015em] text-ts-ink sm:text-[22px]">
           {post.title}

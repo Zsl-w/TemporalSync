@@ -157,6 +157,35 @@ export async function deleteBlogPost(id: string): Promise<void> {
   if (!response.ok) return throwBlogApiError(response, 'Failed to delete blog post.');
 }
 
+export interface BlogPostViewResult {
+  id: string;
+  views: number;
+  counted: boolean;
+}
+
+export async function recordBlogPostView(id: string): Promise<BlogPostViewResult | null> {
+  try {
+    const response = await fetch(`/api/blogs/${encodeURIComponent(id)}/view`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { id?: unknown; views?: unknown; counted?: unknown };
+    if (typeof payload.id !== 'string' || typeof payload.views !== 'number' || !Number.isFinite(payload.views)) {
+      return null;
+    }
+    return {
+      id: payload.id,
+      views: Math.max(0, Math.floor(payload.views)),
+      counted: Boolean(payload.counted),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadBlogImage(file: File): Promise<UploadedBlogMedia> {
   const response = await fetch('/api/blogs/media', {
     method: 'POST',

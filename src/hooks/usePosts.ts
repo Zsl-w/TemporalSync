@@ -49,6 +49,24 @@ function readLocalPosts(): BlogPost[] {
   }
 }
 
+export function updateCachedPostViews(id: string, views: number): void {
+  if (!Number.isFinite(views) || views < 0) return;
+  const safeViews = Math.floor(views);
+  const cachedPost = postCache.get(id);
+  if (cachedPost) {
+    postCache.set(id, {
+      ...cachedPost,
+      post: { ...cachedPost.post, views: safeViews },
+    });
+  }
+  if (listCache) {
+    listCache = {
+      ...listCache,
+      posts: listCache.posts.map((item) => (item.id === id ? { ...item, views: safeViews } : item)),
+    };
+  }
+}
+
 export function invalidateBlogCache(id?: string): void {
   listCache = null;
   listInFlight = null;
