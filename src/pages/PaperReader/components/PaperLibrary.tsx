@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
+  ChevronsUpDown,
   FileUp,
   Globe2,
   Loader2,
@@ -525,22 +526,25 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
 
             <div className="flex items-center gap-2">
               <label htmlFor="library-sort-select" className="sr-only">排序</label>
-              <select
-                id="library-sort-select"
-                value={sortBy}
-                onChange={(e) => {
-                  const next = e.target.value as LibrarySortKey;
-                  setSortBy(next);
-                  setSortDir(next === 'title' ? 'asc' : 'desc');
-                }}
-                className="liquid-input min-h-9 rounded-xl px-3 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              >
-                <option value="lastRead">最近阅读</option>
-                <option value="createdAt">添加时间</option>
-                <option value="year">年份</option>
-                <option value="title">标题</option>
-                <option value="progress">进度</option>
-              </select>
+              <div className="relative inline-flex items-center">
+                <select
+                  id="library-sort-select"
+                  value={sortBy}
+                  onChange={(e) => {
+                    const next = e.target.value as LibrarySortKey;
+                    setSortBy(next);
+                    setSortDir(next === 'title' ? 'asc' : 'desc');
+                  }}
+                  className="liquid-input min-h-9 cursor-pointer appearance-none rounded-xl pl-3 pr-7 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                >
+                  <option value="lastRead">最近阅读</option>
+                  <option value="createdAt">添加时间</option>
+                  <option value="year">年份</option>
+                  <option value="title">标题</option>
+                  <option value="progress">进度</option>
+                </select>
+                <ChevronsUpDown size={13} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+              </div>
               <span className="whitespace-nowrap px-1 text-xs font-medium tabular-nums text-ts-muted">
                 {visiblePapers.length} 篇
               </span>
@@ -599,37 +603,43 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {collections.length > 0 && (
+                  <div className="relative inline-flex items-center">
+                    <select
+                      aria-label="移入分组"
+                      defaultValue=""
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val) onBatchMoveToCollection(Array.from(selectedIds), val);
+                        e.target.value = '';
+                      }}
+                      className="liquid-input min-h-8 cursor-pointer appearance-none rounded-lg pl-2.5 pr-7 text-xs text-ts-ink"
+                    >
+                      <option value="">移入分组…</option>
+                      {collections.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                    <ChevronsUpDown size={12} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+                  </div>
+                )}
+                <div className="relative inline-flex items-center">
                   <select
-                    aria-label="移入分组"
+                    aria-label="设置状态"
                     defaultValue=""
                     onChange={(e) => {
-                      const val = e.target.value;
-                      if (val) onBatchMoveToCollection(Array.from(selectedIds), val);
+                      const val = e.target.value as ReadingStatus | '';
+                      if (val) onBatchChangeStatus(Array.from(selectedIds), val);
                       e.target.value = '';
                     }}
-                    className="liquid-input min-h-8 rounded-lg px-2 text-xs text-ts-ink"
+                    className="liquid-input min-h-8 cursor-pointer appearance-none rounded-lg pl-2.5 pr-7 text-xs text-ts-ink"
                   >
-                    <option value="">移入分组…</option>
-                    {collections.map((c) => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
+                    <option value="">设状态…</option>
+                    <option value="unread">未读</option>
+                    <option value="reading">在读</option>
+                    <option value="read">已读</option>
                   </select>
-                )}
-                <select
-                  aria-label="设置状态"
-                  defaultValue=""
-                  onChange={(e) => {
-                    const val = e.target.value as ReadingStatus | '';
-                    if (val) onBatchChangeStatus(Array.from(selectedIds), val);
-                    e.target.value = '';
-                  }}
-                  className="liquid-input min-h-8 rounded-lg px-2 text-xs text-ts-ink"
-                >
-                  <option value="">设状态…</option>
-                  <option value="unread">未读</option>
-                  <option value="reading">在读</option>
-                  <option value="read">已读</option>
-                </select>
+                  <ChevronsUpDown size={12} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+                </div>
                 {isBatchTagOpen ? (
                   <form onSubmit={handleBatchTagSubmit} className="inline-flex items-center gap-1">
                     <input

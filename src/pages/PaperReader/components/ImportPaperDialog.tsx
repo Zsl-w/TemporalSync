@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileUp, Loader2, X } from 'lucide-react';
+import { ChevronsUpDown, FileUp, Loader2, X } from 'lucide-react';
 import type { PaperCollection } from '../types';
 
 export interface ImportPresetOptions {
@@ -156,17 +156,20 @@ export const ImportPaperDialog: React.FC<ImportPaperDialogProps> = ({
               <label htmlFor="import-col-select" className="mb-1 block text-xs font-medium text-ts-muted">
                 分组
               </label>
-              <select
-                id="import-col-select"
-                value={collectionId}
-                onChange={(e) => setCollectionId(e.target.value)}
-                className="liquid-input min-h-9 w-full rounded-xl px-3 text-xs text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              >
-                <option value="">未分组</option>
-                {collections.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </select>
+              <div className="relative">
+                <select
+                  id="import-col-select"
+                  value={collectionId}
+                  onChange={(e) => setCollectionId(e.target.value)}
+                  className="liquid-input min-h-9 w-full cursor-pointer appearance-none rounded-xl pl-3 pr-8 text-xs text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                >
+                  <option value="">未分组</option>
+                  {collections.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+                <ChevronsUpDown size={13} aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-ts-muted" />
+              </div>
             </div>
             <div>
               <label htmlFor="import-tags-input" className="mb-1 block text-xs font-medium text-ts-muted">

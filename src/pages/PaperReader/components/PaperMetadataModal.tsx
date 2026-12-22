@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Sparkles, X } from 'lucide-react';
+import { ChevronsUpDown, Loader2, Sparkles, X } from 'lucide-react';
 import { resolvePaper } from '../../../services/readerService';
 import { COLLECTION_COLOR_HEX, getEffectiveStatus } from '../libraryFilter';
 import type { PaperCollection, ReadingStatus, StoredPaper } from '../types';
@@ -259,16 +259,19 @@ export const PaperMetadataModal: React.FC<PaperMetadataModalProps> = ({
               <label htmlFor="meta-status-select" className="mb-1 block text-xs font-medium text-ts-muted">
                 状态
               </label>
-              <select
-                id="meta-status-select"
-                value={status}
-                onChange={(e) => setStatus(e.target.value as ReadingStatus)}
-                className="liquid-input min-h-9 w-full rounded-xl px-3 text-xs text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              >
-                <option value="unread">未读</option>
-                <option value="reading">在读</option>
-                <option value="read">已读</option>
-              </select>
+              <div className="relative">
+                <select
+                  id="meta-status-select"
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as ReadingStatus)}
+                  className="liquid-input min-h-9 w-full cursor-pointer appearance-none rounded-xl pl-3 pr-8 text-xs text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                >
+                  <option value="unread">未读</option>
+                  <option value="reading">在读</option>
+                  <option value="read">已读</option>
+                </select>
+                <ChevronsUpDown size={13} aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-ts-muted" />
+              </div>
             </div>
           </div>
 
