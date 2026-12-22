@@ -168,7 +168,6 @@ export const Blog = () => {
 
   const copy = {
     title: 'Blog',
-    subtitle: 'Notes on AI, design, and engineering.',
     readArticle: 'Read',
     back: 'Back to blog',
     empty: 'No posts yet',
@@ -199,12 +198,11 @@ export const Blog = () => {
       <div className="immersive-section text-left">
         {!id ? (
           <>
-            <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
+            <header className="border-b border-ts-hairline/70 pb-4 pt-1 sm:pb-5 sm:pt-3">
               <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
                 <BookOpen size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
                 <span>{copy.title}</span>
               </h1>
-              <p className="mt-1.5 text-sm text-ts-muted sm:text-base">{copy.subtitle}</p>
               <BlogTagNav
                 tags={availableTags}
                 selectedTag={selectedTag}

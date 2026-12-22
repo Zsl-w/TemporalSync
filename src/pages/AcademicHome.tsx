@@ -1051,9 +1051,6 @@ export const AcademicHome = () => {
               <h2 className="font-editorial text-lg font-medium tracking-[-0.015em] text-ts-ink sm:text-xl">
                 Keep Exploring
               </h2>
-              <p className="mt-0.5 text-xs text-ts-muted sm:text-sm">
-                In sync with intelligence. Building what endures.
-              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <a

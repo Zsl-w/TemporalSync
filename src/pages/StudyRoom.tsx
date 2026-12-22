@@ -17,7 +17,6 @@ type Project = {
 
 const copy = {
   title: 'Tools',
-  subtitle: 'Writing, reading, and formatting tools.',
   explore: 'Open',
   all: 'All',
   categories: {
@@ -82,13 +81,12 @@ export const StudyRoom = () => {
   return (
     <div className="flex min-h-screen w-full flex-col bg-transparent pb-12">
       <div className="immersive-section text-left">
-        <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3">
           <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
             <FolderGit2 size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
             <span>{copy.title}</span>
           </h1>
-          <p className="mt-1.5 text-sm text-ts-muted sm:text-base">{copy.subtitle}</p>
-          <div role="group" aria-label="Tool categories" className="liquid-segment mt-4 inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
+          <div role="group" aria-label="Tool categories" className="liquid-segment inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
             {(['all', 'reading', 'formatting', 'feed'] as const).map((category) => {
               const isActive = selectedCategory === category;
               return (

@@ -34,7 +34,6 @@ const categoryLabels: Record<AihotCategory, string> = {
 
 const feedCopy = {
   title: "Feed",
-  subtitle: "AI news, hot topics, and neuroimaging papers.",
   clearSearch: "Clear search",
   refresh: "Refresh",
   timeline: "Timeline",
@@ -241,13 +240,12 @@ export const HotTopics = () => {
   return (
     <div className="flex min-h-screen w-full flex-col bg-transparent pb-12">
       <div className="immersive-section text-left">
-        <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3">
           <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
             <Radio size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
             <span>{t.title}</span>
           </h1>
-          <p className="mt-1.5 text-sm text-ts-muted sm:text-base">{t.subtitle}</p>
-          <div role="group" aria-label="Feed views" className="liquid-segment mt-4 inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
+          <div role="group" aria-label="Feed views" className="liquid-segment inline-flex max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
             {(["timeline", "hotspots", "neuro"] as FeedView[]).map((candidate) => {
               const active = view === candidate;
               const Icon = candidate === "timeline" ? Clock : candidate === "neuro" ? Brain : Radio;

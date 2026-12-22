@@ -99,7 +99,7 @@ export function BlogTagNav({
   }
 
   return (
-    <div ref={containerRef} className="relative mt-4">
+    <div ref={containerRef} className="relative mt-3">
       <div className="flex items-center gap-2">
         <div
           role="group"

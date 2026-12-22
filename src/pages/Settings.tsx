@@ -1,5 +1,5 @@
 import { m, useReducedMotion } from 'motion/react';
-import { Type, Palette, Check, CheckCircle2, RotateCcw, Sun, Moon, Monitor } from 'lucide-react';
+import { Type, Palette, Check, RotateCcw, Sun, Moon, Monitor } from 'lucide-react';
 import { cardRiseProps } from '../lib/motion';
 import { cn } from '../lib/utils';
 import { useSettings } from '../context/SettingsContext';
@@ -28,13 +28,10 @@ export const SettingsPage = () => {
 
   return (
     <div className="mx-auto w-full max-w-[740px] space-y-6 px-4 pb-14 pt-8 text-left sm:px-6 sm:pt-10">
-      <m.div {...cardRiseProps(reducedMotion, 0, { distance: 14 })} className="space-y-1.5">
+      <m.div {...cardRiseProps(reducedMotion, 0, { distance: 14 })}>
         <h1 className="text-3xl font-semibold tracking-tight text-ts-ink sm:text-4xl">
           Preferences
         </h1>
-        <p className="text-sm text-ts-body sm:text-base">
-          Customize how TemporalSync looks and reads.
-        </p>
       </m.div>
 
       <m.div {...cardRiseProps(reducedMotion, 1)} className="liquid-glass rounded-3xl p-5 sm:p-6">
@@ -111,15 +108,11 @@ export const SettingsPage = () => {
         </div>
       </m.section>
 
-      <m.div {...cardRiseProps(reducedMotion, 3)} className="flex flex-wrap items-center justify-between gap-3">
+      <m.div {...cardRiseProps(reducedMotion, 3)} className="flex items-center">
         <button type="button" onClick={resetSettings} className="liquid-btn inline-flex min-h-11 items-center gap-2 px-4 text-sm font-semibold">
           <RotateCcw aria-hidden="true" size={16} />
           Reset defaults
         </button>
-        <p className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-3.5 py-2 text-sm text-ts-body">
-          <CheckCircle2 aria-hidden="true" size={16} className="shrink-0 text-ts-primary-ink" />
-          Changes auto-save locally
-        </p>
       </m.div>
     </div>
   );

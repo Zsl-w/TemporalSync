@@ -539,13 +539,13 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
                 <Columns2 size={24} aria-hidden="true" />
               </div>
               <h2 className="text-base font-semibold text-ts-ink sm:text-lg">
-                BabelDOC 高保真中英对照
+                高保真中英对照
               </h2>
-              <p className="mt-2 text-xs leading-relaxed text-ts-muted sm:text-sm">
-                在服务端直接重排 PDF 内容流，原样保留数学公式、图表、表格与多栏版式；
-                默认仅翻译标题与正文（跳过参考文献、致谢、基金、披露、作者与期刊徽章）；
-                自动同步当前论文术语表（{termCount} 条），生成后缓存在本机与服务端。
-              </p>
+              {termCount > 0 && (
+                <p className="mt-1.5 text-xs text-ts-muted">
+                  已关联 {termCount} 条术语
+                </p>
+              )}
 
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
                 {isTranslating ? (

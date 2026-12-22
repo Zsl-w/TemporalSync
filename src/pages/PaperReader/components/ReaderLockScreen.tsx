@@ -41,9 +41,8 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
           </div>
           <div>
             <h1 className="inline-flex items-center gap-2 font-editorial text-2xl font-medium tracking-tight text-ts-ink">
-              <span>Private Paper Reader</span>
+              <span>Paper Reader</span>
             </h1>
-            <p className="mt-0.5 text-xs text-ts-muted">Personal workspace · Passcode required</p>
           </div>
         </div>
 
@@ -61,8 +60,8 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label htmlFor="reader-passcode" className="mb-1.5 block text-xs font-medium text-ts-body">
-                Access Passcode
+              <label htmlFor="reader-passcode" className="sr-only">
+                Passcode
               </label>
               <div className="relative flex items-center">
                 <input
@@ -72,7 +71,7 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
                   autoFocus
                   value={passcode}
                   onChange={(e) => setPasscode(e.target.value)}
-                  placeholder="Enter your personal passcode"
+                  placeholder="Passcode"
                   className="liquid-input w-full rounded-2xl py-2.5 pl-3.5 pr-11 text-sm text-ts-ink placeholder:text-ts-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
                 />
                 <button
@@ -98,7 +97,7 @@ export const ReaderLockScreen: React.FC<ReaderLockScreenProps> = ({ configured, 
               className="liquid-btn-primary inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-full px-5 text-sm font-semibold disabled:opacity-60"
             >
               {submitting ? <Loader2 size={16} className="animate-spin" /> : <BookOpen size={16} aria-hidden="true" />}
-              <span>{submitting ? 'Unlocking…' : 'Unlock Paper Reader'}</span>
+              <span>{submitting ? 'Unlocking…' : 'Unlock'}</span>
             </button>
           </form>
         )}

@@ -676,9 +676,6 @@ export const AdminPage = () => {
             <h1 className="text-2xl font-semibold tracking-tight text-ts-ink">
               {zh ? '管理员后台' : 'Admin Console'}
             </h1>
-            <p className="text-xs text-ts-muted">
-              {zh ? '输入管理员口令以管理 EdgeOne 博客' : 'Enter the admin passcode to manage EdgeOne posts'}
-            </p>
           </div>
 
           {authConfigured === false && (
