@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   BookMarked,
+  ChevronsUpDown,
   Columns2,
   Download,
   Loader2,
@@ -306,34 +307,40 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
       {/* Top sticky control bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ts-hairline/70 bg-ts-surface/75 px-3 py-2 backdrop-blur-md">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <select
-            aria-label="Jump to page"
-            value={currentPage}
-            onChange={(e) => {
-              const targetPage = Number(e.target.value);
-              onVisiblePageChange(targetPage);
-              if (translatedPdfDoc) scrollToPage(targetPage);
-            }}
-            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
-          >
-            {pageNumbers.map((num) => (
-              <option key={num} value={num}>
-                p.{num} / {originalPdfDoc.numPages}
-              </option>
-            ))}
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="跳转页码"
+              value={currentPage}
+              onChange={(e) => {
+                const targetPage = Number(e.target.value);
+                onVisiblePageChange(targetPage);
+                if (translatedPdfDoc) scrollToPage(targetPage);
+              }}
+              className="h-8 cursor-pointer appearance-none rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 pl-3 pr-7 font-mono text-xs text-ts-ink"
+            >
+              {pageNumbers.map((num) => (
+                <option key={num} value={num}>
+                  p.{num} / {originalPdfDoc.numPages}
+                </option>
+              ))}
+            </select>
+            <ChevronsUpDown size={11} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+          </div>
 
-          <select
-            aria-label="Hi-Fi zoom"
-            value={zoom}
-            onChange={(e) => setZoom(e.target.value as HiFiZoom)}
-            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
-          >
-            <option value="fit">Fit Width</option>
-            <option value="100">100%</option>
-            <option value="125">125%</option>
-            <option value="150">150%</option>
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="缩放比例"
+              value={zoom}
+              onChange={(e) => setZoom(e.target.value as HiFiZoom)}
+              className="h-8 cursor-pointer appearance-none rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 pl-3 pr-7 text-xs text-ts-ink"
+            >
+              <option value="fit">适应宽度</option>
+              <option value="100">100%</option>
+              <option value="125">125%</option>
+              <option value="150">150%</option>
+            </select>
+            <ChevronsUpDown size={11} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+          </div>
 
           <div
             className="liquid-segment inline-flex items-center gap-0.5 rounded-full p-0.5"
@@ -366,7 +373,7 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
             className="liquid-pill inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-ts-ink whitespace-nowrap"
           >
             <BookMarked size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-            <span>Terms ({termCount})</span>
+            <span>术语表 ({termCount})</span>
           </button>
 
           {translatedPdfBlob && (
@@ -385,22 +392,25 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
             onClick={() => onJumpToPdfPage(currentPage)}
             className="liquid-pill hidden h-8 items-center gap-1 rounded-full px-2.5 text-xs text-ts-muted hover:text-ts-ink whitespace-nowrap md:inline-flex"
           >
-            <span>Single PDF</span>
+            <span>查看原文</span>
             <ArrowUpRight size={12} />
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <select
-            aria-label="Translation scope"
-            value={scope}
-            disabled={isTranslating}
-            onChange={(e) => onChangeScope(e.target.value === 'full' ? 'full' : 'body')}
-            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 text-[11px] font-medium text-ts-ink disabled:opacity-60"
-          >
-            <option value="body">仅标题与正文</option>
-            <option value="full">全文翻译</option>
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="翻译范围"
+              value={scope}
+              disabled={isTranslating}
+              onChange={(e) => onChangeScope(e.target.value === 'full' ? 'full' : 'body')}
+              className="h-8 cursor-pointer appearance-none rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 pl-3 pr-7 text-[11px] font-medium text-ts-ink disabled:opacity-60"
+            >
+              <option value="body">仅标题与正文</option>
+              <option value="full">全文翻译</option>
+            </select>
+            <ChevronsUpDown size={11} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+          </div>
 
           {isTranslating ? (
             <button
@@ -505,7 +515,7 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
                         pdfDoc={originalPdfDoc}
                         pageNumber={pageNum}
                         slotWidth={slotWidth}
-                        label={`Original p.${pageNum}`}
+                        label={`原文 p.${pageNum}`}
                       />
                     </div>
                   )}
@@ -516,7 +526,7 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
                           pdfDoc={translatedPdfDoc}
                           pageNumber={pageNum}
                           slotWidth={slotWidth}
-                          label={`Translated p.${pageNum}`}
+                          label={`译文 p.${pageNum}`}
                         />
                       ) : (
                         <div className="mx-auto grid min-h-[240px] max-w-[480px] place-items-center rounded-xl border border-dashed border-ts-hairline bg-ts-surface/60 p-6 text-center text-xs text-ts-muted">

@@ -100,7 +100,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
           <div>
             <h2 id="citation-modal-title" className="inline-flex items-center gap-2 font-editorial text-xl font-medium text-ts-ink">
               <Quote size={18} className="text-[var(--ts-accent)]" aria-hidden="true" />
-              <span>Cite Paper</span>
+              <span>引用文献</span>
             </h2>
             <p className="mt-1 line-clamp-1 text-xs text-ts-muted">{paper.title}</p>
           </div>
@@ -108,7 +108,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
             ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            aria-label="Close citation dialog"
+            aria-label="关闭引用弹窗"
             className="liquid-pill grid size-9 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
           >
             <X size={16} />
@@ -144,7 +144,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
             className="liquid-btn inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 text-xs font-medium text-ts-ink"
           >
             <Download size={14} aria-hidden="true" />
-            <span>Download .bib</span>
+            <span>下载 .bib</span>
           </button>
           <button
             type="button"
@@ -152,7 +152,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({ paper, onClose }) 
             className="liquid-btn-primary inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 text-xs font-semibold"
           >
             {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-            <span>{copied ? 'Copied' : 'Copy Citation'}</span>
+            <span>{copied ? '已复制' : '复制引用'}</span>
           </button>
         </div>
       </div>

@@ -104,7 +104,7 @@ const OutlineBranch: React.FC<{
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
-            aria-label={expanded ? 'Collapse section' : 'Expand section'}
+            aria-label={expanded ? '收起章节' : '展开章节'}
             className="mt-0.5 grid size-4 shrink-0 place-items-center text-ts-muted hover:text-ts-ink"
           >
             {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -167,13 +167,13 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
   }, [pagesText, searchQuery]);
 
   const tabs: { key: LeftDrawerTab; label: string; icon: React.ReactNode }[] = [
-    { key: 'outline', label: 'Outline', icon: <ListTree size={15} /> },
-    { key: 'thumbnails', label: 'Pages', icon: <FileText size={15} /> },
-    { key: 'search', label: 'Search', icon: <Search size={15} /> },
-    { key: 'notes', label: 'Marks', icon: <Highlighter size={15} /> },
+    { key: 'outline', label: '目录', icon: <ListTree size={15} /> },
+    { key: 'thumbnails', label: '页览', icon: <FileText size={15} /> },
+    { key: 'search', label: '搜索', icon: <Search size={15} /> },
+    { key: 'notes', label: '标注', icon: <Highlighter size={15} /> },
   ];
 
-  const activeLabel = tabs.find((t) => t.key === activeTab)?.label ?? 'Outline';
+  const activeLabel = tabs.find((t) => t.key === activeTab)?.label ?? '目录';
 
   return (
     <div className="flex h-full shrink-0 items-stretch gap-2">
@@ -226,14 +226,14 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
             })}
           </div>
           <div className="flex items-center justify-between gap-2 border-b border-ts-hairline/70 px-3 py-2">
-            <h2 className="font-display text-xs font-semibold uppercase tracking-wider text-ts-muted">
+            <h2 className="font-display text-xs font-semibold text-ts-muted">
               {activeLabel}
             </h2>
             <button
               type="button"
               onClick={() => onToggleOpen(false)}
-              aria-label="Collapse left sidebar"
-              title="Collapse left sidebar"
+              aria-label="收起左侧栏"
+              title="收起左侧栏"
               className="liquid-pill grid size-7 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
             >
               <PanelLeftClose size={14} />
@@ -250,7 +250,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
             </div>
           ) : (
             <p className="px-2 py-6 text-center text-xs text-ts-muted">
-              No embedded outline found in this PDF.
+              未检测到 PDF 目录
             </p>
           )
         )}
@@ -273,15 +273,15 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
           <div>
             <input
               type="search"
-              aria-label="Search in paper text"
-              placeholder="Search paper…"
+              aria-label="搜索全文"
+              placeholder="搜索全文…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="liquid-input min-h-9 w-full rounded-xl px-3 text-xs text-ts-ink placeholder:text-ts-muted"
             />
             <div className="mt-2.5 space-y-2">
               {searchQuery.trim() && searchMatches.length === 0 && (
-                <p className="py-4 text-center text-xs text-ts-muted">No matches found.</p>
+                <p className="py-4 text-center text-xs text-ts-muted">无匹配结果</p>
               )}
               {searchMatches.map((match, idx) => (
                 <button
@@ -290,7 +290,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
                   onClick={() => onJumpToPage(match.pageNumber)}
                   className="w-full rounded-xl border border-ts-hairline/65 bg-ts-surface-elevated/35 p-2 text-left text-xs hover:border-[var(--ts-accent)]"
                 >
-                  <span className="font-mono text-[10px] font-semibold text-[var(--ts-accent)]">Page {match.pageNumber}</span>
+                  <span className="font-mono text-[10px] font-semibold text-[var(--ts-accent)]">第 {match.pageNumber} 页</span>
                   <p className="mt-1 line-clamp-3 text-[11px] leading-relaxed text-ts-body">{match.snippet}</p>
                 </button>
               ))}
@@ -301,7 +301,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
         {activeTab === 'notes' && (
           annotations.length === 0 ? (
             <p className="px-2 py-6 text-center text-xs text-ts-muted">
-              Select text on any PDF page to highlight, underline, or add a note.
+              选中文本即可高亮、下划线或记笔记
             </p>
           ) : (
             <div className="space-y-2">
@@ -313,7 +313,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
                   className="w-full rounded-xl border border-ts-hairline/65 bg-ts-surface-elevated/35 p-2.5 text-left hover:border-[var(--ts-accent)]"
                 >
                   <div className="flex items-center justify-between text-[10px] text-ts-muted">
-                    <span className="uppercase">{ann.type}</span>
+                    <span>{ann.type === 'highlight' ? '高亮' : ann.type === 'underline' ? '下划线' : '笔记'}</span>
                     <span className="font-mono">p.{ann.page}</span>
                   </div>
                   <p className="mt-1 line-clamp-2 text-xs text-ts-ink">“{ann.quote}”</p>

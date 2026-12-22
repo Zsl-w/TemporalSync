@@ -454,7 +454,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-ts-ink"
           >
             <Languages size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-            <span>Translate</span>
+            <span>翻译</span>
           </button>
 
           <button
@@ -466,7 +466,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
             className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-ts-ink"
           >
             <Sparkles size={12} className="text-[var(--ts-accent-2)]" aria-hidden="true" />
-            <span>Explain</span>
+            <span>解释</span>
           </button>
 
           <span className="mx-0.5 h-4 w-px bg-ts-hairline" aria-hidden="true" />
@@ -495,8 +495,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
           <button
             type="button"
-            title="Underline"
-            aria-label="Underline selection"
+            title="下划线"
+            aria-label="下划线"
             onClick={() => {
               onCreateAnnotation({
                 page: selectionMenu.page,
@@ -515,7 +515,7 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
           <button
             type="button"
             title="Add note"
-            aria-label="Highlight and add note"
+            aria-label="高亮并记笔记"
             onClick={() => {
               onCreateAnnotation({
                 page: selectionMenu.page,
@@ -534,8 +534,8 @@ export const PdfViewport: React.FC<PdfViewportProps> = ({
 
           <button
             type="button"
-            title="Copy text"
-            aria-label="Copy selected text"
+            title="复制"
+            aria-label="复制选中文本"
             onClick={handleCopy}
             className="liquid-pill grid size-7 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
           >

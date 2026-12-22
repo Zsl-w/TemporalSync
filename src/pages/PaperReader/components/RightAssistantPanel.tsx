@@ -65,10 +65,10 @@ interface RightAssistantPanelProps {
 }
 
 const QUICK_PROMPTS = [
-  'Summarize the core contributions of this paper.',
-  'Extract the key experimental findings and metrics.',
-  'Explain the core methodology step by step.',
-  'List key technical concepts and limitations.',
+  '总结这篇论文的核心贡献',
+  '提炼关键实验结果与核心指标',
+  '逐步拆解本文的核心方法',
+  '列出关键技术概念与研究局限',
 ];
 
 const COLOR_DOT: Record<AnnotationColor, string> = {
@@ -219,10 +219,10 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
   };
 
   const railButtons: { key: RightPanelTab; label: string; icon: React.ReactNode }[] = [
-    { key: 'ai', label: 'AI', icon: <Sparkles size={15} /> },
-    { key: 'translate', label: 'Trans', icon: <Languages size={15} /> },
-    { key: 'mindmap', label: 'Map', icon: <Network size={15} /> },
-    { key: 'notes', label: 'Notes', icon: <Highlighter size={15} /> },
+    { key: 'ai', label: '问答', icon: <Sparkles size={15} /> },
+    { key: 'translate', label: '翻译', icon: <Languages size={15} /> },
+    { key: 'mindmap', label: '导图', icon: <Network size={15} /> },
+    { key: 'notes', label: '笔记', icon: <Highlighter size={15} /> },
   ];
 
   return (
@@ -254,7 +254,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                   onClick={() => setAiSubTab('chat')}
                   className={`liquid-pill rounded-full px-3 py-1 text-xs font-medium ${aiSubTab === 'chat' ? 'liquid-pill-active text-ts-ink' : ''}`}
                 >
-                  AI Q&amp;A
+                  AI 问答
                 </button>
                 <button
                   type="button"
@@ -263,19 +263,19 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                   onClick={() => setAiSubTab('guide')}
                   className={`liquid-pill rounded-full px-3 py-1 text-xs font-medium ${aiSubTab === 'guide' ? 'liquid-pill-active text-ts-ink' : ''}`}
                 >
-                  AI Guide
+                  AI 精读
                 </button>
               </div>
             ) : (
               <h2 className="font-display text-sm font-semibold text-ts-ink">
-                {activeTab === 'translate' ? 'Translation Assistant' : activeTab === 'mindmap' ? 'Logic Mind Map' : 'Highlights & Notes'}
+                {activeTab === 'translate' ? '划词翻译' : activeTab === 'mindmap' ? '思维导图' : '高亮与笔记'}
               </h2>
             )}
 
             <button
               type="button"
               onClick={() => onToggleOpen(false)}
-              aria-label="Collapse assistant panel"
+              aria-label="收起右侧栏"
               className="liquid-pill grid size-7 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
             >
               <PanelRightClose size={14} />
@@ -326,7 +326,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
 
                   {guide.keyConcepts.length > 0 && (
                     <section className="space-y-2">
-                      <h3 className="text-xs font-semibold text-ts-ink">Key Concepts</h3>
+                      <h3 className="text-xs font-semibold text-ts-ink">核心概念</h3>
                       {guide.keyConcepts.map((c, idx) => (
                         <div key={idx} className="rounded-xl border border-ts-hairline/65 bg-ts-surface-elevated/35 p-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
@@ -350,7 +350,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
               ) : (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
                   <p className="text-xs leading-relaxed text-ts-muted">
-                    Generate a 5-section structured reading guide with page-grounded findings and key concepts.
+                    生成结构化精读报告
                   </p>
                   <button
                     type="button"
@@ -359,7 +359,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                     className="liquid-btn-primary mt-4 inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
                   >
                     {isGeneratingGuide ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} aria-hidden="true" />}
-                    <span>{isGeneratingGuide ? 'Generating Guide…' : 'Generate AI Guide'}</span>
+                    <span>{isGeneratingGuide ? '生成中…' : '生成 AI 精读'}</span>
                   </button>
                 </div>
               )
@@ -370,9 +370,9 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                 {chatMessages.length === 0 && (
                   <div className="space-y-2">
                     <div className="rounded-2xl border border-ts-hairline/75 bg-ts-surface-elevated/45 p-3.5">
-                      <p className="text-xs font-semibold text-ts-ink">Ask anything about this paper</p>
+                      <p className="text-xs font-semibold text-ts-ink">向 AI 提问</p>
                       <p className="mt-1 text-[11px] leading-relaxed text-ts-muted">
-                        Answers are grounded in extracted pages and include clickable page references.
+                        基于全文作答，点击页码可跳转
                       </p>
                     </div>
                     <div className="space-y-1.5">
@@ -419,7 +419,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                 {isChatPending && (
                   <div className="inline-flex items-center gap-2 px-2 text-xs text-ts-muted">
                     <Loader2 size={13} className="animate-spin text-[var(--ts-accent)]" />
-                    <span>Thinking…</span>
+                    <span>思考中…</span>
                   </div>
                 )}
               </div>
@@ -429,21 +429,21 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
               <div className="flex flex-col gap-3">
                 <div className="rounded-2xl border border-ts-hairline/75 bg-ts-surface-elevated/40 p-3">
                   <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-ts-muted">
-                    <span>Source Text</span>
+                    <span>原文</span>
                     {translateSource && (
                       <button
                         type="button"
                         onClick={onClearTranslate}
                         className="hover:text-ts-ink"
                       >
-                        Clear
+                        清空
                       </button>
                     )}
                   </div>
                   <textarea
                     rows={5}
-                    aria-label="Source text to translate"
-                    placeholder="Select text in the PDF or paste a paragraph here…"
+                    aria-label="待翻译原文"
+                    placeholder="在 PDF 中划词或粘贴段落…"
                     value={translateSource}
                     onChange={(e) => onTranslateSourceChange(e.target.value)}
                     className="w-full resize-y bg-transparent text-xs leading-relaxed text-ts-ink placeholder:text-ts-muted focus:outline-none"
@@ -455,7 +455,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                       onClick={() => onTranslateSourceChange(stitchSelectedText(translateSource))}
                       className="text-[11px] font-medium text-[var(--ts-accent)] hover:underline disabled:opacity-40"
                     >
-                      Stitch line breaks
+                      合并断行
                     </button>
                     <button
                       type="button"
@@ -464,14 +464,14 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                       className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold disabled:opacity-60"
                     >
                       {isTranslatingText ? <Loader2 size={12} className="animate-spin" /> : <Languages size={12} aria-hidden="true" />}
-                      <span>Translate</span>
+                      <span>翻译</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="rounded-2xl border border-ts-hairline/75 bg-ts-surface-elevated/40 p-3">
                   <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-ts-muted">
-                    <span>Translation</span>
+                    <span>译文</span>
                     {translateResult && (
                       <button
                         type="button"
@@ -487,18 +487,18 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                         className="inline-flex items-center gap-1 hover:text-ts-ink"
                       >
                         {copiedTranslate ? <Check size={12} className="text-[var(--ts-accent-2)]" /> : <Copy size={12} />}
-                        <span>{copiedTranslate ? 'Copied' : 'Copy'}</span>
+                        <span>{copiedTranslate ? '已复制' : '复制'}</span>
                       </button>
                     )}
                   </div>
                   <p className="min-h-24 whitespace-pre-wrap text-xs leading-relaxed text-ts-ink">
-                    {translateResult || (isTranslatingText ? 'Translating…' : 'Translation output will appear here.')}
+                    {translateResult || (isTranslatingText ? '翻译中…' : '译文将显示在这里')}
                   </p>
                 </div>
 
                 <div className="flex flex-col gap-2 rounded-2xl border border-ts-hairline/65 bg-ts-surface-elevated/25 p-3 text-xs text-ts-body">
                   <label className="flex cursor-pointer items-center justify-between gap-2">
-                    <span>Auto-translate on selection</span>
+                    <span>自动划词翻译</span>
                     <input
                       type="checkbox"
                       checked={autoTranslateOnSelect}
@@ -507,7 +507,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                     />
                   </label>
                   <label className="flex cursor-pointer items-center justify-between gap-2">
-                    <span>Paragraph stitching (join PDF wraps)</span>
+                    <span>自动合并 PDF 断行</span>
                     <input
                       type="checkbox"
                       checked={paragraphStitching}
@@ -537,13 +537,13 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                       onClick={() => setColorFilter('all')}
                       className={`liquid-pill rounded-full px-2.5 py-0.5 text-[11px] ${colorFilter === 'all' ? 'liquid-pill-active text-ts-ink' : 'text-ts-muted'}`}
                     >
-                      All ({annotations.length})
+                      全部 ({annotations.length})
                     </button>
                     {(['cobalt', 'emerald', 'amber', 'rose'] as const).map((color) => (
                       <button
                         key={color}
                         type="button"
-                        aria-label={`Filter ${color} annotations`}
+                        aria-label={`筛选 ${color} 标注`}
                         onClick={() => setColorFilter(color)}
                         className={`grid size-6 place-items-center rounded-full ${colorFilter === color ? 'ring-2 ring-[var(--ts-accent)]' : ''}`}
                       >
@@ -559,14 +559,14 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                       className="liquid-pill inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] text-ts-ink"
                     >
                       <Download size={11} aria-hidden="true" />
-                      <span>Export .md</span>
+                      <span>导出 .md</span>
                     </button>
                   )}
                 </div>
 
                 {filteredAnnotations.length === 0 ? (
                   <p className="py-10 text-center text-xs text-ts-muted">
-                    Highlight or annotate text in the PDF to collect quotes and notes here.
+                    在 PDF 中选中文本即可高亮或添加笔记
                   </p>
                 ) : (
                   filteredAnnotations.map((ann) => (
@@ -578,11 +578,11 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                           className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium text-[var(--ts-accent)] hover:underline"
                         >
                           <span className="size-2 rounded-full" style={{ backgroundColor: COLOR_DOT[ann.color] }} />
-                          <span>Page {ann.page} · {ann.type}</span>
+                          <span>第 {ann.page} 页 · {ann.type === 'highlight' ? '高亮' : ann.type === 'underline' ? '下划线' : '笔记'}</span>
                         </button>
                         <button
                           type="button"
-                          aria-label="Delete annotation"
+                          aria-label="删除标注"
                           onClick={() => onDeleteAnnotation(ann.id)}
                           className="text-ts-muted hover:text-rose-500"
                         >
@@ -594,8 +594,8 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                       </p>
                       <textarea
                         rows={2}
-                        aria-label={`Note for page ${ann.page}`}
-                        placeholder="Add your note…"
+                        aria-label={`第 ${ann.page} 页笔记`}
+                        placeholder="添加笔记…"
                         value={draftNotes[ann.id] ?? ann.note}
                         onChange={(e) => scheduleNoteSave(ann.id, e.target.value)}
                         className="mt-2 w-full resize-y rounded-xl border border-ts-hairline/60 bg-ts-surface-elevated/50 p-2 text-xs text-ts-ink placeholder:text-ts-muted focus:border-[var(--ts-accent)] focus:outline-none"
@@ -612,8 +612,8 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
             <form onSubmit={handleChatSubmit} className="border-t border-ts-hairline/70 p-3">
               {attachedSelection && (
                 <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--ts-accent)]/35 bg-[var(--ts-accent)]/10 px-2.5 py-1.5 text-[11px] text-ts-ink">
-                  <span className="truncate">Context: “{attachedSelection}”</span>
-                  <button type="button" onClick={onClearAttachedSelection} aria-label="Clear attached excerpt">
+                  <span className="truncate">引用：“{attachedSelection}”</span>
+                  <button type="button" onClick={onClearAttachedSelection} aria-label="清除引用">
                     <X size={12} />
                   </button>
                 </div>
@@ -621,8 +621,8 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
               <div className="liquid-input flex items-center gap-1.5 rounded-2xl py-1 pl-3 pr-1">
                 <input
                   type="text"
-                  aria-label="Ask AI about this paper"
-                  placeholder="Ask about this paper…"
+                  aria-label="向 AI 提问"
+                  placeholder="输入关于本文的问题…"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
                   disabled={isChatPending}
@@ -631,7 +631,7 @@ export const RightAssistantPanel: React.FC<RightAssistantPanelProps> = ({
                 <button
                   type="submit"
                   disabled={!chatInput.trim() || isChatPending || isScannedPdf}
-                  aria-label="Send question"
+                  aria-label="发送"
                   className="liquid-btn-primary grid size-8 shrink-0 place-items-center rounded-xl disabled:opacity-50"
                 >
                   <SendHorizontal size={14} />

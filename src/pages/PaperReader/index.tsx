@@ -1415,7 +1415,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     const userMsg = {
       id: `msg-${crypto.randomUUID()}`,
       role: 'user' as const,
-      content: `Explain this passage from page ${page}:`,
+      content: `请解释第 ${page} 页的这段内容：`,
       quote: text,
       createdAt: new Date().toISOString(),
     };
@@ -2101,7 +2101,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       <div className="flex flex-1 items-center justify-center p-12">
         <div role="status" className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm text-ts-body">
           <Loader2 aria-hidden="true" size={16} className="animate-spin text-[var(--ts-accent)]" />
-          <span>Loading library…</span>
+          <span>加载文献库…</span>
         </div>
       </div>
     );
@@ -2185,7 +2185,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                 !rightPanelOpen ? 'liquid-pill-active text-ts-ink' : 'text-ts-muted'
               }`}
             >
-              Reader
+              阅读
             </button>
             {(['ai', 'translate', 'mindmap', 'notes'] as const).map((tab) => (
               <button
@@ -2199,7 +2199,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   rightPanelOpen && rightPanelTab === tab ? 'liquid-pill-active text-ts-ink' : 'text-ts-muted'
                 }`}
               >
-                {tab === 'ai' ? 'AI' : tab === 'translate' ? 'Trans' : tab === 'mindmap' ? 'Map' : 'Notes'}
+                {tab === 'ai' ? '问答' : tab === 'translate' ? '翻译' : tab === 'mindmap' ? '导图' : '笔记'}
               </button>
             ))}
           </div>
@@ -2478,7 +2478,7 @@ export const PaperReader: React.FC = () => {
       <div className="flex flex-1 items-center justify-center p-12">
         <div role="status" className="liquid-glass-thin inline-flex items-center gap-2 rounded-full px-4 py-2 text-sm text-ts-body">
           <Loader2 aria-hidden="true" size={17} className="animate-spin text-ts-primary-ink" />
-          Checking access…
+          验证中…
         </div>
       </div>
     );
@@ -2488,16 +2488,16 @@ export const PaperReader: React.FC = () => {
     return (
       <div className="flex flex-1 items-center justify-center p-6">
         <div role="alert" className="liquid-card w-full max-w-md rounded-3xl p-6 text-center">
-          <h1 className="font-editorial text-xl font-medium text-ts-ink">Connection error</h1>
+          <h1 className="font-editorial text-xl font-medium text-ts-ink">连接失败</h1>
           <p className="mt-2 text-sm text-ts-muted">
-            {authErrorMessage || 'Could not verify Paper Reader access right now. Check your network connection and retry.'}
+            {authErrorMessage || '暂时无法验证访问权限，请检查网络后重试。'}
           </p>
           <button
             type="button"
             onClick={() => void verifyAuth()}
             className="liquid-btn-primary mt-5 inline-flex min-h-10 items-center justify-center rounded-full px-5 text-sm font-semibold"
           >
-            Retry
+            重试
           </button>
         </div>
       </div>

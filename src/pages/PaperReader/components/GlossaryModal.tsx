@@ -177,17 +177,17 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
           <div>
             <h2 id="glossary-modal-title" className="inline-flex items-center gap-2 font-editorial text-xl font-medium text-ts-ink">
               <BookMarked size={18} className="text-[var(--ts-accent)]" aria-hidden="true" />
-              <span>Domain Terminology Glossary</span>
+              <span>专业术语表</span>
             </h2>
             <p className="mt-1 text-xs text-ts-muted">
-              Domain: <span className="font-medium text-ts-ink">{current.domain}</span> · Injected into every translation batch for paper-wide consistency.
+              领域：<span className="font-medium text-ts-ink">{current.domain}</span>
             </p>
           </div>
           <button
             ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            aria-label="Close terminology glossary"
+            aria-label="关闭术语表"
             className="liquid-pill grid size-9 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
           >
             <X size={16} />
@@ -198,7 +198,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
         <form onSubmit={handleAddTerm} className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-12">
           <input
             type="text"
-            placeholder="English term"
+            placeholder="英文术语"
             value={newEn}
             onChange={(e) => setNewEn(e.target.value)}
             className="liquid-input h-9 rounded-full px-3 text-xs text-ts-ink placeholder:text-ts-muted sm:col-span-5"
@@ -212,7 +212,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
           />
           <input
             type="text"
-            placeholder="Abbr."
+            placeholder="缩写"
             value={newAcronym}
             onChange={(e) => setNewAcronym(e.target.value)}
             className="liquid-input h-9 rounded-full px-3 font-mono text-xs text-ts-ink placeholder:text-ts-muted sm:col-span-2"
@@ -231,7 +231,7 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
         <div className="mt-4 min-h-0 flex-1 overflow-y-auto rounded-2xl border border-ts-hairline/70">
           {current.terms.length === 0 ? (
             <div className="py-10 text-center text-xs text-ts-muted">
-              {isGenerating ? 'Extracting domain terminology…' : 'No terminology extracted yet. Click Extract Terms or Translate a page.'}
+              {isGenerating ? '正在提取术语…' : '暂无术语'}
             </div>
           ) : (
             <div className="divide-y divide-ts-hairline/55">
@@ -281,14 +281,14 @@ export const GlossaryModal: React.FC<GlossaryModalProps> = ({
             className="liquid-btn inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-xs font-medium text-ts-ink disabled:opacity-60"
           >
             {isGenerating ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} aria-hidden="true" />}
-            <span>{current.terms.length ? 'Re-extract Terms' : 'Extract Terms'}</span>
+            <span>{current.terms.length ? '重新提取' : '提取术语'}</span>
           </button>
           <button
             type="button"
             onClick={onClose}
             className="liquid-btn-primary inline-flex min-h-9 items-center rounded-full px-5 text-xs font-semibold"
           >
-            Done
+            完成
           </button>
         </div>
       </div>

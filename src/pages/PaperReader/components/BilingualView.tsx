@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   BookMarked,
   Check,
+  ChevronsUpDown,
   Copy,
   Download,
   Languages,
@@ -248,34 +249,40 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
       {/* Top sticky control bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ts-hairline/70 bg-ts-surface/75 px-3 py-2 backdrop-blur-md">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <select
-            aria-label="Jump to page"
-            value={currentPage}
-            onChange={(e) => {
-              const targetPage = Number(e.target.value);
-              onVisiblePageChange(targetPage);
-              scrollToMirrorPage(targetPage);
-            }}
-            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
-          >
-            {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map((num) => (
-              <option key={num} value={num}>
-                p.{num} / {pdfDoc.numPages} {translatedPageNumbers.has(num) ? '· ✓' : ''}
-              </option>
-            ))}
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="跳转页码"
+              value={currentPage}
+              onChange={(e) => {
+                const targetPage = Number(e.target.value);
+                onVisiblePageChange(targetPage);
+                scrollToMirrorPage(targetPage);
+              }}
+              className="h-8 cursor-pointer appearance-none rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 pl-3 pr-7 font-mono text-xs text-ts-ink"
+            >
+              {Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1).map((num) => (
+                <option key={num} value={num}>
+                  p.{num} / {pdfDoc.numPages} {translatedPageNumbers.has(num) ? '· ✓' : ''}
+                </option>
+              ))}
+            </select>
+            <ChevronsUpDown size={11} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+          </div>
 
-          <select
-            aria-label="Mirror zoom"
-            value={mirrorZoom}
-            onChange={(e) => setMirrorZoom(e.target.value as MirrorZoom)}
-            className="h-8 rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 px-2.5 font-mono text-xs text-ts-ink"
-          >
-            <option value="fit">Fit Width</option>
-            <option value="100">100%</option>
-            <option value="125">125%</option>
-            <option value="150">150%</option>
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="缩放比例"
+              value={mirrorZoom}
+              onChange={(e) => setMirrorZoom(e.target.value as MirrorZoom)}
+              className="h-8 cursor-pointer appearance-none rounded-full border border-ts-hairline/75 bg-ts-surface-elevated/70 pl-3 pr-7 text-xs text-ts-ink"
+            >
+              <option value="fit">适应宽度</option>
+              <option value="100">100%</option>
+              <option value="125">125%</option>
+              <option value="150">150%</option>
+            </select>
+            <ChevronsUpDown size={11} aria-hidden="true" className="pointer-events-none absolute right-2 text-ts-muted" />
+          </div>
 
           <button
             type="button"
@@ -306,7 +313,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             className="liquid-pill inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-ts-ink whitespace-nowrap"
           >
             <BookMarked size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-            <span>Terms ({termCount})</span>
+            <span>术语表 ({termCount})</span>
           </button>
 
           <button
@@ -314,12 +321,12 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             onClick={() => onJumpToPdfPage(currentPage)}
             className="liquid-pill hidden h-8 items-center gap-1 rounded-full px-2.5 text-xs text-ts-muted hover:text-ts-ink whitespace-nowrap md:inline-flex"
           >
-            <span>Single PDF</span>
+            <span>查看原文</span>
             <ArrowUpRight size={12} />
           </button>
 
           <span className="hidden font-mono text-[11px] text-ts-muted whitespace-nowrap xl:inline">
-            {translatedCount}/{targetTotal} pages translated
+            已译 {translatedCount}/{targetTotal} 页
           </span>
         </div>
 
@@ -355,7 +362,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold whitespace-nowrap"
             >
               <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-              <span>Stop p.{isTranslatingPage}</span>
+              <span>停止第 {isTranslatingPage} 页</span>
               <Square size={10} className="fill-current" aria-hidden="true" />
             </button>
           ) : (
@@ -366,7 +373,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               className="liquid-pill inline-flex min-h-8 items-center gap-1.5 rounded-full border border-ts-hairline/75 px-3 text-xs font-medium text-ts-ink whitespace-nowrap disabled:opacity-60"
             >
               <Languages size={12} className="text-[var(--ts-accent)]" aria-hidden="true" />
-              <span>{translatedPageNumbers.has(currentPage) ? `Re-translate p.${currentPage}` : `Translate p.${currentPage}`}</span>
+              <span>{translatedPageNumbers.has(currentPage) ? `重译第 ${currentPage} 页` : `翻译第 ${currentPage} 页`}</span>
             </button>
           )}
 
@@ -388,7 +395,7 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
               className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold whitespace-nowrap disabled:opacity-60"
             >
               <Languages size={13} aria-hidden="true" />
-              <span>{translatedCount >= targetTotal ? 'All Translated' : 'Translate All'}</span>
+              <span>{translatedCount >= targetTotal ? '已全译' : '翻译全文'}</span>
             </button>
           )}
         </div>

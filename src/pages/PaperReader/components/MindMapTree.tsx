@@ -47,7 +47,7 @@ const MindMapBranch: React.FC<{
             <button
               type="button"
               onClick={() => setOpen((v) => !v)}
-              aria-label={open ? 'Collapse branch' : 'Expand branch'}
+              aria-label={open ? '收起分支' : '展开分支'}
               className="mt-0.5 grid size-4 shrink-0 place-items-center text-ts-muted hover:text-ts-ink"
             >
               {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -117,7 +117,7 @@ export const MindMapTree: React.FC<MindMapTreeProps> = ({
     return (
       <div className="flex flex-col items-center justify-center py-12 text-center">
         <p className="text-xs leading-relaxed text-ts-muted">
-          Generate a hierarchical logic tree of this paper&apos;s motivation, methods, experiments, and findings with clickable page jumps.
+          生成论文逻辑思维导图
         </p>
         <button
           type="button"
@@ -126,7 +126,7 @@ export const MindMapTree: React.FC<MindMapTreeProps> = ({
           className="liquid-btn-primary mt-4 inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
         >
           <RefreshCw size={13} className={isLoading ? 'animate-spin' : ''} aria-hidden="true" />
-          <span>{isLoading ? 'Generating Mind Map…' : 'Generate Mind Map'}</span>
+          <span>{isLoading ? '生成中…' : '生成思维导图'}</span>
         </button>
       </div>
     );
@@ -141,14 +141,14 @@ export const MindMapTree: React.FC<MindMapTreeProps> = ({
             onClick={() => setExpandSignal((s) => (s > 0 ? s + 1 : 1))}
             className="liquid-pill rounded-full px-2.5 py-1 text-[11px] text-ts-muted hover:text-ts-ink"
           >
-            Expand
+            展开
           </button>
           <button
             type="button"
             onClick={() => setExpandSignal((s) => (s < 0 ? s - 1 : -1))}
             className="liquid-pill rounded-full px-2.5 py-1 text-[11px] text-ts-muted hover:text-ts-ink"
           >
-            Collapse
+            收起
           </button>
         </div>
         <div className="flex items-center gap-1">
