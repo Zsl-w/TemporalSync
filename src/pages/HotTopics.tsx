@@ -87,6 +87,7 @@ export const HotTopics = () => {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>("all");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [toggledGroups, setToggledGroups] = useState<Record<string, boolean>>({});
   const [visibleTimelineCount, setVisibleTimelineCount] = useState(TIMELINE_PAGE_SIZE);
   const t = feedCopy;
 
@@ -230,7 +231,10 @@ export const HotTopics = () => {
   };
 
   const activeResultCount = view === "timeline" ? filteredNews.length : filteredHotTopics.length;
-  const toggleGroup = (dateLabel: string) => setCollapsedGroups((current) => ({ ...current, [dateLabel]: !current[dateLabel] }));
+  const toggleGroup = (dateLabel: string) => {
+    setToggledGroups((current) => (current[dateLabel] ? current : { ...current, [dateLabel]: true }));
+    setCollapsedGroups((current) => ({ ...current, [dateLabel]: !current[dateLabel] }));
+  };
   const formatTime = (time: string) => {
     const date = new Date(time);
     return Number.isNaN(date.getTime()) ? "--:--" : timeFormatter.format(date);
@@ -240,7 +244,10 @@ export const HotTopics = () => {
   return (
     <div className="flex min-h-screen w-full flex-col bg-transparent pb-12">
       <div className="immersive-section text-left">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3">
+        <m.header
+          {...cardRiseProps(reduceMotion, 0, { distance: 14, duration: 0.38 })}
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3"
+        >
           <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
             <Radio size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
             <span>{t.title}</span>
@@ -274,9 +281,13 @@ export const HotTopics = () => {
               );
             })}
           </div>
-        </header>
+        </m.header>
         <div className="mt-5 space-y-5 sm:mt-6">
-        {view !== "neuro" && <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+        {view !== "neuro" && (
+          <m.div
+            {...cardRiseProps(reduceMotion, 1, { distance: 14, duration: 0.38 })}
+            className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between"
+          >
           {view === "timeline" ? (
             <div role="group" aria-label="News categories" className="liquid-segment inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-2xl p-1 sm:rounded-full">
               {(["all", ...categoryKeys] as CategoryFilter[]).map((category) => {
@@ -332,7 +343,8 @@ export const HotTopics = () => {
               <RefreshCw size={17} className={loading || isRevalidating ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />
             </button>
           </div>
-        </div>}
+          </m.div>
+        )}
 
         {view === "neuro" ? <NeuroFeed /> : <>
         {!loading && !loadError && <p className="text-xs text-ts-muted" aria-live="polite">{activeResultCount} {t.results}</p>}
@@ -368,22 +380,24 @@ export const HotTopics = () => {
           ) : view === "timeline" ? (
             groupedNews.length > 0 ? (
               <div className="space-y-10">
-                {groupedNews.map((group) => (
+                {groupedNews.map((group, groupIndex) => (
                   <div key={group.dateLabel}>
-                    <button
-                      type="button"
-                      onClick={() => toggleGroup(group.dateLabel)}
-                      className="liquid-glass-thin liquid-pill mb-4 inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-                      aria-expanded={!collapsedGroups[group.dateLabel]}
-                    >
-                      <Clock size={13} />
-                      {group.dateLabel}
-                    </button>
+                    <m.div {...cardRiseProps(reduceMotion, groupIndex, { inView: groupIndex > 0, distance: 14, duration: 0.36 })}>
+                      <button
+                        type="button"
+                        onClick={() => toggleGroup(group.dateLabel)}
+                        className="liquid-glass-thin liquid-pill mb-4 inline-flex min-h-11 items-center gap-2 rounded-full px-4 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                        aria-expanded={!collapsedGroups[group.dateLabel]}
+                      >
+                        <Clock size={13} />
+                        {group.dateLabel}
+                      </button>
+                    </m.div>
 
-                    <AnimatePresence initial={false}>
+                    <AnimatePresence>
                       {!collapsedGroups[group.dateLabel] && (
                         <m.div
-                          initial={reduceMotion ? false : { height: 0, opacity: 0, overflow: "hidden" }}
+                          initial={reduceMotion || !toggledGroups[group.dateLabel] ? false : { height: 0, opacity: 0, overflow: "hidden" }}
                           animate={{ height: "auto", opacity: 1, transitionEnd: { overflow: "visible" } }}
                           exit={reduceMotion ? undefined : { height: 0, opacity: 0, overflow: "hidden" }}
                           transition={reduceMotion ? { duration: 0 } : { height: { duration: 0.25 }, opacity: { duration: 0.2 } }}

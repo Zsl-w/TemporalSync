@@ -17,6 +17,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { m, useReducedMotion } from 'motion/react';
+import { cardRiseProps } from '../../../lib/motion';
 import type { PaperBadgeSummary } from '../../../lib/readerDb';
 import {
   COLLECTION_COLOR_HEX,
@@ -96,6 +98,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
   onDeleteCollection,
   onLock,
 }) => {
+  const reduceMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
@@ -353,7 +356,10 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
       )}
 
       {/* Compact single-row header — NO subtitle */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3">
+      <m.header
+        {...cardRiseProps(reduceMotion, 0, { distance: 14, duration: 0.38 })}
+        className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3"
+      >
         <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="inline-flex items-center gap-2.5 font-editorial text-2xl font-medium tracking-[-0.02em] text-ts-ink sm:text-[1.85rem]">
             <BookOpen size={22} aria-hidden="true" className="text-[var(--ts-accent)]" />
@@ -425,7 +431,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
             </button>
           )}
         </div>
-      </header>
+      </m.header>
 
       {importError && (
         <div role="alert" className="liquid-popover mt-3 rounded-2xl border border-rose-500/35 px-4 py-2.5 text-xs font-medium text-ts-ink">
@@ -470,7 +476,10 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
 
       {/* Two-column workspace */}
       <div className="mt-4 flex items-start gap-4">
-        <aside className="liquid-card hidden w-[232px] shrink-0 rounded-2xl p-3.5 lg:block">
+        <m.aside
+          {...cardRiseProps(reduceMotion, 1, { distance: 16, duration: 0.42 })}
+          className="liquid-card hidden w-[232px] shrink-0 rounded-2xl p-3.5 lg:block"
+        >
           <LibrarySidebar
             collections={collections}
             counts={counts}
@@ -482,11 +491,14 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
             onRenameCollection={onRenameCollection}
             onDeleteCollection={onDeleteCollection}
           />
-        </aside>
+        </m.aside>
 
         <main className="min-w-0 flex-1 space-y-3">
           {/* Search + sort bar */}
-          <div className="liquid-card flex flex-wrap items-center gap-2.5 rounded-2xl p-2.5 sm:p-3">
+          <m.div
+            {...cardRiseProps(reduceMotion, 1, { distance: 16, duration: 0.42 })}
+            className="liquid-card flex flex-wrap items-center gap-2.5 rounded-2xl p-2.5 sm:p-3"
+          >
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
@@ -533,7 +545,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                 {visiblePapers.length} 篇
               </span>
             </div>
-          </div>
+          </m.div>
 
           {/* Active filter chips */}
           {(activeFilterLabel || tag || search.trim()) && (
@@ -668,7 +680,10 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
           )}
 
           {visiblePapers.length === 0 ? (
-            <div className="liquid-card rounded-2xl p-10 text-center">
+            <m.div
+              {...cardRiseProps(reduceMotion, 2, { distance: 18, duration: 0.46 })}
+              className="liquid-card rounded-2xl p-10 text-center"
+            >
               <p className="text-sm font-medium text-ts-ink">
                 {papers.length === 0 ? '暂无文献' : '无匹配文献'}
               </p>
@@ -700,11 +715,14 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                   </button>
                 )}
               </div>
-            </div>
+            </m.div>
           ) : (
             <>
               {/* Desktop / Tablet Semantic Sortable Table */}
-              <div className="liquid-card hidden overflow-hidden rounded-2xl sm:block">
+              <m.div
+                {...cardRiseProps(reduceMotion, 2, { distance: 18, duration: 0.46 })}
+                className="liquid-card hidden overflow-hidden rounded-2xl sm:block"
+              >
                 <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="文献列表">
                   <table className="w-full table-fixed border-collapse text-left text-xs">
                     <caption className="sr-only">文献列表</caption>
@@ -899,19 +917,20 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                     </tbody>
                   </table>
                 </div>
-              </div>
+              </m.div>
 
               {/* Mobile compact cards */}
               <div className="space-y-2.5 sm:hidden">
-                {visiblePapers.map((paper) => {
+                {visiblePapers.map((paper, index) => {
                   const checked = selectedIds.has(paper.id);
                   const status = getEffectiveStatus(paper);
                   const pageLabel = status === 'reading'
                     ? `${paper.lastPage}/${paper.pageCount}`
                     : `${paper.pageCount} 页`;
                   return (
-                    <article
+                    <m.article
                       key={paper.id}
+                      {...cardRiseProps(reduceMotion, index + 1, { inView: index >= 4, distance: 16, step: 0.04, maxDelay: 0.2 })}
                       className={`liquid-card space-y-2 rounded-2xl p-3.5 ${checked ? 'ring-1 ring-[var(--ts-accent)]' : ''}`}
                     >
                       <div className="flex items-start gap-2.5">
@@ -980,7 +999,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
                           </button>
                         </div>
                       </div>
-                    </article>
+                    </m.article>
                   );
                 })}
               </div>
