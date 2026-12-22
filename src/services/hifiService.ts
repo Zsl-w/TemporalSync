@@ -241,7 +241,7 @@ export async function getHiFiTicket(
   }
 }
 
-async function workerFetch(
+export async function workerFetch(
   path: string,
   init: RequestInit,
   signal?: AbortSignal,
@@ -275,6 +275,23 @@ async function workerFetch(
   if (first.status !== 401) return first;
   cachedTicket = null;
   return attempt(true);
+}
+
+export async function downloadHiFiJobPdf(jobId: string, signal?: AbortSignal): Promise<Blob> {
+  const pdfRes = await workerFetch(
+    `/v1/jobs/${encodeURIComponent(jobId)}/pdf`,
+    { method: 'GET' },
+    signal,
+    120_000,
+  );
+  if (!pdfRes.ok) {
+    throw new Error(await readErrorDetail(pdfRes, `下载译文 PDF 失败（HTTP ${pdfRes.status}）。`));
+  }
+  const pdfBlob = await pdfRes.blob();
+  if (!(await hasPdfMagic(pdfBlob))) {
+    throw new Error('译文文件不是有效的 PDF。');
+  }
+  return pdfBlob;
 }
 
 export async function translatePdfHiFi(params: {

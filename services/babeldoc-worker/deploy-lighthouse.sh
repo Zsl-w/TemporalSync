@@ -18,8 +18,8 @@ ENV_FILE="/etc/babeldoc-worker.env"
 SERVICE_FILE="/etc/systemd/system/babeldoc-worker.service"
 SERVICE_USER="babeldoc"
 REPO_URL="${REPO_URL:-https://github.com/Zsl-w/TemporalSync.git}"
-BRANCH="${BRANCH:-feat/reader-hifi-babeldoc}"
-WORKER_FILES=(app.py run_job.py selective_filter.py status.py ticket.py title_align.py requirements.txt)
+BRANCH="${BRANCH:-main}"
+WORKER_FILES=(app.py library_store.py run_job.py selective_filter.py status.py ticket.py title_align.py requirements.txt)
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "请用 root 运行：sudo bash $0" >&2

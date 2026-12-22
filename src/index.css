@@ -827,3 +827,22 @@
 .ts-pdf-text-layer br::selection {
   background: transparent;
 }
+
+/* Native modal dialog scroll containment & backdrop (Modern Web Guidance) */
+dialog.ts-native-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+}
+
+dialog.ts-native-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(8, 12, 20, 0.45);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}

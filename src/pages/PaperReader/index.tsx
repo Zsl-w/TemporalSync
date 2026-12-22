@@ -18,19 +18,29 @@ import {
   recomputeContinuationLinks,
 } from '../../lib/pdfLayout';
 import {
+  batchDeletePapers,
+  batchUpdatePapers,
   deleteAnnotation,
-  deletePaper,
   getAiArtifacts,
   getHiFiPdfRecord,
+  getPaperBadgesMap,
   getPaperPdfBlob,
   listAnnotations,
+  listCollections,
   listPapers,
+  replaceAnnotationsForPaper,
   saveAiArtifacts,
   saveAnnotation,
+  saveCollection,
   saveHiFiPdfRecord,
   savePaper,
+  savePaperPdfBlob,
+  softDeleteCollection,
+  updatePaperMeta,
   updatePaperProgress,
+  type PaperBadgeSummary,
 } from '../../lib/readerDb';
+import { extractLocalPdfHints, mergeResolvedMetadata } from '../../lib/pdfMetadata';
 import {
   buildBlockBatches,
   runResilientTranslationQueue,
@@ -55,10 +65,22 @@ import {
 import {
   clearCachedHiFiTicket,
   computeGlossaryFingerprint,
+  downloadHiFiJobPdf,
   translatePdfHiFi,
   type HiFiJobStatus,
   type HiFiTranslateScope,
 } from '../../services/hifiService';
+import {
+  downloadPaperPdf,
+  pullPaperAnnotations,
+  pushCollection,
+  pushCollectionDelete,
+  pushPaperAnnotations,
+  pushPaperDelete,
+  pushPaperMeta,
+  syncLibraryWithServer,
+  uploadPaperPdf,
+} from '../../services/librarySyncService';
 import {
   ReaderUnauthorizedError,
   fetchReaderAuthStatus,
@@ -69,8 +91,11 @@ import { BilingualView } from './components/BilingualView';
 import { CitationModal } from './components/CitationModal';
 import { GlossaryModal } from './components/GlossaryModal';
 import { HiFiBilingualView } from './components/HiFiBilingualView';
+import { ConfirmDeleteDialog } from './components/ConfirmDeleteDialog';
+import { ImportPaperDialog, type ImportPresetOptions } from './components/ImportPaperDialog';
 import { LeftDrawer } from './components/LeftDrawer';
-import { PaperLibrary } from './components/PaperLibrary';
+import { PaperLibrary, type SyncStatusMode } from './components/PaperLibrary';
+import { PaperMetadataModal, type PaperMetadataPatch } from './components/PaperMetadataModal';
 import { PdfViewport } from './components/PdfViewport';
 import { ReaderLockScreen } from './components/ReaderLockScreen';
 import { ReaderToolbar } from './components/ReaderToolbar';
@@ -80,6 +105,7 @@ import type {
   AnnotationType,
   BilingualParagraph,
   BlockTranslationEntry,
+  CollectionColor,
   LeftDrawerTab,
   NormalizedRect,
   OutlineNode,
@@ -87,8 +113,10 @@ import type {
   PageTextData,
   PaperAiArtifacts,
   PaperAnnotation,
+  PaperCollection,
   PaperGlossary,
   ReaderViewMode,
+  ReadingStatus,
   RightPanelTab,
   StoredPaper,
 } from './types';
@@ -325,10 +353,17 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   // Library state
   const [papers, setPapers] = useState<StoredPaper[]>([]);
+  const [collections, setCollections] = useState<PaperCollection[]>([]);
+  const [badgesMap, setBadgesMap] = useState<Record<string, PaperBadgeSummary>>({});
+  const [syncStatus, setSyncStatus] = useState<SyncStatusMode>('idle');
   const [isLoadingLibrary, setIsLoadingLibrary] = useState(true);
   const [isImporting, setIsImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [isImportOpen, setIsImportOpen] = useState(false);
   const [citationTarget, setCitationTarget] = useState<StoredPaper | null>(null);
+  const [editingPaper, setEditingPaper] = useState<StoredPaper | null>(null);
+  const [deletePapersTarget, setDeletePapersTarget] = useState<StoredPaper[] | null>(null);
+  const [deleteCollectionTarget, setDeleteCollectionTarget] = useState<PaperCollection | null>(null);
 
   // Active reading session
   const [activePaper, setActivePaper] = useState<StoredPaper | null>(null);
@@ -474,8 +509,14 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
 
   const refreshLibrary = useCallback(async () => {
     try {
-      const list = await listPapers();
+      const [list, cols, badges] = await Promise.all([
+        listPapers(),
+        listCollections(),
+        getPaperBadgesMap().catch(() => ({} as Record<string, PaperBadgeSummary>)),
+      ]);
       setPapers(list);
+      setCollections(cols);
+      setBadgesMap(badges);
       return list;
     } catch {
       return [];
@@ -483,6 +524,24 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       setIsLoadingLibrary(false);
     }
   }, []);
+
+  const runLibrarySync = useCallback(async () => {
+    setSyncStatus('syncing');
+    const outcome = await syncLibraryWithServer({
+      onPdfsUploaded: () => {
+        void refreshLibrary();
+      },
+    });
+    if (outcome.status === 'unauthorized') {
+      clearCachedHiFiTicket();
+      setSyncStatus('offline');
+      return;
+    }
+    setSyncStatus(outcome.status === 'synced' ? 'synced' : 'offline');
+    if (outcome.status === 'synced') {
+      await refreshLibrary();
+    }
+  }, [refreshLibrary]);
 
   const openStoredPaper = useCallback(async (paper: StoredPaper) => {
     const nextSeq = ++sessionSeqRef.current;
@@ -512,8 +571,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     let openedDoc: PdfDocumentProxy | null = null;
     let openedHiFiDoc: PdfDocumentProxy | null = null;
     try {
-      const pdfBlob = paper.pdfBlob instanceof Blob ? paper.pdfBlob : await getPaperPdfBlob(paper.id);
+      let pdfBlob = paper.pdfBlob instanceof Blob ? paper.pdfBlob : await getPaperPdfBlob(paper.id);
       if (sessionSeqRef.current !== nextSeq) return;
+      if (!pdfBlob && paper.hasCloudPdf) {
+        pdfBlob = await downloadPaperPdf(paper.id);
+        if (sessionSeqRef.current !== nextSeq) return;
+        await savePaperPdfBlob(paper.id, pdfBlob).catch(() => {});
+      }
       if (!pdfBlob) {
         throw new Error('Stored PDF file is missing. Please re-import this paper.');
       }
@@ -584,7 +648,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         scheduleDestroyDoc(prevHiFiDoc);
       }
 
-      // Open cached high-fidelity translated PDF in the background if available.
+      // Open cached high-fidelity translated PDF in the background (or fetch from cloud by hifiJobId).
       if (savedHiFi) {
         void (async () => {
           try {
@@ -612,6 +676,62 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             }
           }
         })();
+      } else if (paper.hifiJobId) {
+        void (async () => {
+          try {
+            const remoteBlob = await downloadHiFiJobPdf(paper.hifiJobId!);
+            if (!isCurrentSession(paper.id, nextSeq)) return;
+            const hDoc = await openPdfFromBuffer(await remoteBlob.arrayBuffer());
+            openedHiFiDoc = hDoc;
+            if (!isCurrentSession(paper.id, nextSeq)) {
+              void hDoc.loadingTask.destroy().catch(() => {});
+              return;
+            }
+            const updatedAt = new Date().toISOString();
+            await saveHiFiPdfRecord({
+              id: paper.id,
+              pdfBlob: remoteBlob,
+              jobId: paper.hifiJobId!,
+              glossaryFingerprint: '',
+              scope: paper.hifiScope ?? 'body',
+              updatedAt,
+            }).catch(() => {});
+            hifiPdfDocRef.current = hDoc;
+            setHifiPdfDoc(hDoc);
+            setHifiPdfBlob(remoteBlob);
+            setHifiMeta({
+              jobId: paper.hifiJobId!,
+              glossaryFingerprint: '',
+              scope: paper.hifiScope ?? 'body',
+              updatedAt,
+            });
+            setHifiScope(paper.hifiScope ?? 'body');
+          } catch {
+            if (openedHiFiDoc && openedHiFiDoc !== hifiPdfDocRef.current) {
+              void openedHiFiDoc.loadingTask.destroy().catch(() => {});
+            }
+          }
+        })();
+      }
+
+      // Pull newer annotations from cloud in background if available.
+      void pullPaperAnnotations(paper.id).then(async (remote) => {
+        if (!remote || !isCurrentSession(paper.id, nextSeq)) return;
+        const localMax = savedAnnotations.reduce((m, a) => Math.max(m, Date.parse(a.updatedAt || '') || 0), 0);
+        const remoteMs = remote.updatedAt ? Date.parse(remote.updatedAt) || 0 : 0;
+        if (remote.annotations.length > 0 && (savedAnnotations.length === 0 || remoteMs > localMax)) {
+          await replaceAnnotationsForPaper(paper.id, remote.annotations);
+          if (isCurrentSession(paper.id, nextSeq)) {
+            setAnnotations(remote.annotations);
+          }
+        }
+      }).catch(() => {});
+
+      // Auto-advance unread -> reading when opened.
+      if ((paper.readingStatus ?? 'unread') === 'unread') {
+        void updatePaperMeta(paper.id, { readingStatus: 'reading' }).then((next) => {
+          if (next) void pushPaperMeta(next);
+        });
       }
 
       // Always clear stale layoutVersion artifacts unconditionally even if blocks are already current.
@@ -656,7 +776,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   }, [cancelActiveTranslation, cancelActiveHiFi, isCurrentSession, scheduleDestroyDoc, setSearchParams]);
 
-  // Initial load + deep link support (?paper= or ?import=)
+  // Initial load + deep link support (?paper=) + background cloud sync
   useEffect(() => {
     let active = true;
     (async () => {
@@ -667,56 +787,128 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         const target = list.find((p) => p.id === paperId);
         if (target) await openStoredPaper(target);
       }
+      if (active) void runLibrarySync();
     })();
     return () => { active = false; };
   }, []); // Run once on mount to hydrate IndexedDB
 
-  const handleUploadFile = async (file: File) => {
-    setImportError(null);
-    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-      setImportError('Please select a valid PDF file.');
-      return;
-    }
-    if (file.size > MAX_LOCAL_PDF_BYTES) {
-      setImportError('Local PDF files must be 50 MB or smaller.');
-      return;
-    }
-    setIsImporting(true);
+  const autoEnrichPaperFromIdentifier = useCallback(async (paper: StoredPaper) => {
+    const query = paper.doi || paper.arxivId;
+    if (!query) return;
     try {
-      const buffer = await file.arrayBuffer();
-      const doc = await openPdfFromBuffer(buffer);
-      const now = new Date().toISOString();
-      const cleanTitle = file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim() || 'Local Paper';
-      const paper: StoredPaper = {
-        id: `local-${crypto.randomUUID()}`,
-        title: cleanTitle,
-        authors: [],
-        source: 'local',
-        pageCount: doc.numPages,
-        lastPage: 1,
-        lastReadAt: now,
-        createdAt: now,
-        bibtex: formatBibTeX({ title: cleanTitle, authors: [] }),
-        pdfBlob: file,
-      };
-      await doc.loadingTask.destroy();
-      await savePaper(paper);
+      const meta = await resolvePaper(query);
+      const merged = mergeResolvedMetadata(paper, meta);
+      const saved = await updatePaperMeta(paper.id, {
+        title: merged.title,
+        authors: merged.authors,
+        year: merged.year,
+        venue: merged.venue,
+        doi: merged.doi,
+        arxivId: merged.arxivId,
+        abstract: merged.abstract,
+        bibtex: merged.bibtex,
+      });
+      if (saved) {
+        await refreshLibrary();
+        if (activePaperIdRef.current === saved.id) {
+          setActivePaper((prev) => (prev && prev.id === saved.id ? { ...prev, ...saved, pdfBlob: undefined } : prev));
+        }
+        void pushPaperMeta(saved);
+      }
+    } catch {
+      // Best-effort enrichment; keep local hints if resolver fails.
+    }
+  }, [refreshLibrary]);
+
+  const handleUploadFiles = async (files: File[], options?: ImportPresetOptions) => {
+    setImportError(null);
+    const validFiles: File[] = [];
+    for (const file of files) {
+      if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+        setImportError('请选择有效的 PDF 文件。');
+        continue;
+      }
+      if (file.size > MAX_LOCAL_PDF_BYTES) {
+        setImportError('单个 PDF 不能超过 50 MB。');
+        continue;
+      }
+      validFiles.push(file);
+    }
+    if (!validFiles.length) return;
+
+    setIsImporting(true);
+    let firstCreated: StoredPaper | null = null;
+    try {
+      for (const file of validFiles) {
+        const buffer = await file.arrayBuffer();
+        const doc = await openPdfFromBuffer(buffer);
+        const hints = await extractLocalPdfHints(doc, file.name);
+        const pageCount = doc.numPages;
+        await doc.loadingTask.destroy();
+
+        const now = new Date().toISOString();
+        const paper: StoredPaper = {
+          id: `local-${crypto.randomUUID()}`,
+          title: hints.title,
+          authors: hints.authors,
+          ...(hints.doi ? { doi: hints.doi } : {}),
+          ...(hints.arxivId ? { arxivId: hints.arxivId } : {}),
+          source: 'local',
+          pageCount,
+          lastPage: 1,
+          lastReadAt: now,
+          createdAt: now,
+          updatedAt: now,
+          readingStatus: 'unread',
+          starred: false,
+          collectionIds: options?.collectionIds ?? [],
+          tags: options?.tags ?? [],
+          hasCloudPdf: false,
+          pdfSizeBytes: file.size,
+          bibtex: formatBibTeX({
+            title: hints.title,
+            authors: hints.authors,
+            ...(hints.doi ? { doi: hints.doi } : {}),
+            ...(hints.arxivId ? { arxivId: hints.arxivId } : {}),
+          }),
+          pdfBlob: file,
+        };
+        await savePaper(paper);
+        if (!firstCreated) firstCreated = paper;
+
+        void pushPaperMeta(paper).then((ok) => {
+          if (ok) void uploadPaperPdf(paper.id, file).then(() => refreshLibrary());
+        });
+        if (hints.doi || hints.arxivId) {
+          void autoEnrichPaperFromIdentifier(paper);
+        }
+      }
       await refreshLibrary();
-      await openStoredPaper(paper);
+      if (validFiles.length === 1 && firstCreated) {
+        await openStoredPaper(firstCreated);
+      }
     } catch (error) {
-      setImportError(error instanceof Error ? error.message : 'Failed to parse local PDF.');
+      setImportError(error instanceof Error ? error.message : 'PDF 解析失败。');
     } finally {
       setIsImporting(false);
     }
   };
 
-  const handleImportIdentifier = async (query: string) => {
+  const handleImportIdentifier = async (query: string, options?: ImportPresetOptions) => {
     setImportError(null);
     setIsImporting(true);
     try {
       const meta = await resolvePaper(query);
       const existing = papers.find((p) => p.id === meta.id);
       if (existing) {
+        if (options?.collectionIds.length || options?.tags.length) {
+          const updated = await updatePaperMeta(existing.id, {
+            collectionIds: Array.from(new Set([...(existing.collectionIds ?? []), ...(options.collectionIds ?? [])])),
+            tags: Array.from(new Set([...(existing.tags ?? []), ...(options.tags ?? [])])),
+          });
+          if (updated) void pushPaperMeta(updated);
+          await refreshLibrary();
+        }
         await openStoredPaper(existing);
         return;
       }
@@ -740,11 +932,21 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         lastPage: 1,
         lastReadAt: now,
         createdAt: now,
+        updatedAt: now,
+        readingStatus: 'unread',
+        starred: false,
+        collectionIds: options?.collectionIds ?? [],
+        tags: options?.tags ?? [],
+        hasCloudPdf: false,
+        pdfSizeBytes: pdfBlob.size,
         bibtex: meta.bibtex,
         pdfBlob,
       };
       await doc.loadingTask.destroy();
       await savePaper(paper);
+      void pushPaperMeta(paper).then((ok) => {
+        if (ok) void uploadPaperPdf(paper.id, pdfBlob).then(() => refreshLibrary());
+      });
       await refreshLibrary();
       await openStoredPaper(paper);
     } catch (error) {
@@ -754,8 +956,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   };
 
-  const handleDeletePaper = async (id: string) => {
-    if (activePaper?.id === id) {
+  const handleConfirmDeletePapers = async (targets: StoredPaper[]) => {
+    const ids = targets.map((p) => p.id);
+    if (!ids.length) return;
+    if (activePaper && ids.includes(activePaper.id)) {
       sessionSeqRef.current += 1;
       cancelActiveTranslation();
       cancelActiveHiFi();
@@ -779,8 +983,95 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       scheduleDestroyDoc(docToClose);
       scheduleDestroyDoc(hifiDocToClose);
     }
-    await deletePaper(id);
+    const tombstones = await batchDeletePapers(ids);
+    for (const tomb of tombstones) {
+      void pushPaperDelete(tomb.id, tomb.deletedAt);
+    }
     await refreshLibrary();
+  };
+
+  const handleToggleStar = async (paper: StoredPaper) => {
+    const updated = await updatePaperMeta(paper.id, { starred: !paper.starred });
+    if (updated) {
+      await refreshLibrary();
+      void pushPaperMeta(updated);
+    }
+  };
+
+  const handleChangeStatus = async (paper: StoredPaper, status: ReadingStatus) => {
+    const updated = await updatePaperMeta(paper.id, { readingStatus: status });
+    if (updated) {
+      await refreshLibrary();
+      void pushPaperMeta(updated);
+    }
+  };
+
+  const handleSaveMetadata = async (id: string, patch: PaperMetadataPatch) => {
+    const updated = await updatePaperMeta(id, patch);
+    if (updated) {
+      if (activePaperIdRef.current === id) {
+        setActivePaper((prev) => (prev && prev.id === id ? { ...prev, ...updated, pdfBlob: undefined } : prev));
+      }
+      await refreshLibrary();
+      void pushPaperMeta(updated);
+    }
+  };
+
+  const handleBatchMoveToCollection = async (ids: string[], collectionId: string) => {
+    const updated = await batchUpdatePapers(ids, (paper) => ({
+      ...paper,
+      collectionIds: Array.from(new Set([...(paper.collectionIds ?? []), collectionId])),
+    }));
+    await refreshLibrary();
+    for (const item of updated) void pushPaperMeta(item);
+  };
+
+  const handleBatchAddTag = async (ids: string[], tag: string) => {
+    const updated = await batchUpdatePapers(ids, (paper) => ({
+      ...paper,
+      tags: Array.from(new Set([...(paper.tags ?? []), tag])),
+    }));
+    await refreshLibrary();
+    for (const item of updated) void pushPaperMeta(item);
+  };
+
+  const handleBatchChangeStatus = async (ids: string[], status: ReadingStatus) => {
+    const updated = await batchUpdatePapers(ids, (paper) => ({
+      ...paper,
+      readingStatus: status,
+    }));
+    await refreshLibrary();
+    for (const item of updated) void pushPaperMeta(item);
+  };
+
+  const handleCreateCollection = async (name: string, color: CollectionColor) => {
+    const now = new Date().toISOString();
+    const col: PaperCollection = {
+      id: `col-${crypto.randomUUID()}`,
+      name,
+      color,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await saveCollection(col);
+    await refreshLibrary();
+    void pushCollection(col);
+  };
+
+  const handleRenameCollection = async (id: string, name: string, color: CollectionColor) => {
+    const existing = collections.find((c) => c.id === id);
+    if (!existing) return;
+    const updated: PaperCollection = { ...existing, name, color, updatedAt: new Date().toISOString() };
+    await saveCollection(updated);
+    await refreshLibrary();
+    void pushCollection(updated);
+  };
+
+  const handleConfirmDeleteCollection = async (col: PaperCollection) => {
+    const { tombstone, updatedPapers } = await softDeleteCollection(col.id);
+    await refreshLibrary();
+    if (tombstone) void pushCollectionDelete(tombstone.id, tombstone.deletedAt);
+    for (const paper of updatedPapers) void pushPaperMeta(paper);
   };
 
   const handleBackToLibrary = async () => {
@@ -811,7 +1102,8 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     setActivePaper(null);
     setSearchParams({}, { replace: true });
     if (paperToSave) {
-      await updatePaperProgress(paperToSave.id, currentPage);
+      const updated = await updatePaperProgress(paperToSave.id, currentPage);
+      if (updated) void pushPaperMeta(updated);
       await refreshLibrary();
     }
     scheduleDestroyDoc(docToClose);
@@ -871,6 +1163,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         updatedAt,
       }).catch(() => {
         // Keep in-memory translated PDF usable even if IndexedDB quota is full.
+      });
+      void updatePaperMeta(paperId, {
+        hasHiFiTranslation: true,
+        hifiJobId: result.jobId,
+        hifiScope: result.scope,
+      }).then((updated) => {
+        if (updated) void pushPaperMeta(updated);
       });
 
       const prevDoc = hifiPdfDocRef.current;
@@ -1005,8 +1304,13 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       createdAt: now,
       updatedAt: now,
     };
-    setAnnotations((prev) => [...prev, ann].sort((a, b) => a.page - b.page));
+    const nextAnns = [...annotationsRef.current, ann].sort((a, b) => a.page - b.page);
+    setAnnotations(nextAnns);
     await saveAnnotation(ann);
+    void pushPaperAnnotations(activePaper.id, nextAnns);
+    void updatePaperMeta(activePaper.id, { annotationCount: nextAnns.length }).then((u) => {
+      if (u) void pushPaperMeta(u);
+    });
     if (payload.openNotesTab) {
       setRightPanelTab('notes');
       setRightPanelOpen(true);
@@ -1017,13 +1321,23 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     const target = annotationsRef.current.find((a) => a.id === id);
     if (!target) return;
     const updated: PaperAnnotation = { ...target, note, updatedAt: new Date().toISOString() };
-    setAnnotations((prev) => prev.map((a) => (a.id === id ? updated : a)));
+    const nextAnns = annotationsRef.current.map((a) => (a.id === id ? updated : a));
+    setAnnotations(nextAnns);
     await saveAnnotation(updated);
+    void pushPaperAnnotations(target.paperId, nextAnns);
   }, []);
 
   const handleDeleteAnnotation = async (id: string) => {
-    setAnnotations((prev) => prev.filter((a) => a.id !== id));
+    const paperId = activePaper?.id;
+    const nextAnns = annotationsRef.current.filter((a) => a.id !== id);
+    setAnnotations(nextAnns);
     await deleteAnnotation(id);
+    if (paperId) {
+      void pushPaperAnnotations(paperId, nextAnns);
+      void updatePaperMeta(paperId, { annotationCount: nextAnns.length }).then((u) => {
+        if (u) void pushPaperMeta(u);
+      });
+    }
   };
 
   const handleRunTranslate = async (overrideSource?: string) => {
@@ -1781,13 +2095,26 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       {!activePaper || !pdfDoc ? (
         <PaperLibrary
           papers={papers}
+          collections={collections}
+          badgesMap={badgesMap}
+          syncStatus={syncStatus}
           isImporting={isImporting}
           importError={importError}
-          onUploadFile={handleUploadFile}
-          onImportIdentifier={handleImportIdentifier}
-          onOpenPaper={openStoredPaper}
+          onManualSync={() => { void runLibrarySync(); }}
+          onOpenImportDialog={() => setIsImportOpen(true)}
+          onUploadFiles={(files, options) => { void handleUploadFiles(files, options); }}
+          onOpenPaper={(paper) => { void openStoredPaper(paper); }}
+          onEditPaper={(paper) => setEditingPaper(paper)}
           onCitePaper={(paper) => setCitationTarget(paper)}
-          onDeletePaper={handleDeletePaper}
+          onRequestDeletePapers={(targets) => setDeletePapersTarget(targets)}
+          onToggleStar={(paper) => { void handleToggleStar(paper); }}
+          onChangeStatus={(paper, status) => { void handleChangeStatus(paper, status); }}
+          onBatchMoveToCollection={(ids, colId) => { void handleBatchMoveToCollection(ids, colId); }}
+          onBatchAddTag={(ids, nextTag) => { void handleBatchAddTag(ids, nextTag); }}
+          onBatchChangeStatus={(ids, status) => { void handleBatchChangeStatus(ids, status); }}
+          onCreateCollection={(name, color) => { void handleCreateCollection(name, color); }}
+          onRenameCollection={(id, name, color) => { void handleRenameCollection(id, name, color); }}
+          onDeleteCollection={(col) => setDeleteCollectionTarget(col)}
           onLock={onLock}
         />
       ) : (
@@ -2011,6 +2338,48 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       )}
 
       <CitationModal paper={citationTarget} onClose={() => setCitationTarget(null)} />
+      <ImportPaperDialog
+        isOpen={isImportOpen}
+        collections={collections}
+        isImporting={isImporting}
+        onClose={() => setIsImportOpen(false)}
+        onImportIdentifier={(query, options) => { void handleImportIdentifier(query, options); }}
+        onUploadFiles={(files, options) => { void handleUploadFiles(files, options); }}
+      />
+      <PaperMetadataModal
+        paper={editingPaper}
+        collections={collections}
+        onClose={() => setEditingPaper(null)}
+        onSave={(id, patch) => { void handleSaveMetadata(id, patch); }}
+      />
+      <ConfirmDeleteDialog
+        open={Boolean(deletePapersTarget?.length)}
+        title="确认删除文献？"
+        description={
+          deletePapersTarget?.length === 1
+            ? `将删除《${deletePapersTarget[0].title}》并同步从云端移除。`
+            : `将删除所选的 ${deletePapersTarget?.length ?? 0} 篇文献并同步从云端移除。`
+        }
+        onCancel={() => setDeletePapersTarget(null)}
+        onConfirm={() => {
+          if (deletePapersTarget?.length) {
+            void handleConfirmDeletePapers(deletePapersTarget);
+          }
+          setDeletePapersTarget(null);
+        }}
+      />
+      <ConfirmDeleteDialog
+        open={Boolean(deleteCollectionTarget)}
+        title="确认删除分组？"
+        description={`将解散分组「${deleteCollectionTarget?.name ?? ''}」，组内文献不会被删除。`}
+        onCancel={() => setDeleteCollectionTarget(null)}
+        onConfirm={() => {
+          if (deleteCollectionTarget) {
+            void handleConfirmDeleteCollection(deleteCollectionTarget);
+          }
+          setDeleteCollectionTarget(null);
+        }}
+      />
       <GlossaryModal
         isOpen={isGlossaryOpen}
         glossary={artifacts?.glossary}

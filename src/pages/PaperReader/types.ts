@@ -100,6 +100,18 @@ export interface OutlineNode {
   children: OutlineNode[];
 }
 
+export type ReadingStatus = 'unread' | 'reading' | 'read';
+export type CollectionColor = 'cobalt' | 'emerald' | 'amber' | 'rose' | 'violet' | 'slate';
+
+export interface PaperCollection {
+  id: string;
+  name: string;
+  color: CollectionColor;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string;
+}
+
 export interface StoredPaper {
   id: string;
   title: string;
@@ -118,6 +130,18 @@ export interface StoredPaper {
   bibtex: string;
   pdfBlob?: Blob;
   extractedPages?: PageTextData[];
+  readingStatus?: ReadingStatus;
+  starred?: boolean;
+  collectionIds?: string[];
+  tags?: string[];
+  memo?: string;
+  hasHiFiTranslation?: boolean;
+  hifiJobId?: string;
+  hifiScope?: 'body' | 'full';
+  annotationCount?: number;
+  hasCloudPdf?: boolean;
+  pdfSizeBytes?: number;
+  deletedAt?: string;
 }
 
 export interface PaperAnnotation {
@@ -174,34 +198,3 @@ export interface PaperAiArtifacts {
   chatMessages: ReaderChatMessage[];
   updatedAt: string;
 }
-
-export interface SamplePaperPreset {
-  id: string;
-  identifier: string;
-  title: string;
-  authors: string;
-  venue: string;
-  year: number;
-  tag: string;
-}
-
-export const SAMPLE_PAPERS: SamplePaperPreset[] = [
-  {
-    id: 'sample-attention',
-    identifier: '1706.03762',
-    title: 'Attention Is All You Need',
-    authors: 'Vaswani et al.',
-    venue: 'NeurIPS · arXiv:1706.03762',
-    year: 2017,
-    tag: 'Transformer',
-  },
-  {
-    id: 'sample-plos-hiit',
-    identifier: '10.1371/journal.pone.0271845',
-    title: 'Effects of high-intensity interval training on physical morphology, cardiorespiratory fitness and metabolic risk factors of cardiovascular disease in children and adolescents',
-    authors: 'Jie Men, ..., Junli Wang',
-    venue: 'PLoS ONE · DOI:10.1371/journal.pone.0271845',
-    year: 2023,
-    tag: 'Meta-Analysis',
-  },
-];

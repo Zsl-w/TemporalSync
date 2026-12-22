@@ -1,382 +1,993 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowRight,
+  ArrowDown,
+  ArrowUp,
   BookOpen,
-  Clock,
   FileUp,
   Globe2,
   Loader2,
   Lock,
+  MessageSquare,
+  Pencil,
   Quote,
-  Sparkles,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Star,
   Trash2,
+  X,
 } from 'lucide-react';
-import { m, useReducedMotion } from 'motion/react';
-import { cardRiseProps } from '../../../lib/motion';
-import { SAMPLE_PAPERS, type SamplePaperPreset, type StoredPaper } from '../types';
+import type { PaperBadgeSummary } from '../../../lib/readerDb';
+import {
+  COLLECTION_COLOR_HEX,
+  STATUS_LABELS,
+  buildBatchBibTeX,
+  computeSidebarCounts,
+  filterAndSortPapers,
+  formatAuthorsShort,
+  formatCompactDate,
+  formatVenueShort,
+  getEffectiveStatus,
+  getNoteCount,
+  hasHiFiBadge,
+  nextReadingStatus,
+  type LibrarySortDir,
+  type LibrarySortKey,
+  type LibraryViewKey,
+} from '../libraryFilter';
+import type { CollectionColor, PaperCollection, ReadingStatus, StoredPaper } from '../types';
+import { LibrarySidebar } from './LibrarySidebar';
+import type { ImportPresetOptions } from './ImportPaperDialog';
+
+export type SyncStatusMode = 'idle' | 'syncing' | 'synced' | 'offline';
 
 interface PaperLibraryProps {
   papers: StoredPaper[];
+  collections: PaperCollection[];
+  badgesMap: Record<string, PaperBadgeSummary>;
+  syncStatus: SyncStatusMode;
   isImporting: boolean;
   importError: string | null;
-  onUploadFile: (file: File) => void;
-  onImportIdentifier: (query: string) => void;
+  onManualSync: () => void;
+  onOpenImportDialog: () => void;
+  onUploadFiles: (files: File[], options?: ImportPresetOptions) => void;
   onOpenPaper: (paper: StoredPaper) => void;
+  onEditPaper: (paper: StoredPaper) => void;
   onCitePaper: (paper: StoredPaper) => void;
-  onDeletePaper: (id: string) => void;
+  onRequestDeletePapers: (papers: StoredPaper[]) => void;
+  onToggleStar: (paper: StoredPaper) => void;
+  onChangeStatus: (paper: StoredPaper, status: ReadingStatus) => void;
+  onBatchMoveToCollection: (ids: string[], collectionId: string) => void;
+  onBatchAddTag: (ids: string[], tag: string) => void;
+  onBatchChangeStatus: (ids: string[], status: ReadingStatus) => void;
+  onCreateCollection: (name: string, color: CollectionColor) => void;
+  onRenameCollection: (id: string, name: string, color: CollectionColor) => void;
+  onDeleteCollection: (collection: PaperCollection) => void;
   onLock?: () => void;
 }
 
-function formatRelativeDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
+const STATUS_BADGE_CLASSES: Record<ReadingStatus, string> = {
+  unread: 'border-ts-hairline/75 bg-ts-surface-elevated/60 text-ts-muted',
+  reading: 'border-[var(--ts-accent-border)] bg-[var(--ts-accent-soft)] text-[var(--ts-accent)]',
+  read: 'border-[var(--ts-accent-2-border)] bg-[var(--ts-accent-2-soft)] text-[var(--ts-accent-2)]',
+};
 
 export const PaperLibrary: React.FC<PaperLibraryProps> = ({
   papers,
+  collections,
+  badgesMap,
+  syncStatus,
   isImporting,
   importError,
-  onUploadFile,
-  onImportIdentifier,
+  onManualSync,
+  onOpenImportDialog,
+  onUploadFiles,
   onOpenPaper,
+  onEditPaper,
   onCitePaper,
-  onDeletePaper,
+  onRequestDeletePapers,
+  onToggleStar,
+  onChangeStatus,
+  onBatchMoveToCollection,
+  onBatchAddTag,
+  onBatchChangeStatus,
+  onCreateCollection,
+  onRenameCollection,
+  onDeleteCollection,
   onLock,
 }) => {
-  const reduceMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [identifier, setIdentifier] = useState('');
+  const dragDepthRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const handleFileChange = (files: FileList | null) => {
-    const file = files?.[0];
-    if (file) onUploadFile(file);
+  const [view, setView] = useState<LibraryViewKey>('all');
+  const [tag, setTag] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<LibrarySortKey>('lastRead');
+  const [sortDir, setSortDir] = useState<LibrarySortDir>('desc');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [isBatchTagOpen, setIsBatchTagOpen] = useState(false);
+  const [batchTagText, setBatchTagText] = useState('');
+
+  // Keep active view valid if a collection is deleted.
+  useEffect(() => {
+    if (view.startsWith('col:')) {
+      const targetId = view.slice(4);
+      if (!collections.some((c) => c.id === targetId)) {
+        setView('all');
+      }
+    }
+  }, [collections, view]);
+
+  // Drop deleted paper IDs from selection.
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (!prev.size) return prev;
+      const valid = new Set(papers.map((p) => p.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [papers]);
+
+  const counts = useMemo(
+    () => computeSidebarCounts(papers, collections, badgesMap),
+    [papers, collections, badgesMap],
+  );
+
+  const visiblePapers = useMemo(
+    () => filterAndSortPapers(papers, { view, tag, search, sortBy, sortDir }, badgesMap),
+    [papers, view, tag, search, sortBy, sortDir, badgesMap],
+  );
+
+  const collectionMap = useMemo(() => {
+    const map = new Map<string, PaperCollection>();
+    for (const col of collections) map.set(col.id, col);
+    return map;
+  }, [collections]);
+
+  const allVisibleSelected = visiblePapers.length > 0 && visiblePapers.every((p) => selectedIds.has(p.id));
+  const someVisibleSelected = visiblePapers.some((p) => selectedIds.has(p.id));
+
+  const toggleSortColumn = (col: LibrarySortKey) => {
+    if (sortBy === col) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'title' ? 'asc' : 'desc');
+    }
   };
 
-  const handleSubmit = (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!identifier.trim() || isImporting) return;
-    onImportIdentifier(identifier.trim());
+  const toggleSelectAll = (checked: boolean) => {
+    if (checked) {
+      setSelectedIds(new Set(visiblePapers.map((p) => p.id)));
+    } else {
+      setSelectedIds(new Set());
+    }
   };
 
-  const handleSampleClick = (preset: SamplePaperPreset) => {
-    if (isImporting) return;
-    onImportIdentifier(preset.identifier);
+  const toggleRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
+
+  const selectedPapers = useMemo(
+    () => papers.filter((p) => selectedIds.has(p.id)),
+    [papers, selectedIds],
+  );
+
+  const handleBatchExportBib = () => {
+    if (!selectedPapers.length) return;
+    const bib = buildBatchBibTeX(selectedPapers);
+    const blob = new Blob([bib], { type: 'application/x-bibtex;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `temporalsync-refs-${selectedPapers.length}.bib`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleBatchTagSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = batchTagText.trim();
+    if (!trimmed || !selectedIds.size) return;
+    onBatchAddTag(Array.from(selectedIds), trimmed);
+    setBatchTagText('');
+    setIsBatchTagOpen(false);
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    const files = Array.from(e.dataTransfer.files).filter(
+      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'),
+    );
+    if (files.length) onUploadFiles(files);
+  };
+
+  const activeFilterLabel = (() => {
+    if (view === 'all') return null;
+    if (view === 'starred') return '星标';
+    if (view === 'reading') return '在读';
+    if (view === 'unread') return '未读';
+    if (view === 'read') return '已读';
+    if (view === 'hifi') return '高保真';
+    if (view === 'uncategorized') return '未分组';
+    if (view.startsWith('col:')) {
+      return collectionMap.get(view.slice(4))?.name ?? null;
+    }
+    return null;
+  })();
+
+  const renderSortIcon = (col: LibrarySortKey) => {
+    if (sortBy !== col) return null;
+    return sortDir === 'asc'
+      ? <ArrowUp size={12} aria-hidden="true" />
+      : <ArrowDown size={12} aria-hidden="true" />;
+  };
+
+  const renderMetaSubRow = (paper: StoredPaper) => {
+    const colIds = paper.collectionIds ?? [];
+    const tags = paper.tags ?? [];
+    const primaryCol = colIds.length ? collectionMap.get(colIds[0]) : undefined;
+    const isHiFi = hasHiFiBadge(paper, badgesMap);
+    const noteCount = getNoteCount(paper, badgesMap);
+    const authors = formatAuthorsShort(paper.authors);
+    const venue = formatVenueShort(paper.venue);
+
+    const bits: React.ReactNode[] = [];
+    if (authors) bits.push(<span key="auth">{authors}</span>);
+    if (venue) bits.push(<span key="venue">{venue}</span>);
+    if (paper.year) bits.push(<span key="year" className="tabular-nums">{paper.year}</span>);
+    if (primaryCol) {
+      const extraCols = colIds.length > 1 ? ` +${colIds.length - 1}` : '';
+      bits.push(
+        <span
+          key="col"
+          className="inline-flex items-center gap-1.5 text-ts-body"
+          title={colIds.map((id) => collectionMap.get(id)?.name).filter(Boolean).join('、')}
+        >
+          <span
+            className="size-1.5 shrink-0 rounded-full"
+            style={{ backgroundColor: COLLECTION_COLOR_HEX[primaryCol.color] }}
+          />
+          <span className="max-w-[120px] truncate">{primaryCol.name}{extraCols}</span>
+        </span>,
+      );
+    }
+    if (tags.length) {
+      const extraTags = tags.length > 2 ? ` +${tags.length - 2}` : '';
+      bits.push(
+        <span key="tags" title={tags.map((t) => `#${t}`).join(' ')}>
+          {tags.slice(0, 2).map((t) => `#${t}`).join(' ')}{extraTags}
+        </span>,
+      );
+    }
+    if (isHiFi) {
+      bits.push(
+        <span key="hifi" className="font-medium text-[var(--ts-accent-2)]">高保真</span>,
+      );
+    }
+    if (noteCount > 0) {
+      bits.push(<span key="notes" className="tabular-nums">{noteCount} 笔记</span>);
+    }
+    if (paper.memo) {
+      bits.push(
+        <span
+          key="memo"
+          className="inline-flex items-center text-ts-muted"
+          title={paper.memo}
+          aria-label="含备注"
+        >
+          <MessageSquare size={11} />
+        </span>,
+      );
+    }
+    if (!paper.hasCloudPdf && syncStatus === 'synced') {
+      bits.push(<span key="unsynced" className="text-amber-600 dark:text-amber-400">未同步</span>);
+    }
+
+    return bits.map((node, idx) => (
+      <React.Fragment key={idx}>
+        {idx > 0 && <span aria-hidden="true" className="text-ts-hairline">·</span>}
+        {node}
+      </React.Fragment>
+    ));
+  };
+
+  const syncPillText = syncStatus === 'syncing'
+    ? '同步中…'
+    : syncStatus === 'synced'
+      ? '已同步'
+      : '仅本地';
 
   return (
-    <div className="immersive-section pb-14 text-left">
-      <header className="border-b border-ts-hairline/70 pb-5 pt-1 sm:pb-6 sm:pt-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="inline-flex items-center gap-2.5 font-editorial text-3xl font-medium tracking-[-0.025em] text-ts-ink sm:text-4xl lg:text-[2.625rem]">
-              <BookOpen size={24} aria-hidden="true" className="text-[var(--ts-accent)]" />
-              <span>Paper Reader</span>
-            </h1>
-            <p className="mt-1.5 text-sm text-ts-muted sm:text-base">
-              Read academic PDFs with bilingual translation, AI guide, mind map, highlights, and offline IndexedDB storage.
-            </p>
+    <div
+      className="immersive-section relative pb-14 text-left"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Full-page drag-and-drop PDF overlay */}
+      {isDragging && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-6 backdrop-blur-sm"
+          style={{ backgroundColor: 'rgba(37, 88, 212, 0.14)' }}
+        >
+          <div className="liquid-card rounded-3xl border-2 border-dashed border-[var(--ts-accent)] px-10 py-8 text-center">
+            <FileUp size={28} className="mx-auto text-[var(--ts-accent)]" aria-hidden="true" />
+            <p className="mt-3 text-base font-semibold text-ts-ink">松手导入 PDF</p>
           </div>
+        </div>
+      )}
+
+      {/* Compact single-row header — NO subtitle */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-ts-hairline/70 pb-4 pt-1 sm:pt-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="inline-flex items-center gap-2.5 font-editorial text-2xl font-medium tracking-[-0.02em] text-ts-ink sm:text-[1.85rem]">
+            <BookOpen size={22} aria-hidden="true" className="text-[var(--ts-accent)]" />
+            <span>Paper Reader</span>
+          </h1>
+          <button
+            type="button"
+            onClick={onManualSync}
+            disabled={syncStatus === 'syncing'}
+            title="立即同步"
+            className={[
+              'inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors',
+              syncStatus === 'synced'
+                ? 'border-[var(--ts-accent-2-border)] bg-[var(--ts-accent-2-soft)] text-[var(--ts-accent-2)]'
+                : 'border-ts-hairline/75 bg-ts-surface-elevated/55 text-ts-muted hover:text-ts-ink',
+            ].join(' ')}
+          >
+            {syncStatus === 'syncing' ? (
+              <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+            ) : syncStatus === 'synced' ? (
+              <span className="size-1.5 rounded-full bg-[var(--ts-accent-2)]" aria-hidden="true" />
+            ) : (
+              <RefreshCw size={11} aria-hidden="true" />
+            )}
+            <span>{syncPillText}</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            multiple
+            className="sr-only"
+            onChange={(e) => {
+              if (e.target.files?.length) onUploadFiles(Array.from(e.target.files));
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={isImporting}
+            onClick={() => fileInputRef.current?.click()}
+            className="liquid-btn-primary inline-flex min-h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
+          >
+            {isImporting ? <Loader2 size={13} className="animate-spin" /> : <FileUp size={13} aria-hidden="true" />}
+            <span>上传 PDF</span>
+          </button>
+          <button
+            type="button"
+            disabled={isImporting}
+            onClick={onOpenImportDialog}
+            className="liquid-btn inline-flex min-h-9 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-ts-ink disabled:opacity-60"
+          >
+            <Globe2 size={13} aria-hidden="true" />
+            <span>DOI / arXiv</span>
+          </button>
           {onLock && (
             <button
               type="button"
               onClick={onLock}
-              className="liquid-btn inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-ts-body hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-              title="Lock Paper Reader"
+              aria-label="锁定"
+              title="锁定"
+              className="liquid-btn inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-ts-muted hover:text-ts-ink"
             >
-              <Lock size={14} aria-hidden="true" />
-              <span>Lock</span>
+              <Lock size={13} aria-hidden="true" />
+              <span className="hidden sm:inline">锁定</span>
             </button>
           )}
         </div>
       </header>
 
-      <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12" aria-label="Import literature">
-        {/* Local PDF Upload Dropzone */}
-        <m.div
-          {...cardRiseProps(reduceMotion, 0)}
-          onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            handleFileChange(e.dataTransfer.files);
-          }}
-          className={[
-            'liquid-card flex flex-col justify-between rounded-3xl p-5 transition-colors lg:col-span-6',
-            isDragging ? 'ring-2 ring-[var(--ts-accent)]' : '',
-          ].join(' ')}
-        >
-          <div className="flex items-start gap-3.5">
-            <div className="grid size-11 shrink-0 place-items-center rounded-2xl border border-ts-hairline/70 bg-ts-surface-elevated/60 text-[var(--ts-accent)]">
-              <FileUp size={20} aria-hidden="true" />
-            </div>
-            <div>
-              <h2 className="font-display text-base font-semibold text-ts-ink">Upload Local PDF</h2>
-              <p className="mt-1 text-xs leading-relaxed text-ts-muted">
-                Drag and drop a PDF file here or choose from your device (up to 50 MB). Stored locally in your browser.
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <span className="font-mono text-[11px] text-ts-muted">Offline · IndexedDB · Zero upload</span>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              className="sr-only"
-              onChange={(e) => {
-                handleFileChange(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              disabled={isImporting}
-              onClick={() => fileInputRef.current?.click()}
-              className="liquid-btn-primary inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
-            >
-              {isImporting ? <Loader2 size={14} className="animate-spin" /> : <FileUp size={14} aria-hidden="true" />}
-              <span>Choose PDF</span>
-            </button>
-          </div>
-        </m.div>
-
-        {/* arXiv / DOI Import */}
-        <m.form
-          {...cardRiseProps(reduceMotion, 1)}
-          onSubmit={handleSubmit}
-          className="liquid-card flex flex-col justify-between rounded-3xl p-5 lg:col-span-6"
-        >
-          <div className="flex items-start gap-3.5">
-            <div className="grid size-11 shrink-0 place-items-center rounded-2xl border border-ts-hairline/70 bg-ts-surface-elevated/60 text-[var(--ts-accent-2)]">
-              <Globe2 size={20} aria-hidden="true" />
-            </div>
-            <div>
-              <h2 className="font-display text-base font-semibold text-ts-ink">Import by arXiv ID or DOI</h2>
-              <p className="mt-1 text-xs leading-relaxed text-ts-muted">
-                Fetch open-access PDFs &amp; BibTeX metadata directly from arXiv, CrossRef, OpenAlex, and PLoS ONE.
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-            <label htmlFor="paper-identifier-input" className="sr-only">arXiv ID or DOI</label>
-            <input
-              id="paper-identifier-input"
-              type="text"
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
-              placeholder="arXiv ID or DOI (e.g. 1706.03762)"
-              disabled={isImporting}
-              className="liquid-input min-h-10 flex-1 rounded-full px-4 text-xs text-ts-ink placeholder:text-ts-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
-            />
-            <button
-              type="submit"
-              disabled={isImporting || !identifier.trim()}
-              className="liquid-btn-primary inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-full px-4 text-xs font-semibold disabled:opacity-60"
-            >
-              {isImporting ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} aria-hidden="true" />}
-              <span>Import</span>
-            </button>
-          </div>
-        </m.form>
-      </section>
-
       {importError && (
-        <div role="alert" className="liquid-popover mt-4 rounded-2xl border border-rose-500/35 px-4 py-3 text-xs font-medium text-ts-ink">
+        <div role="alert" className="liquid-popover mt-3 rounded-2xl border border-rose-500/35 px-4 py-2.5 text-xs font-medium text-ts-ink">
           {importError}
         </div>
       )}
 
-      {/* Quick-Start Sample Papers */}
-      <section className="mt-7" aria-label="Sample papers">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="inline-flex items-center gap-2 font-editorial text-lg font-medium text-ts-ink">
-            <Sparkles size={16} className="text-[var(--ts-accent)]" aria-hidden="true" />
-            <span>Quick-Start Samples</span>
-          </h2>
-          <span className="text-xs text-ts-muted">One-click open-access demo</span>
+      {/* Mobile / tablet slide-over sidebar drawer */}
+      {drawerOpen && (
+        <div
+          className="fixed inset-0 z-40 flex bg-black/40 p-3 backdrop-blur-sm lg:hidden"
+          onClick={() => setDrawerOpen(false)}
+        >
+          <div
+            className="liquid-card h-full w-[264px] max-w-full overflow-y-auto rounded-2xl p-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-sm font-semibold text-ts-ink">分组与筛选</span>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className="liquid-pill rounded-full px-2.5 py-1 text-xs text-ts-body"
+              >
+                完成
+              </button>
+            </div>
+            <LibrarySidebar
+              collections={collections}
+              counts={counts}
+              activeView={view}
+              activeTag={tag}
+              onSelectView={(next) => { setView(next); setDrawerOpen(false); }}
+              onSelectTag={(next) => { setTag(next); setDrawerOpen(false); }}
+              onCreateCollection={onCreateCollection}
+              onRenameCollection={onRenameCollection}
+              onDeleteCollection={onDeleteCollection}
+            />
+          </div>
         </div>
+      )}
 
-        <div className="mt-3 grid grid-cols-1 gap-3.5 md:grid-cols-2">
-          {SAMPLE_PAPERS.map((sample, index) => (
-            <m.button
-              key={sample.id}
-              {...cardRiseProps(reduceMotion, index + 2, { inView: true })}
+      {/* Two-column workspace */}
+      <div className="mt-4 flex items-start gap-4">
+        <aside className="liquid-card hidden w-[232px] shrink-0 rounded-2xl p-3.5 lg:block">
+          <LibrarySidebar
+            collections={collections}
+            counts={counts}
+            activeView={view}
+            activeTag={tag}
+            onSelectView={setView}
+            onSelectTag={setTag}
+            onCreateCollection={onCreateCollection}
+            onRenameCollection={onRenameCollection}
+            onDeleteCollection={onDeleteCollection}
+          />
+        </aside>
+
+        <main className="min-w-0 flex-1 space-y-3">
+          {/* Search + sort bar */}
+          <div className="liquid-card flex flex-wrap items-center gap-2.5 rounded-2xl p-2.5 sm:p-3">
+            <button
               type="button"
-              disabled={isImporting}
-              onClick={() => handleSampleClick(sample)}
-              className="liquid-card group block w-full rounded-2xl p-4 text-left transition hover:-translate-y-0.5 disabled:opacity-60"
+              onClick={() => setDrawerOpen(true)}
+              className="liquid-btn inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3 text-xs font-medium text-ts-ink lg:hidden"
             >
-              <div className="flex h-full flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="rounded-full border border-ts-hairline/80 bg-ts-surface-elevated/60 px-2.5 py-0.5 font-mono text-[11px] font-medium text-[var(--ts-accent)]">
-                      {sample.tag}
-                    </span>
-                    <span className="font-mono text-[11px] text-ts-muted">{sample.year}</span>
-                  </div>
-                  <h3 className="mt-2.5 line-clamp-2 text-sm font-semibold leading-snug text-ts-ink group-hover:text-[var(--ts-accent)]">
-                    {sample.title}
-                  </h3>
-                </div>
-                <div className="mt-3 flex items-center justify-between gap-2 text-xs text-ts-muted">
-                  <span className="truncate">{sample.authors} · {sample.venue}</span>
-                  <span className="inline-flex shrink-0 items-center gap-1 font-medium text-ts-ink">
-                    Open <ArrowRight size={12} aria-hidden="true" />
-                  </span>
-                </div>
-              </div>
-            </m.button>
-          ))}
-        </div>
-      </section>
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              <span>筛选</span>
+            </button>
 
-      {/* Recent Reading Library */}
-      <section className="mt-8" aria-label="Recent reading">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="inline-flex items-center gap-2 font-editorial text-lg font-medium text-ts-ink">
-            <Clock size={16} className="text-[var(--ts-accent-2)]" aria-hidden="true" />
-            <span>Recent Reading</span>
-          </h2>
-          <span className="font-mono text-xs text-ts-muted">{papers.length} {papers.length === 1 ? 'paper' : 'papers'}</span>
-        </div>
-
-        {papers.length === 0 ? (
-          <m.div {...cardRiseProps(reduceMotion, 0, { inView: true })} className="liquid-card mt-3 rounded-3xl p-8 text-center">
-            <p className="text-sm font-medium text-ts-ink">No saved papers yet</p>
-            <p className="mt-1 text-xs text-ts-muted">
-              Upload a local PDF, import an arXiv ID / DOI, or click a sample paper above to open the reader workbench.
-            </p>
-          </m.div>
-        ) : (
-          <m.div {...cardRiseProps(reduceMotion, 0, { inView: true })} className="liquid-card mt-3 overflow-hidden rounded-3xl">
-            {/* Mobile compact cards */}
-            <div className="divide-y divide-ts-hairline/55 sm:hidden">
-              {papers.map((paper) => (
-                <div key={paper.id} className="p-4">
-                  <button
-                    type="button"
-                    onClick={() => onOpenPaper(paper)}
-                    className="line-clamp-2 text-left text-sm font-medium text-ts-ink hover:text-[var(--ts-accent)]"
-                  >
-                    {paper.title}
-                  </button>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-ts-muted">
-                    <span className="rounded-full border border-ts-hairline/75 px-2 py-0.5 font-mono">
-                      {paper.venue || paper.source.toUpperCase()}
-                    </span>
-                    <span className="font-mono">p.{paper.lastPage}/{paper.pageCount}</span>
-                    <span>{formatRelativeDate(paper.lastReadAt)}</span>
-                  </div>
-                  <div className="mt-3 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenPaper(paper)}
-                      className="liquid-btn-primary inline-flex min-h-8 items-center rounded-full px-3.5 text-xs font-semibold"
-                    >
-                      Read
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onCitePaper(paper)}
-                      aria-label={`Cite ${paper.title}`}
-                      className="liquid-pill inline-flex min-h-8 items-center gap-1 rounded-full px-3 text-xs text-ts-muted hover:text-ts-ink"
-                    >
-                      <Quote size={12} />
-                      <span>Cite</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeletePaper(paper.id)}
-                      aria-label={`Delete ${paper.title}`}
-                      className="liquid-pill ml-auto grid size-8 place-items-center rounded-full text-ts-muted hover:text-rose-500"
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              ))}
+            <div className="relative min-w-[160px] flex-1">
+              <Search
+                size={14}
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ts-muted"
+              />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="搜索文献…"
+                className="liquid-input min-h-9 w-full rounded-xl pl-9 pr-3 text-xs text-ts-ink placeholder:text-ts-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+              />
             </div>
 
-            {/* Desktop table */}
-            <div className="hidden overflow-x-auto sm:block">
-              <table className="w-full border-collapse text-left text-xs sm:text-sm">
-                <thead>
-                  <tr className="border-b border-ts-hairline/70 text-[11px] font-semibold uppercase tracking-wider text-ts-muted">
-                    <th className="px-4 py-3">Title</th>
-                    <th className="hidden px-3 py-3 sm:table-cell">Source</th>
-                    <th className="hidden px-3 py-3 md:table-cell">Progress</th>
-                    <th className="hidden px-3 py-3 md:table-cell">Last Read</th>
-                    <th className="px-4 py-3 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-ts-hairline/55">
-                  {papers.map((paper) => (
-                    <tr key={paper.id} className="group transition-colors hover:bg-ts-surface-elevated/35">
-                      <td className="max-w-[360px] px-4 py-3">
-                        <button
-                          type="button"
-                          onClick={() => onOpenPaper(paper)}
-                          className="line-clamp-2 text-left font-medium text-ts-ink hover:text-[var(--ts-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+            <div className="flex items-center gap-2">
+              <label htmlFor="library-sort-select" className="sr-only">排序</label>
+              <select
+                id="library-sort-select"
+                value={sortBy}
+                onChange={(e) => {
+                  const next = e.target.value as LibrarySortKey;
+                  setSortBy(next);
+                  setSortDir(next === 'title' ? 'asc' : 'desc');
+                }}
+                className="liquid-input min-h-9 rounded-xl px-3 text-xs font-medium text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+              >
+                <option value="lastRead">最近阅读</option>
+                <option value="createdAt">添加时间</option>
+                <option value="year">年份</option>
+                <option value="title">标题</option>
+                <option value="progress">进度</option>
+              </select>
+              <span className="whitespace-nowrap px-1 text-xs font-medium tabular-nums text-ts-muted">
+                {visiblePapers.length} 篇
+              </span>
+            </div>
+          </div>
+
+          {/* Active filter chips */}
+          {(activeFilterLabel || tag || search.trim()) && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1 text-xs">
+              {activeFilterLabel && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--ts-accent-soft)] px-2.5 py-0.5 font-medium text-[var(--ts-accent)]">
+                  {activeFilterLabel}
+                  <button type="button" onClick={() => setView('all')} aria-label="清除视图筛选">
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              {tag && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--ts-accent-soft)] px-2.5 py-0.5 font-medium text-[var(--ts-accent)]">
+                  #{tag}
+                  <button type="button" onClick={() => setTag(null)} aria-label="清除标签筛选">
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              {search.trim() && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-ts-surface-elevated px-2.5 py-0.5 text-ts-body">
+                  {search.trim()}
+                  <button type="button" onClick={() => setSearch('')} aria-label="清除关键词">
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => { setView('all'); setTag(null); setSearch(''); }}
+                className="ml-1 text-xs text-ts-muted underline underline-offset-2 hover:text-ts-ink"
+              >
+                重置
+              </button>
+            </div>
+          )}
+
+          {/* Contextual batch action bar */}
+          {selectedIds.size > 0 && (
+            <div className="liquid-card flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--ts-accent-border)] bg-[var(--ts-accent-soft)] px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2.5 font-semibold text-[var(--ts-accent)]">
+                <span className="tabular-nums">已选 {selectedIds.size} 篇</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="font-normal text-ts-muted underline underline-offset-2 hover:text-ts-ink"
+                >
+                  取消
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {collections.length > 0 && (
+                  <select
+                    aria-label="移入分组"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) onBatchMoveToCollection(Array.from(selectedIds), val);
+                      e.target.value = '';
+                    }}
+                    className="liquid-input min-h-8 rounded-lg px-2 text-xs text-ts-ink"
+                  >
+                    <option value="">移入分组…</option>
+                    {collections.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name}</option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  aria-label="设置状态"
+                  defaultValue=""
+                  onChange={(e) => {
+                    const val = e.target.value as ReadingStatus | '';
+                    if (val) onBatchChangeStatus(Array.from(selectedIds), val);
+                    e.target.value = '';
+                  }}
+                  className="liquid-input min-h-8 rounded-lg px-2 text-xs text-ts-ink"
+                >
+                  <option value="">设状态…</option>
+                  <option value="unread">未读</option>
+                  <option value="reading">在读</option>
+                  <option value="read">已读</option>
+                </select>
+                {isBatchTagOpen ? (
+                  <form onSubmit={handleBatchTagSubmit} className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      value={batchTagText}
+                      onChange={(e) => setBatchTagText(e.target.value)}
+                      placeholder="标签名"
+                      autoFocus
+                      className="liquid-input min-h-8 w-24 rounded-lg px-2 text-xs text-ts-ink"
+                    />
+                    <button type="submit" className="liquid-btn-primary min-h-8 rounded-lg px-2.5 text-xs font-semibold">
+                      添加
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setIsBatchTagOpen(false); setBatchTagText(''); }}
+                      aria-label="取消"
+                      className="grid size-7 place-items-center text-ts-muted hover:text-ts-ink"
+                    >
+                      <X size={12} />
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsBatchTagOpen(true)}
+                    className="liquid-btn min-h-8 rounded-lg px-2.5 text-xs font-medium text-ts-ink"
+                  >
+                    加标签
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleBatchExportBib}
+                  className="liquid-btn min-h-8 rounded-lg px-2.5 text-xs font-medium text-ts-ink"
+                >
+                  导出 .bib
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRequestDeletePapers(selectedPapers)}
+                  className="min-h-8 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-semibold text-rose-600 dark:text-rose-400"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          )}
+
+          {visiblePapers.length === 0 ? (
+            <div className="liquid-card rounded-2xl p-10 text-center">
+              <p className="text-sm font-medium text-ts-ink">
+                {papers.length === 0 ? '暂无文献' : '无匹配文献'}
+              </p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {papers.length === 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="liquid-btn-primary min-h-9 rounded-full px-4 text-xs font-semibold"
+                    >
+                      上传 PDF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenImportDialog}
+                      className="liquid-btn min-h-9 rounded-full px-4 text-xs font-medium text-ts-ink"
+                    >
+                      DOI / arXiv
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => { setView('all'); setTag(null); setSearch(''); }}
+                    className="liquid-btn min-h-9 rounded-full px-4 text-xs font-medium text-ts-ink"
+                  >
+                    显示全部
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Desktop / Tablet Semantic Sortable Table */}
+              <div className="liquid-card hidden overflow-hidden rounded-2xl sm:block">
+                <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="文献列表">
+                  <table className="w-full table-fixed border-collapse text-left text-xs">
+                    <caption className="sr-only">文献列表</caption>
+                    <thead>
+                      <tr className="border-b border-ts-hairline/70 text-ts-muted">
+                        <th scope="col" className="w-10 px-3 py-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={allVisibleSelected}
+                            ref={(el) => {
+                              if (el) el.indeterminate = someVisibleSelected && !allVisibleSelected;
+                            }}
+                            onChange={(e) => toggleSelectAll(e.target.checked)}
+                            aria-label="全选"
+                            className="size-4 cursor-pointer rounded accent-[#2558D4]"
+                          />
+                        </th>
+                        <th scope="col" className="w-8 px-1 py-3 text-center">
+                          <span className="sr-only">星标</span>
+                        </th>
+                        <th
+                          scope="col"
+                          aria-sort={sortBy === 'title' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+                          className="font-semibold"
                         >
-                          {paper.title}
-                        </button>
-                        {paper.authors.length > 0 && (
-                          <p className="mt-0.5 truncate text-[11px] text-ts-muted">{paper.authors.slice(0, 3).join(', ')}</p>
-                        )}
-                      </td>
-                      <td className="hidden whitespace-nowrap px-3 py-3 text-xs text-ts-muted sm:table-cell">
-                        <span className="rounded-full border border-ts-hairline/75 px-2.5 py-0.5 font-mono text-[11px]">
-                          {paper.venue || paper.source.toUpperCase()}
-                        </span>
-                      </td>
-                      <td className="hidden whitespace-nowrap px-3 py-3 font-mono text-xs text-ts-muted md:table-cell">
-                        p.{paper.lastPage} / {paper.pageCount}
-                      </td>
-                      <td className="hidden whitespace-nowrap px-3 py-3 text-xs text-ts-muted md:table-cell">
-                        {formatRelativeDate(paper.lastReadAt)}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleSortColumn('title')}
+                            aria-description="Sortable"
+                            className="inline-flex w-full items-center gap-1 px-3 py-3 text-left hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ts-primary"
+                          >
+                            <span>文献</span>
+                            {renderSortIcon('title')}
+                          </button>
+                        </th>
+                        <th
+                          scope="col"
+                          aria-sort={sortBy === 'progress' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+                          className="w-[128px] whitespace-nowrap font-semibold"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleSortColumn('progress')}
+                            aria-description="Sortable"
+                            className="inline-flex w-full items-center gap-1 px-3 py-3 text-left hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ts-primary"
+                          >
+                            <span>状态 / 进度</span>
+                            {renderSortIcon('progress')}
+                          </button>
+                        </th>
+                        <th
+                          scope="col"
+                          aria-sort={sortBy === 'lastRead' ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+                          className="hidden w-[92px] whitespace-nowrap font-semibold md:table-cell"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggleSortColumn('lastRead')}
+                            aria-description="Sortable"
+                            className="inline-flex w-full items-center gap-1 px-3 py-3 text-left hover:text-ts-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ts-primary"
+                          >
+                            <span>最近</span>
+                            {renderSortIcon('lastRead')}
+                          </button>
+                        </th>
+                        <th scope="col" className="w-[158px] px-3 py-3 text-right font-semibold">
+                          操作
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-ts-hairline/50">
+                      {visiblePapers.map((paper) => {
+                        const checked = selectedIds.has(paper.id);
+                        const status = getEffectiveStatus(paper);
+                        const pct = paper.pageCount > 0 ? Math.min(100, Math.round((paper.lastPage / paper.pageCount) * 100)) : 0;
+                        const pageLabel = status === 'reading'
+                          ? `${paper.lastPage}/${paper.pageCount}`
+                          : `${paper.pageCount} 页`;
+                        return (
+                          <tr
+                            key={paper.id}
+                            className={[
+                              'group transition-colors',
+                              checked ? 'bg-[var(--ts-accent-soft)]' : 'hover:bg-ts-surface-elevated/40',
+                            ].join(' ')}
+                          >
+                            <td className="px-3 py-3.5 text-center align-middle">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleRow(paper.id)}
+                                aria-label={`选择 ${paper.title}`}
+                                className="size-4 cursor-pointer rounded accent-[#2558D4]"
+                              />
+                            </td>
+                            <td className="px-1 py-3.5 text-center align-middle">
+                              <button
+                                type="button"
+                                onClick={() => onToggleStar(paper)}
+                                aria-label={paper.starred ? '取消星标' : '加星标'}
+                                className={[
+                                  'grid size-7 place-items-center rounded-full transition',
+                                  paper.starred
+                                    ? 'text-amber-500'
+                                    : 'text-ts-muted/45 hover:text-amber-500',
+                                ].join(' ')}
+                              >
+                                <Star size={14} fill={paper.starred ? 'currentColor' : 'none'} />
+                              </button>
+                            </td>
+                            <td className="min-w-0 px-3 py-3.5 align-middle">
+                              <button
+                                type="button"
+                                onClick={() => onOpenPaper(paper)}
+                                title={paper.title}
+                                className="block w-full truncate text-left text-[13.5px] font-semibold leading-snug text-ts-ink hover:text-[var(--ts-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ts-primary"
+                              >
+                                {paper.title}
+                              </button>
+                              <div className="mt-1 flex min-w-0 items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-xs text-ts-muted">
+                                {renderMetaSubRow(paper)}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3.5 align-middle">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeStatus(paper, nextReadingStatus(status))}
+                                  title="切换状态"
+                                  className={`rounded-full border px-2 py-0.5 text-xs font-medium transition hover:opacity-80 ${STATUS_BADGE_CLASSES[status]}`}
+                                >
+                                  {STATUS_LABELS[status]}
+                                </button>
+                                <span className="text-xs tabular-nums text-ts-muted">{pageLabel}</span>
+                              </div>
+                              {status !== 'unread' && (
+                                <div className="mt-1.5 h-1 w-24 overflow-hidden rounded-full bg-ts-surface-elevated">
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${pct}%`,
+                                      backgroundColor: status === 'read' ? 'var(--ts-accent-2)' : 'var(--ts-accent)',
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </td>
+                            <td className="hidden whitespace-nowrap px-3 py-3.5 align-middle text-xs tabular-nums text-ts-muted md:table-cell">
+                              {formatCompactDate(paper.lastReadAt)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3.5 text-right align-middle">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenPaper(paper)}
+                                  className="liquid-btn-primary inline-flex min-h-7 items-center rounded-full px-3 text-xs font-semibold"
+                                >
+                                  阅读
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onEditPaper(paper)}
+                                  aria-label={`编辑 ${paper.title}`}
+                                  title="编辑"
+                                  className="grid size-7 place-items-center rounded-full text-ts-body opacity-55 transition hover:bg-ts-surface-elevated hover:opacity-100 group-hover:opacity-90"
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onCitePaper(paper)}
+                                  aria-label={`引用 ${paper.title}`}
+                                  title="引用"
+                                  className="grid size-7 place-items-center rounded-full text-ts-body opacity-55 transition hover:bg-ts-surface-elevated hover:opacity-100 group-hover:opacity-90"
+                                >
+                                  <Quote size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onRequestDeletePapers([paper])}
+                                  aria-label={`删除 ${paper.title}`}
+                                  title="删除"
+                                  className="grid size-7 place-items-center rounded-full text-ts-body opacity-45 transition hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 group-hover:opacity-85"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Mobile compact cards */}
+              <div className="space-y-2.5 sm:hidden">
+                {visiblePapers.map((paper) => {
+                  const checked = selectedIds.has(paper.id);
+                  const status = getEffectiveStatus(paper);
+                  const pageLabel = status === 'reading'
+                    ? `${paper.lastPage}/${paper.pageCount}`
+                    : `${paper.pageCount} 页`;
+                  return (
+                    <article
+                      key={paper.id}
+                      className={`liquid-card space-y-2 rounded-2xl p-3.5 ${checked ? 'ring-1 ring-[var(--ts-accent)]' : ''}`}
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleRow(paper.id)}
+                          aria-label={`选择 ${paper.title}`}
+                          className="mt-1 size-4 shrink-0 rounded accent-[#2558D4]"
+                        />
+                        <div className="min-w-0 flex-1">
                           <button
                             type="button"
                             onClick={() => onOpenPaper(paper)}
-                            className="liquid-btn-primary inline-flex min-h-8 items-center gap-1 rounded-full px-3 text-xs font-semibold"
+                            className="line-clamp-2 text-left text-[13.5px] font-semibold leading-snug text-ts-ink"
                           >
-                            Read
+                            {paper.title}
+                          </button>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-ts-muted">
+                            {renderMetaSubRow(paper)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onToggleStar(paper)}
+                          aria-label={paper.starred ? '取消星标' : '加星标'}
+                          className={`shrink-0 ${paper.starred ? 'text-amber-500' : 'text-ts-muted/45'}`}
+                        >
+                          <Star size={15} fill={paper.starred ? 'currentColor' : 'none'} />
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-ts-hairline/50 pt-2">
+                        <div className="flex items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => onChangeStatus(paper, nextReadingStatus(status))}
+                            className={`rounded-full border px-2 py-0.5 font-medium ${STATUS_BADGE_CLASSES[status]}`}
+                          >
+                            {STATUS_LABELS[status]}
+                          </button>
+                          <span className="tabular-nums text-ts-muted">{pageLabel}</span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onOpenPaper(paper)}
+                            className="liquid-btn-primary rounded-full px-3 py-1 text-xs font-semibold"
+                          >
+                            阅读
                           </button>
                           <button
                             type="button"
-                            onClick={() => onCitePaper(paper)}
-                            aria-label={`Cite ${paper.title}`}
-                            title="Cite / BibTeX"
-                            className="liquid-pill grid size-8 place-items-center rounded-full text-ts-muted hover:text-ts-ink"
+                            onClick={() => onEditPaper(paper)}
+                            aria-label="编辑"
+                            className="rounded-full px-2.5 py-1 text-xs text-ts-body hover:bg-ts-surface-elevated"
                           >
-                            <Quote size={13} />
+                            编辑
                           </button>
                           <button
                             type="button"
-                            onClick={() => onDeletePaper(paper.id)}
-                            aria-label={`Delete ${paper.title}`}
-                            title="Delete from library"
-                            className="liquid-pill grid size-8 place-items-center rounded-full text-ts-muted hover:text-rose-500"
+                            onClick={() => onRequestDeletePapers([paper])}
+                            aria-label="删除"
+                            className="rounded-full px-2 py-1 text-xs text-rose-500 hover:bg-rose-500/10"
                           >
-                            <Trash2 size={13} />
+                            删除
                           </button>
                         </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </m.div>
-        )}
-      </section>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </main>
+      </div>
     </div>
   );
 };

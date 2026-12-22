@@ -22,10 +22,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
+from library_store import LibraryStore, LibraryValidationError
 from status import read_status, update_status
 from ticket import is_usable_secret, verify_ticket
 
@@ -52,11 +53,12 @@ if not is_usable_secret(SECRET):
     raise SystemExit("HIFI_WORKER_SECRET must be set (>= 32 characters).")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+library_store = LibraryStore(DATA_DIR / "library", MAX_PDF_BYTES)
 app = FastAPI(title="TemporalSync BabelDOC worker", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
     max_age=600,
 )
@@ -160,10 +162,11 @@ async def run_job(job_id: str, job_dir: Path) -> None:
 
 def cleanup_old_jobs() -> None:
     cutoff = time.time() - KEEP_DAYS * 86400
+    protected_jobs = library_store.get_referenced_hifi_job_ids()
     for child in DATA_DIR.iterdir():
         if child.is_dir() and JOB_ID_RE.match(child.name):
             try:
-                if child.stat().st_mtime < cutoff:
+                if child.stat().st_mtime < cutoff and child.name not in protected_jobs:
                     shutil.rmtree(child, ignore_errors=True)
                     continue
                 data = read_status(child)
@@ -252,3 +255,109 @@ async def get_job_pdf(job_id: str) -> FileResponse:
         media_type="application/pdf",
         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
+
+
+# ---------------------------------------------------------------------------
+# Multi-device Paper Library Sync Routes
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/library/snapshot", dependencies=[Depends(require_ticket)])
+async def library_snapshot() -> dict[str, Any]:
+    return library_store.get_snapshot()
+
+
+@app.post("/v1/library/batch", dependencies=[Depends(require_ticket)])
+async def library_batch(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    papers = payload.get("papers") if isinstance(payload, dict) else []
+    collections = payload.get("collections") if isinstance(payload, dict) else []
+    if not isinstance(papers, list) or not isinstance(collections, list):
+        raise HTTPException(status_code=400, detail="Expected papers and collections arrays.")
+    try:
+        return library_store.apply_batch(papers, collections)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/v1/library/papers/{paper_id}", dependencies=[Depends(require_ticket)])
+async def library_upsert_paper(paper_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return library_store.upsert_paper(paper_id, payload)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/v1/library/papers/{paper_id}", dependencies=[Depends(require_ticket)])
+async def library_delete_paper(paper_id: str, deletedAt: str | None = Query(default=None)) -> dict[str, Any]:
+    try:
+        return library_store.delete_paper(paper_id, deleted_at=deletedAt)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/v1/library/papers/{paper_id}/pdf", dependencies=[Depends(require_ticket)])
+async def library_upload_paper_pdf(paper_id: str, pdf: UploadFile = File(...)) -> dict[str, Any]:
+    data = await read_pdf_upload(pdf)
+    try:
+        size = library_store.save_paper_pdf(paper_id, data)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "paperId": paper_id, "sizeBytes": size}
+
+
+@app.get("/v1/library/papers/{paper_id}/pdf", dependencies=[Depends(require_ticket)])
+async def library_download_paper_pdf(paper_id: str) -> FileResponse:
+    try:
+        path = library_store.get_paper_pdf_path(paper_id)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not path:
+        raise HTTPException(status_code=404, detail="Original PDF not found on server.")
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/v1/library/papers/{paper_id}/annotations", dependencies=[Depends(require_ticket)])
+async def library_get_annotations(paper_id: str) -> dict[str, Any]:
+    try:
+        return library_store.get_annotations(paper_id)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/v1/library/papers/{paper_id}/annotations", dependencies=[Depends(require_ticket)])
+async def library_put_annotations(paper_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    annotations = payload.get("annotations") if isinstance(payload, dict) else None
+    updated_at = payload.get("updatedAt") if isinstance(payload, dict) else None
+    if not isinstance(annotations, list):
+        raise HTTPException(status_code=400, detail="Expected annotations array.")
+    try:
+        return library_store.put_annotations(
+            paper_id,
+            annotations,
+            updated_at=updated_at if isinstance(updated_at, str) else None,
+        )
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/v1/library/collections/{collection_id}", dependencies=[Depends(require_ticket)])
+async def library_upsert_collection(collection_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return library_store.upsert_collection(collection_id, payload)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/v1/library/collections/{collection_id}", dependencies=[Depends(require_ticket)])
+async def library_delete_collection(
+    collection_id: str,
+    deletedAt: str | None = Query(default=None),
+) -> dict[str, Any]:
+    try:
+        return library_store.delete_collection(collection_id, deleted_at=deletedAt)
+    except LibraryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
