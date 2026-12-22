@@ -46,7 +46,7 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
     { key: 'reading', label: '在读', count: counts.reading },
     { key: 'unread', label: '未读', count: counts.unread },
     { key: 'read', label: '已读', count: counts.read },
-    { key: 'hifi', label: '高保真', count: counts.hifi },
+    { key: 'hifi', label: '双语精译', count: counts.hifi },
   ];
 
   const handleAddSubmit = (e: React.FormEvent) => {

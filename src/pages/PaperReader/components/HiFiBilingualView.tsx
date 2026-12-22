@@ -4,7 +4,6 @@ import {
   BookMarked,
   Columns2,
   Download,
-  Languages,
   Loader2,
   RotateCcw,
   Sparkles,
@@ -36,7 +35,6 @@ interface HiFiBilingualViewProps {
   onStartTranslate: (force: boolean) => void;
   onCancelTranslate: () => void;
   onOpenGlossary: () => void;
-  onSwitchToMirror: () => void;
   onJumpToPdfPage: (pageNumber: number) => void;
 }
 
@@ -186,7 +184,6 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
   onStartTranslate,
   onCancelTranslate,
   onOpenGlossary,
-  onSwitchToMirror,
   onJumpToPdfPage,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -436,7 +433,7 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
               className="liquid-btn-primary inline-flex min-h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold whitespace-nowrap"
             >
               <Sparkles size={13} aria-hidden="true" />
-              <span>生成高保真译文</span>
+              <span>开始双语精译</span>
             </button>
           )}
         </div>
@@ -473,11 +470,11 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
           <span className="min-w-0 flex-1">{error}</span>
           <button
             type="button"
-            onClick={onSwitchToMirror}
+            onClick={() => onStartTranslate(false)}
             className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full border border-ts-hairline/75 px-2.5 text-[11px] font-medium text-ts-ink whitespace-nowrap"
           >
-            <Languages size={12} aria-hidden="true" />
-            <span>切换到镜像对照</span>
+            <RotateCcw size={12} aria-hidden="true" />
+            <span>重试双语精译</span>
           </button>
         </div>
       )}
@@ -539,7 +536,7 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
                 <Columns2 size={24} aria-hidden="true" />
               </div>
               <h2 className="text-base font-semibold text-ts-ink sm:text-lg">
-                高保真中英对照
+                双语精译
               </h2>
               {termCount > 0 && (
                 <p className="mt-1.5 text-xs text-ts-muted">
@@ -564,18 +561,9 @@ export const HiFiBilingualView: React.FC<HiFiBilingualViewProps> = ({
                     className="liquid-btn-primary inline-flex h-10 items-center gap-2 rounded-full px-5 text-xs font-semibold"
                   >
                     <Sparkles size={14} aria-hidden="true" />
-                    <span>开始高保真翻译</span>
+                    <span>开始双语精译</span>
                   </button>
                 )}
-
-                <button
-                  type="button"
-                  onClick={onSwitchToMirror}
-                  className="liquid-pill inline-flex h-10 items-center gap-1.5 rounded-full border border-ts-hairline/75 px-4 text-xs font-medium text-ts-ink"
-                >
-                  <Languages size={14} aria-hidden="true" />
-                  <span>使用浏览器镜像对照</span>
-                </button>
               </div>
             </div>
           </div>

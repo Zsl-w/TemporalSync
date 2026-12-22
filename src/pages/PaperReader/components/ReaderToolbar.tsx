@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   ArrowLeft,
   Columns2,
-  Languages,
   Maximize2,
   Minimize2,
   PanelLeft,
@@ -164,22 +163,12 @@ export const ReaderToolbar: React.FC<ReaderToolbarProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={viewMode === 'hifi'}
+            aria-selected={viewMode === 'hifi' || viewMode === 'bilingual'}
             onClick={() => onSetViewMode('hifi')}
-            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'hifi' ? 'liquid-pill-active text-ts-ink' : ''}`}
+            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'hifi' || viewMode === 'bilingual' ? 'liquid-pill-active text-ts-ink' : ''}`}
           >
             <Columns2 size={12} aria-hidden="true" />
-            <span>高保真</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'bilingual'}
-            onClick={() => onSetViewMode('bilingual')}
-            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'bilingual' ? 'liquid-pill-active text-ts-ink' : ''}`}
-          >
-            <Languages size={12} aria-hidden="true" />
-            <span>镜像</span>
+            <span>双语精译</span>
           </button>
         </div>
       </div>

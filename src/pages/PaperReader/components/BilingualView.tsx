@@ -59,6 +59,8 @@ interface BilingualViewProps {
   onRetryFailedBlocks?: () => void;
   paperTitle?: string;
   isScannedPdf?: boolean;
+  fallbackReason?: string | null;
+  onRetryHiFi?: () => void;
 }
 
 type MirrorZoom = 'fit' | '100' | '125' | '150';
@@ -87,6 +89,8 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
   onRetryFailedBlocks,
   paperTitle,
   isScannedPdf = false,
+  fallbackReason,
+  onRetryHiFi,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef(new Map<number, HTMLDivElement>());
@@ -401,6 +405,27 @@ export const BilingualView: React.FC<BilingualViewProps> = ({
             className="h-full bg-[var(--ts-accent)] transition-all duration-300"
             style={{ width: `${Math.round((fullTranslateProgress.done / Math.max(1, fullTranslateProgress.total)) * 100)}%` }}
           />
+        </div>
+      )}
+
+      {fallbackReason && (
+        <div
+          role="status"
+          className="mx-3.5 mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-ts-ink"
+        >
+          <span className="min-w-0 flex-1 truncate" title={fallbackReason}>
+            双语精译暂不可用，已自动切换备用译文
+          </span>
+          {onRetryHiFi && (
+            <button
+              type="button"
+              onClick={onRetryHiFi}
+              className="liquid-pill inline-flex h-7 items-center gap-1 rounded-full border border-ts-hairline/75 px-2.5 text-[11px] font-medium text-ts-ink whitespace-nowrap"
+            >
+              <RotateCcw size={11} aria-hidden="true" />
+              <span>重试双语精译</span>
+            </button>
+          )}
         </div>
       )}
 

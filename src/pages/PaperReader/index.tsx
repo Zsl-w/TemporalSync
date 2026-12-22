@@ -429,6 +429,8 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [hifiError, setHifiError] = useState<string | null>(null);
   const hifiPdfDocRef = useRef<PdfDocumentProxy | null>(null);
   const hifiAbortRef = useRef<AbortController | null>(null);
+  const isScannedPdfRef = useRef(false);
+  const translateBilingualPageRef = useRef<((pageNumber: number) => Promise<void>) | null>(null);
 
   const isCurrentSession = useCallback((targetPaperId: string, sessionSeq: number): boolean => (
     sessionSeqRef.current === sessionSeq && activePaperIdRef.current === targetPaperId
@@ -636,6 +638,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       setAnnotations(savedAnnotations);
       setArtifacts(effectiveArtifacts);
       setTranslationsByBlockId(initialTranslations);
+      setViewMode((prev) => (prev === 'bilingual' ? 'hifi' : prev));
       setCurrentPage(Math.min(Math.max(1, paper.lastPage || 1), doc.numPages));
       setOutline(toc);
       setPagesText(initialPages);
@@ -1094,6 +1097,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     setHifiJobProgress(null);
     setHifiError(null);
     setIsHiFiTranslating(false);
+    setViewMode((prev) => (prev === 'bilingual' ? 'hifi' : prev));
     translationsByBlockIdRef.current = {};
     setTranslationsByBlockId({});
     setArtifacts(null);
@@ -1197,8 +1201,14 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         return;
       }
       if (isCurrentSession(paperId, sessionSeq)) {
-        setHifiError(error instanceof Error ? error.message : '高保真翻译失败，请稍后重试。');
+        const message = error instanceof Error ? error.message : '双语精译失败，请稍后重试。';
+        setHifiError(message);
         setHifiJobProgress(null);
+        // Auto-fallback to hidden browser translation ONLY when no cached Hi-Fi PDF exists.
+        if (!hifiPdfDocRef.current && !isScannedPdfRef.current) {
+          setViewMode('bilingual');
+          void translateBilingualPageRef.current?.(currentPageRef.current);
+        }
       }
     } finally {
       if (hifiAbortRef.current === controller) {
@@ -1249,6 +1259,9 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     () => pagesText.length > 0 && pagesText.every((p) => (p.blocks?.length ?? 0) === 0),
     [pagesText],
   );
+  useEffect(() => {
+    isScannedPdfRef.current = isScannedPdf;
+  }, [isScannedPdf]);
   const contextExcerpt = useMemo(() => buildContextExcerpt(pagesText), [pagesText]);
   const refStart = useMemo(() => findReferencesStart(pagesText, outline), [pagesText, outline]);
   const allBlocksContext = useMemo(() => buildBlocksContextMap(pagesText), [pagesText]);
@@ -1946,6 +1959,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     });
   }, [fullTranslateProgress, isTranslatingPage, runTranslationTasks, withTranslationLock]);
 
+  useEffect(() => {
+    translateBilingualPageRef.current = handleTranslateBilingualPage;
+  }, [handleTranslateBilingualPage]);
+
   const handleTranslateAllPages = useCallback(async () => {
     if (!pdfDoc || isTranslatingPage !== null || fullTranslateProgress || isTranslatingBlocksRef.current) return;
     setBilingualError(null);
@@ -2140,7 +2157,12 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             }}
             onJumpToPage={jumpToPage}
             onSetViewMode={(mode) => {
+              const wasFallback = viewMode === 'bilingual';
               setViewMode(mode);
+              if (mode === 'hifi' && wasFallback) {
+                setHifiError(null);
+                void handleStartHiFiTranslate(false);
+              }
               if ((mode === 'bilingual' || mode === 'hifi') && window.innerWidth < 1600) {
                 setLeftDrawerOpen(false);
                 setRightPanelOpen(false);
@@ -2265,7 +2287,6 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   onStartTranslate={(force) => { void handleStartHiFiTranslate(force); }}
                   onCancelTranslate={handleCancelHiFiTranslate}
                   onOpenGlossary={() => setIsGlossaryOpen(true)}
-                  onSwitchToMirror={() => setViewMode('bilingual')}
                   onJumpToPdfPage={jumpToPdfPage}
                 />
               ) : (
@@ -2285,6 +2306,12 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   refStart={refStart}
                   translateError={bilingualError}
                   isScannedPdf={isScannedPdf}
+                  fallbackReason={hifiError}
+                  onRetryHiFi={() => {
+                    setHifiError(null);
+                    setViewMode('hifi');
+                    void handleStartHiFiTranslate(false);
+                  }}
                   onVisiblePageChange={handleVisiblePageChange}
                   onTranslatePage={handleTranslateBilingualPage}
                   onTranslateAll={handleTranslateAllPages}

@@ -245,7 +245,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
     if (view === 'reading') return '在读';
     if (view === 'unread') return '未读';
     if (view === 'read') return '已读';
-    if (view === 'hifi') return '高保真';
+    if (view === 'hifi') return '双语精译';
     if (view === 'uncategorized') return '未分组';
     if (view.startsWith('col:')) {
       return collectionMap.get(view.slice(4))?.name ?? null;
@@ -299,7 +299,7 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
     }
     if (isHiFi) {
       bits.push(
-        <span key="hifi" className="font-medium text-[var(--ts-accent-2)]">高保真</span>,
+        <span key="hifi" className="font-medium text-[var(--ts-accent-2)]">双语精译</span>,
       );
     }
     if (noteCount > 0) {

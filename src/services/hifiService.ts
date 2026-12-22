@@ -164,13 +164,13 @@ export function computeGlossaryFingerprint(terms?: GlossaryTerm[]): string {
 
 export function parseHiFiJobStatus(raw: unknown): HiFiJobStatus {
   if (!raw || typeof raw !== 'object') {
-    throw new Error('高保真翻译服务返回了无效的任务状态。');
+    throw new Error('双语精译服务返回了无效的任务状态。');
   }
   const obj = raw as Record<string, unknown>;
   const jobId = typeof obj.jobId === 'string' ? obj.jobId.trim() : '';
   const status = typeof obj.status === 'string' ? obj.status : '';
   if (!jobId || !VALID_STATUSES.has(status as HiFiJobStatusValue)) {
-    throw new Error('高保真翻译服务返回的任务状态格式无效。');
+    throw new Error('双语精译服务返回的任务状态格式无效。');
   }
   const progressRaw = typeof obj.progress === 'number' && Number.isFinite(obj.progress) ? obj.progress : 0;
   const progress = Math.max(0, Math.min(100, progressRaw));
@@ -221,14 +221,14 @@ export async function getHiFiTicket(
       throw new ReaderUnauthorizedError(await readErrorDetail(response, 'Reader access requires unlock.'));
     }
     if (response.status === 503) {
-      throw new HiFiUnavailableError('高保真翻译服务尚未在服务端配置（HIFI_WORKER_URL / HIFI_WORKER_SECRET）。');
+      throw new HiFiUnavailableError('双语精译服务尚未在服务端配置（HIFI_WORKER_URL / HIFI_WORKER_SECRET）。');
     }
     if (!response.ok) {
-      throw new Error(await readErrorDetail(response, `无法获取高保真翻译票据（HTTP ${response.status}）。`));
+      throw new Error(await readErrorDetail(response, `无法获取双语精译票据（HTTP ${response.status}）。`));
     }
     const payload: unknown = await response.json();
     if (!isTicketResponse(payload)) {
-      throw new Error('服务端返回了无效的高保真翻译票据。');
+      throw new Error('服务端返回了无效的双语精译票据。');
     }
     cachedTicket = {
       workerUrl: payload.workerUrl.replace(/\/+$/, ''),
@@ -262,7 +262,7 @@ export async function workerFetch(
       if (isAbortError(error) && signal?.aborted) throw error;
       if (error instanceof TypeError) {
         throw new HiFiUnavailableError(
-          '无法连接 BabelDOC 高保真翻译服务。请确认 worker 已启动，且 HIFI_ALLOWED_ORIGINS 包含当前站点域名。',
+          '无法连接双语精译服务。请确认 worker 已启动，且 HIFI_ALLOWED_ORIGINS 包含当前站点域名。',
         );
       }
       throw error;
@@ -318,7 +318,7 @@ export async function translatePdfHiFi(params: {
 
   const submitRes = await workerFetch('/v1/jobs', { method: 'POST', body: form }, params.signal, 90_000);
   if (!submitRes.ok) {
-    throw new Error(await readErrorDetail(submitRes, `提交高保真翻译任务失败（HTTP ${submitRes.status}）。`));
+    throw new Error(await readErrorDetail(submitRes, `提交双语精译任务失败（HTTP ${submitRes.status}）。`));
   }
   let status = parseHiFiJobStatus(await submitRes.json());
   params.onProgress?.(status);
@@ -334,7 +334,7 @@ export async function translatePdfHiFi(params: {
   }
 
   if (status.status === 'error') {
-    throw new Error(status.error || '高保真翻译任务失败。');
+    throw new Error(status.error || '双语精译任务失败。');
   }
 
   const pdfRes = await workerFetch(
