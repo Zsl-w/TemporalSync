@@ -10,7 +10,7 @@ export type { GlossaryTerm, PaperGlossary };
 
 export type AnnotationColor = 'cobalt' | 'emerald' | 'amber' | 'rose';
 export type AnnotationType = 'highlight' | 'underline' | 'note';
-export type ReaderViewMode = 'pdf' | 'bilingual';
+export type ReaderViewMode = 'pdf' | 'hifi' | 'bilingual';
 export type RightPanelTab = 'ai' | 'translate' | 'mindmap' | 'notes';
 export type LeftDrawerTab = 'outline' | 'thumbnails' | 'search' | 'notes';
 

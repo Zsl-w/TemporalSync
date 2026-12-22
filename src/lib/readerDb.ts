@@ -5,15 +5,25 @@ import type {
 } from '../pages/PaperReader/types';
 
 const DB_NAME = 'ts-reader-v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_PAPERS = 'papers';
 const STORE_PDF_BLOBS = 'pdfBlobs';
+const STORE_HIFI_PDF_BLOBS = 'hifiPdfBlobs';
 const STORE_ANNOTATIONS = 'annotations';
 const STORE_ARTIFACTS = 'aiArtifacts';
 
 interface StoredPdfBlobRecord {
   id: string;
   pdfBlob: Blob;
+  updatedAt: string;
+}
+
+export interface StoredHiFiPdfRecord {
+  id: string;
+  pdfBlob: Blob;
+  jobId: string;
+  glossaryFingerprint: string;
+  scope?: 'body' | 'full';
   updatedAt: string;
 }
 
@@ -61,6 +71,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_ARTIFACTS)) {
         db.createObjectStore(STORE_ARTIFACTS, { keyPath: 'paperId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_HIFI_PDF_BLOBS)) {
+        db.createObjectStore(STORE_HIFI_PDF_BLOBS, { keyPath: 'id' });
       }
 
       // Migrate v1 embedded pdfBlob fields into the dedicated pdfBlobs store.
@@ -235,9 +248,10 @@ export async function updatePaperProgress(id: string, lastPage: number): Promise
 }
 
 export async function deletePaper(id: string): Promise<void> {
-  return runWriteTx([STORE_PAPERS, STORE_PDF_BLOBS, STORE_ANNOTATIONS, STORE_ARTIFACTS], (tx) => {
+  return runWriteTx([STORE_PAPERS, STORE_PDF_BLOBS, STORE_HIFI_PDF_BLOBS, STORE_ANNOTATIONS, STORE_ARTIFACTS], (tx) => {
     tx.objectStore(STORE_PAPERS).delete(id);
     tx.objectStore(STORE_PDF_BLOBS).delete(id);
+    tx.objectStore(STORE_HIFI_PDF_BLOBS).delete(id);
     tx.objectStore(STORE_ARTIFACTS).delete(id);
     const annStore = tx.objectStore(STORE_ANNOTATIONS);
     const index = annStore.index('by_paper');
@@ -296,5 +310,28 @@ export async function saveAiArtifacts(artifacts: PaperAiArtifacts): Promise<void
       ...artifacts,
       updatedAt: new Date().toISOString(),
     });
+  });
+}
+
+export async function getHiFiPdfRecord(paperId: string): Promise<StoredHiFiPdfRecord | undefined> {
+  return runTx<StoredHiFiPdfRecord | undefined>([STORE_HIFI_PDF_BLOBS], 'readonly', (tx, resolve, reject) => {
+    const req = tx.objectStore(STORE_HIFI_PDF_BLOBS).get(paperId);
+    req.onsuccess = () => {
+      const record = req.result as StoredHiFiPdfRecord | undefined;
+      resolve(record && record.pdfBlob instanceof Blob ? record : undefined);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function saveHiFiPdfRecord(record: StoredHiFiPdfRecord): Promise<void> {
+  return runWriteTx([STORE_HIFI_PDF_BLOBS], (tx) => {
+    tx.objectStore(STORE_HIFI_PDF_BLOBS).put(record);
+  });
+}
+
+export async function deleteHiFiPdfRecord(paperId: string): Promise<void> {
+  return runWriteTx([STORE_HIFI_PDF_BLOBS], (tx) => {
+    tx.objectStore(STORE_HIFI_PDF_BLOBS).delete(paperId);
   });
 }

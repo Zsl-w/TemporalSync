@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Columns2,
   Languages,
   Maximize2,
   Minimize2,
@@ -145,7 +146,7 @@ export const ReaderToolbar: React.FC<ReaderToolbarProps> = ({
         </form>
       </div>
 
-      {/* Center PDF / Bilingual switch + truncated title */}
+      {/* Center PDF / Hi-Fi / Mirror switch + truncated title */}
       <div className="flex items-center gap-2.5">
         <span className="hidden max-w-[220px] truncate text-xs font-medium text-ts-muted xl:inline" title={title}>
           {title}
@@ -156,19 +157,29 @@ export const ReaderToolbar: React.FC<ReaderToolbarProps> = ({
             role="tab"
             aria-selected={viewMode === 'pdf'}
             onClick={() => onSetViewMode('pdf')}
-            className={`liquid-pill min-h-7 rounded-full px-3 text-xs font-medium ${viewMode === 'pdf' ? 'liquid-pill-active text-ts-ink' : ''}`}
+            className={`liquid-pill min-h-7 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'pdf' ? 'liquid-pill-active text-ts-ink' : ''}`}
           >
             PDF
           </button>
           <button
             type="button"
             role="tab"
+            aria-selected={viewMode === 'hifi'}
+            onClick={() => onSetViewMode('hifi')}
+            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'hifi' ? 'liquid-pill-active text-ts-ink' : ''}`}
+          >
+            <Columns2 size={12} aria-hidden="true" />
+            <span>高保真</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={viewMode === 'bilingual'}
             onClick={() => onSetViewMode('bilingual')}
-            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium ${viewMode === 'bilingual' ? 'liquid-pill-active text-ts-ink' : ''}`}
+            className={`liquid-pill inline-flex min-h-7 items-center gap-1 rounded-full px-3 text-xs font-medium whitespace-nowrap ${viewMode === 'bilingual' ? 'liquid-pill-active text-ts-ink' : ''}`}
           >
             <Languages size={12} aria-hidden="true" />
-            <span>Bilingual</span>
+            <span>镜像</span>
           </button>
         </div>
       </div>

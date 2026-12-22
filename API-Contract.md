@@ -15,6 +15,7 @@ use `{ error: string }`.
 | `POST /api/lexora/explain` | 200 · `ExplainResponse` | 400, 403, 413, 429, 500, 502 |
 | `POST /api/lexora/tutor` | 200 · `TutorResponse` | 400, 403, 413, 429, 500, 502 |
 | `POST /api/content-studio/generate` | | 410 · Content Studio moved to a separate service |
+| `GET /api/reader/hifi/ticket` | 200 · `HiFiTicketResponse` | 401, 403, 429, 503 |
 
 The legacy Content Studio route takes no input at the handler and returns
 `{ error: "Content Studio 已迁移至独立服务。" }`.
@@ -199,6 +200,27 @@ the runtime's client IP. Requests without an available IP share an unknown bucke
 ## Removed endpoints
 
 `GET /api/link-metadata` and `GET /api/avatar` were removed and return 404.
+
+## Paper Reader high-fidelity ticket
+
+`GET /api/reader/hifi/ticket` requires an unlocked Paper Reader session cookie
+(`ts_reader_session`) and an allowed origin (checked on both `GET` and
+`OPTIONS`). It mints a short-lived (2 hour) HMAC-SHA256 bearer ticket so the
+browser can upload and download PDFs directly against the self-hosted BabelDOC
+worker without passing multi-megabyte files through the serverless API.
+
+```ts
+interface HiFiTicketResponse {
+  workerUrl: string; // normalized HIFI_WORKER_URL (no trailing slash)
+  ticket: string;    // v1.<expiresAtMs>.<nonce>.<base64url-hmac-sha256>
+  expiresAt: number; // Unix epoch milliseconds
+}
+```
+
+Returns `401` when the reader session is locked, `403` when `Origin` is not
+allowed, `429` when rate-limited, and `503` when `HIFI_WORKER_URL` or a usable
+`HIFI_WORKER_SECRET` (>= 32 chars) is not configured. Responses use
+`Cache-Control: private, no-store`.
 
 ## Blog authorization
 

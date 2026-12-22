@@ -21,11 +21,13 @@ import {
   deleteAnnotation,
   deletePaper,
   getAiArtifacts,
+  getHiFiPdfRecord,
   getPaperPdfBlob,
   listAnnotations,
   listPapers,
   saveAiArtifacts,
   saveAnnotation,
+  saveHiFiPdfRecord,
   savePaper,
   updatePaperProgress,
 } from '../../lib/readerDb';
@@ -51,6 +53,14 @@ import {
   resolvePaper,
 } from '../../services/readerService';
 import {
+  clearCachedHiFiTicket,
+  computeGlossaryFingerprint,
+  translatePdfHiFi,
+  type HiFiJobStatus,
+  type HiFiTranslateScope,
+} from '../../services/hifiService';
+import {
+  ReaderUnauthorizedError,
   fetchReaderAuthStatus,
   lockReader,
   subscribeReaderAuthChange,
@@ -58,6 +68,7 @@ import {
 import { BilingualView } from './components/BilingualView';
 import { CitationModal } from './components/CitationModal';
 import { GlossaryModal } from './components/GlossaryModal';
+import { HiFiBilingualView } from './components/HiFiBilingualView';
 import { LeftDrawer } from './components/LeftDrawer';
 import { PaperLibrary } from './components/PaperLibrary';
 import { PdfViewport } from './components/PdfViewport';
@@ -373,6 +384,17 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const [isGeneratingGlossary, setIsGeneratingGlossary] = useState(false);
   const [bilingualError, setBilingualError] = useState<string | null>(null);
 
+  // High-fidelity BabelDOC translated PDF state
+  const [hifiPdfDoc, setHifiPdfDoc] = useState<PdfDocumentProxy | null>(null);
+  const [hifiPdfBlob, setHifiPdfBlob] = useState<Blob | null>(null);
+  const [hifiMeta, setHifiMeta] = useState<{ jobId: string; glossaryFingerprint: string; scope?: HiFiTranslateScope; updatedAt: string } | null>(null);
+  const [hifiScope, setHifiScope] = useState<HiFiTranslateScope>('body');
+  const [hifiJobProgress, setHifiJobProgress] = useState<HiFiJobStatus | null>(null);
+  const [isHiFiTranslating, setIsHiFiTranslating] = useState(false);
+  const [hifiError, setHifiError] = useState<string | null>(null);
+  const hifiPdfDocRef = useRef<PdfDocumentProxy | null>(null);
+  const hifiAbortRef = useRef<AbortController | null>(null);
+
   const isCurrentSession = useCallback((targetPaperId: string, sessionSeq: number): boolean => (
     sessionSeqRef.current === sessionSeq && activePaperIdRef.current === targetPaperId
   ), []);
@@ -401,6 +423,10 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   }, [pdfDoc]);
 
   useEffect(() => {
+    hifiPdfDocRef.current = hifiPdfDoc;
+  }, [hifiPdfDoc]);
+
+  useEffect(() => {
     annotationsRef.current = annotations;
   }, [annotations]);
 
@@ -413,15 +439,29 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     }
   }, []);
 
+  const cancelActiveHiFi = useCallback(() => {
+    const controller = hifiAbortRef.current;
+    hifiAbortRef.current = null;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }, []);
+
   useEffect(() => () => {
     sessionSeqRef.current += 1;
     cancelActiveTranslation();
+    cancelActiveHiFi();
     const doc = pdfDocRef.current;
     pdfDocRef.current = null;
     if (doc) {
       void doc.loadingTask.destroy().catch(() => {});
     }
-  }, [cancelActiveTranslation]);
+    const hifiDoc = hifiPdfDocRef.current;
+    hifiPdfDocRef.current = null;
+    if (hifiDoc) {
+      void hifiDoc.loadingTask.destroy().catch(() => {});
+    }
+  }, [cancelActiveTranslation, cancelActiveHiFi]);
 
   const updateTranslationsMap = useCallback((
     updater: (prev: Record<string, BlockTranslationEntry>) => Record<string, BlockTranslationEntry>,
@@ -447,10 +487,19 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const openStoredPaper = useCallback(async (paper: StoredPaper) => {
     const nextSeq = ++sessionSeqRef.current;
     cancelActiveTranslation();
+    cancelActiveHiFi();
     const prevDoc = pdfDocRef.current;
+    const prevHiFiDoc = hifiPdfDocRef.current;
+    hifiPdfDocRef.current = null;
     setImportError(null);
     setPanelError(null);
     setBilingualError(null);
+    setHifiError(null);
+    setHifiJobProgress(null);
+    setIsHiFiTranslating(false);
+    setHifiPdfDoc(null);
+    setHifiPdfBlob(null);
+    setHifiMeta(null);
     setIsTranslatingPage(null);
     setActiveTranslatingPages(new Set());
     setFullTranslateProgress(null);
@@ -461,6 +510,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     setIsGeneratingGlossary(false);
 
     let openedDoc: PdfDocumentProxy | null = null;
+    let openedHiFiDoc: PdfDocumentProxy | null = null;
     try {
       const pdfBlob = paper.pdfBlob instanceof Blob ? paper.pdfBlob : await getPaperPdfBlob(paper.id);
       if (sessionSeqRef.current !== nextSeq) return;
@@ -476,10 +526,11 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         return;
       }
 
-      const [toc, savedAnnotations, savedArtifacts] = await Promise.all([
+      const [toc, savedAnnotations, savedArtifacts, savedHiFi] = await Promise.all([
         extractOutline(doc),
         listAnnotations(paper.id),
         getAiArtifacts(paper.id),
+        getHiFiPdfRecord(paper.id).catch(() => undefined),
       ]);
       if (sessionSeqRef.current !== nextSeq) {
         void doc.loadingTask.destroy().catch(() => {});
@@ -529,6 +580,39 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       if (prevDoc && prevDoc !== doc) {
         scheduleDestroyDoc(prevDoc);
       }
+      if (prevHiFiDoc) {
+        scheduleDestroyDoc(prevHiFiDoc);
+      }
+
+      // Open cached high-fidelity translated PDF in the background if available.
+      if (savedHiFi) {
+        void (async () => {
+          try {
+            const hifiBuffer = await savedHiFi.pdfBlob.arrayBuffer();
+            if (!isCurrentSession(paper.id, nextSeq)) return;
+            const hDoc = await openPdfFromBuffer(hifiBuffer);
+            openedHiFiDoc = hDoc;
+            if (!isCurrentSession(paper.id, nextSeq)) {
+              void hDoc.loadingTask.destroy().catch(() => {});
+              return;
+            }
+            hifiPdfDocRef.current = hDoc;
+            setHifiPdfDoc(hDoc);
+            setHifiPdfBlob(savedHiFi.pdfBlob);
+            setHifiMeta({
+              jobId: savedHiFi.jobId,
+              glossaryFingerprint: savedHiFi.glossaryFingerprint,
+              scope: savedHiFi.scope ?? 'full',
+              updatedAt: savedHiFi.updatedAt,
+            });
+            setHifiScope(savedHiFi.scope ?? 'body');
+          } catch {
+            if (openedHiFiDoc && openedHiFiDoc !== hifiPdfDocRef.current) {
+              void openedHiFiDoc.loadingTask.destroy().catch(() => {});
+            }
+          }
+        })();
+      }
 
       // Always clear stale layoutVersion artifacts unconditionally even if blocks are already current.
       if (!needsBlocks && layoutVersionMismatch && hasStaleTranslations) {
@@ -570,7 +654,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
         setImportError(error instanceof Error ? error.message : 'Unable to open PDF document.');
       }
     }
-  }, [cancelActiveTranslation, isCurrentSession, scheduleDestroyDoc, setSearchParams]);
+  }, [cancelActiveTranslation, cancelActiveHiFi, isCurrentSession, scheduleDestroyDoc, setSearchParams]);
 
   // Initial load + deep link support (?paper= or ?import=)
   useEffect(() => {
@@ -674,16 +758,26 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
     if (activePaper?.id === id) {
       sessionSeqRef.current += 1;
       cancelActiveTranslation();
+      cancelActiveHiFi();
       const docToClose = pdfDocRef.current;
       pdfDocRef.current = null;
+      const hifiDocToClose = hifiPdfDocRef.current;
+      hifiPdfDocRef.current = null;
       activePaperIdRef.current = null;
       artifactsRef.current = null;
       translationsByBlockIdRef.current = {};
       setTranslationsByBlockId({});
       setArtifacts(null);
+      setHifiPdfDoc(null);
+      setHifiPdfBlob(null);
+      setHifiMeta(null);
+      setHifiJobProgress(null);
+      setHifiError(null);
+      setIsHiFiTranslating(false);
       setActivePaper(null);
       setPdfDoc(null);
       scheduleDestroyDoc(docToClose);
+      scheduleDestroyDoc(hifiDocToClose);
     }
     await deletePaper(id);
     await refreshLibrary();
@@ -692,14 +786,23 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
   const handleBackToLibrary = async () => {
     sessionSeqRef.current += 1;
     cancelActiveTranslation();
+    cancelActiveHiFi();
     const docToClose = pdfDocRef.current;
     pdfDocRef.current = null;
+    const hifiDocToClose = hifiPdfDocRef.current;
+    hifiPdfDocRef.current = null;
     const paperToSave = activePaper;
     activePaperIdRef.current = null;
     artifactsRef.current = null;
     setIsTranslatingPage(null);
     setActiveTranslatingPages(new Set());
     setFullTranslateProgress(null);
+    setHifiPdfDoc(null);
+    setHifiPdfBlob(null);
+    setHifiMeta(null);
+    setHifiJobProgress(null);
+    setHifiError(null);
+    setIsHiFiTranslating(false);
     translationsByBlockIdRef.current = {};
     setTranslationsByBlockId({});
     setArtifacts(null);
@@ -712,7 +815,112 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
       await refreshLibrary();
     }
     scheduleDestroyDoc(docToClose);
+    scheduleDestroyDoc(hifiDocToClose);
   };
+
+  const handleStartHiFiTranslate = useCallback(async (force = false) => {
+    if (!activePaper || isHiFiTranslating) return;
+    const paperId = activePaper.id;
+    const paperTitle = activePaper.title;
+    const sessionSeq = sessionSeqRef.current;
+    cancelActiveHiFi();
+    const controller = new AbortController();
+    hifiAbortRef.current = controller;
+    setHifiError(null);
+    setIsHiFiTranslating(true);
+    setHifiJobProgress({ jobId: '', status: 'queued', progress: 0, stage: '正在上传 PDF 到 BabelDOC…' });
+
+    let nextDoc: PdfDocumentProxy | null = null;
+    try {
+      const pdfBlob = await getPaperPdfBlob(paperId);
+      if (!isCurrentSession(paperId, sessionSeq) || controller.signal.aborted) return;
+      if (!pdfBlob) {
+        throw new Error('找不到原始 PDF 文件，请重新导入论文。');
+      }
+      const result = await translatePdfHiFi({
+        pdfBlob,
+        filename: paperTitle || 'paper.pdf',
+        glossary: artifactsRef.current?.glossary?.terms,
+        scope: hifiScope,
+        force,
+        signal: controller.signal,
+        onProgress: (status) => {
+          if (isCurrentSession(paperId, sessionSeq)) {
+            setHifiJobProgress(status);
+          }
+        },
+      });
+      if (!isCurrentSession(paperId, sessionSeq) || controller.signal.aborted) return;
+
+      const buffer = await result.pdfBlob.arrayBuffer();
+      if (!isCurrentSession(paperId, sessionSeq) || controller.signal.aborted) return;
+      const opened = await openPdfFromBuffer(buffer);
+      nextDoc = opened;
+      if (!isCurrentSession(paperId, sessionSeq) || controller.signal.aborted) {
+        void opened.loadingTask.destroy().catch(() => {});
+        return;
+      }
+
+      const updatedAt = new Date().toISOString();
+      await saveHiFiPdfRecord({
+        id: paperId,
+        pdfBlob: result.pdfBlob,
+        jobId: result.jobId,
+        glossaryFingerprint: result.glossaryFingerprint,
+        scope: result.scope,
+        updatedAt,
+      }).catch(() => {
+        // Keep in-memory translated PDF usable even if IndexedDB quota is full.
+      });
+
+      const prevDoc = hifiPdfDocRef.current;
+      hifiPdfDocRef.current = opened;
+      setHifiPdfDoc(opened);
+      setHifiPdfBlob(result.pdfBlob);
+      setHifiMeta({
+        jobId: result.jobId,
+        glossaryFingerprint: result.glossaryFingerprint,
+        scope: result.scope,
+        updatedAt,
+      });
+      setHifiJobProgress(null);
+      if (prevDoc && prevDoc !== opened) {
+        scheduleDestroyDoc(prevDoc);
+      }
+    } catch (error) {
+      if (nextDoc && nextDoc !== hifiPdfDocRef.current) {
+        void nextDoc.loadingTask.destroy().catch(() => {});
+      }
+      if (isAbortError(error) || controller.signal.aborted) return;
+      if (error instanceof ReaderUnauthorizedError) {
+        clearCachedHiFiTicket();
+        onLock();
+        return;
+      }
+      if (isCurrentSession(paperId, sessionSeq)) {
+        setHifiError(error instanceof Error ? error.message : '高保真翻译失败，请稍后重试。');
+        setHifiJobProgress(null);
+      }
+    } finally {
+      if (hifiAbortRef.current === controller) {
+        hifiAbortRef.current = null;
+      }
+      if (isCurrentSession(paperId, sessionSeq)) {
+        setIsHiFiTranslating(false);
+      }
+    }
+  }, [activePaper, isHiFiTranslating, hifiScope, cancelActiveHiFi, isCurrentSession, scheduleDestroyDoc, onLock]);
+
+  const handleCancelHiFiTranslate = useCallback(() => {
+    cancelActiveHiFi();
+    setIsHiFiTranslating(false);
+    setHifiJobProgress(null);
+  }, [cancelActiveHiFi]);
+
+  const hifiGlossaryChanged = useMemo(() => {
+    if (!hifiMeta) return false;
+    return computeGlossaryFingerprint(artifacts?.glossary?.terms) !== hifiMeta.glossaryFingerprint;
+  }, [hifiMeta, artifacts?.glossary?.terms]);
 
   const handleVisiblePageChange = useCallback((page: number) => {
     setCurrentPage(page);
@@ -1606,7 +1814,7 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
             onJumpToPage={jumpToPage}
             onSetViewMode={(mode) => {
               setViewMode(mode);
-              if (mode === 'bilingual' && window.innerWidth < 1600) {
+              if ((mode === 'bilingual' || mode === 'hifi') && window.innerWidth < 1600) {
                 setLeftDrawerOpen(false);
                 setRightPanelOpen(false);
               }
@@ -1709,6 +1917,29 @@ const PaperReaderWorkspace: React.FC<{ onLock: () => void }> = ({ onLock }) => {
                   onTranslateSelection={handleTranslateSelection}
                   onTranslateSelectionInline={handleTranslateSelectionInline}
                   onExplainSelection={handleExplainSelection}
+                />
+              ) : viewMode === 'hifi' ? (
+                <HiFiBilingualView
+                  originalPdfDoc={pdfDoc}
+                  translatedPdfDoc={hifiPdfDoc}
+                  translatedPdfBlob={hifiPdfBlob}
+                  paperTitle={activePaper.title}
+                  currentPage={currentPage}
+                  jumpRequest={jumpRequest}
+                  glossary={artifacts?.glossary}
+                  glossaryChangedSinceBuild={hifiGlossaryChanged}
+                  scope={hifiScope}
+                  builtScope={hifiMeta?.scope}
+                  jobProgress={hifiJobProgress}
+                  isTranslating={isHiFiTranslating}
+                  error={hifiError}
+                  onVisiblePageChange={handleVisiblePageChange}
+                  onChangeScope={setHifiScope}
+                  onStartTranslate={(force) => { void handleStartHiFiTranslate(force); }}
+                  onCancelTranslate={handleCancelHiFiTranslate}
+                  onOpenGlossary={() => setIsGlossaryOpen(true)}
+                  onSwitchToMirror={() => setViewMode('bilingual')}
+                  onJumpToPdfPage={jumpToPdfPage}
                 />
               ) : (
                 <BilingualView
