@@ -4,6 +4,8 @@ import {
   ArrowUp,
   BookOpen,
   ChevronsUpDown,
+  Cloud,
+  CloudOff,
   FileUp,
   Globe2,
   Loader2,
@@ -11,7 +13,6 @@ import {
   MessageSquare,
   Pencil,
   Quote,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   Star,
@@ -329,12 +330,6 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
     ));
   };
 
-  const syncPillText = syncStatus === 'syncing'
-    ? '同步中…'
-    : syncStatus === 'synced'
-      ? '已同步'
-      : '仅本地';
-
   return (
     <div
       className="immersive-section relative pb-14 text-left"
@@ -370,22 +365,17 @@ export const PaperLibrary: React.FC<PaperLibraryProps> = ({
             type="button"
             onClick={onManualSync}
             disabled={syncStatus === 'syncing'}
-            title="立即同步"
-            className={[
-              'inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors',
-              syncStatus === 'synced'
-                ? 'border-[var(--ts-accent-2-border)] bg-[var(--ts-accent-2-soft)] text-[var(--ts-accent-2)]'
-                : 'border-ts-hairline/75 bg-ts-surface-elevated/55 text-ts-muted hover:text-ts-ink',
-            ].join(' ')}
+            title={syncStatus === 'syncing' ? '同步中…' : syncStatus === 'synced' ? '已同步 · 点击刷新' : '仅本地 · 点击同步'}
+            aria-label={syncStatus === 'syncing' ? '同步中…' : syncStatus === 'synced' ? '已同步，点击刷新' : '仅本地，点击同步'}
+            className="grid size-7 place-items-center rounded-full transition-colors hover:bg-ts-surface-elevated/70 disabled:opacity-70"
           >
             {syncStatus === 'syncing' ? (
-              <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+              <Loader2 size={14} className="animate-spin text-[var(--ts-accent)]" aria-hidden="true" />
             ) : syncStatus === 'synced' ? (
-              <span className="size-1.5 rounded-full bg-[var(--ts-accent-2)]" aria-hidden="true" />
+              <Cloud size={15} className="text-[var(--ts-accent-2)]" aria-hidden="true" />
             ) : (
-              <RefreshCw size={11} aria-hidden="true" />
+              <CloudOff size={15} className="text-ts-muted/65 hover:text-ts-ink" aria-hidden="true" />
             )}
-            <span>{syncPillText}</span>
           </button>
         </div>
 
