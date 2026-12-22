@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { onRequest } from '../node-functions/api/[[default]]';
 import { parseAINews, parseAIHotTopics, parseNewsCards, getAvatarUrl } from '../shared/ai-news';
@@ -578,6 +579,81 @@ test('neuro feed caching depends on every source being healthy and falls back to
   assert.equal(fromL2.headers.get('X-Cache'), 'L2-HIT');
   assert.equal(((await fromL2.json()) as { items: { id: string }[] }).items[0].id, 'p-l2');
   assert.equal(l2LoaderCalls, 1);
+});
+
+test('readBoundedBytes handles EdgeOne-style non-Web-stream request bodies', async () => {
+  const blogStore = createInMemoryBlogStore();
+  const handler = createApiHandler({
+    blogStore,
+    fetcher: async () => { throw new Error('must not fetch'); },
+  });
+  const env = { BLOG_ADMIN_PASSCODE: 'edgeone-test-pass' };
+
+  // 1. AsyncIterable body (no getReader / no cancel)
+  const makeAsyncIterableRequest = (url: string, jsonPayload: string, cookie?: string): Request => {
+    const headers = new Headers({
+      Origin: 'https://temporalsync.online',
+      'Content-Type': 'application/json',
+      ...(cookie ? { Cookie: cookie } : {}),
+    });
+    const nodeReadable = Readable.from([Buffer.from(jsonPayload)]);
+    return {
+      url,
+      method: 'POST',
+      headers,
+      body: nodeReadable,
+    } as unknown as Request;
+  };
+
+  const authRes = await handler(
+    makeAsyncIterableRequest('https://temporalsync.online/api/blogs/admin/auth', JSON.stringify({ passcode: 'edgeone-test-pass' })),
+    env,
+    { runtime: 'edgeone' },
+  );
+  noStore(authRes, 200);
+  const cookie = authRes.headers.get('Set-Cookie')?.split(';')[0] ?? '';
+  assert.ok(cookie.length > 0);
+
+  // Oversized AsyncIterable body -> 413
+  const bigAsyncRes = await handler(
+    makeAsyncIterableRequest('https://temporalsync.online/api/blogs/admin/auth', JSON.stringify({ passcode: 'a'.repeat(5000) })),
+    env,
+    { runtime: 'edgeone' },
+  );
+  noStore(bigAsyncRes, 413);
+
+  // 2. Plain shim object without getReader or Symbol.asyncIterator (uses arrayBuffer/text fallback)
+  const makeShimRequest = (url: string, payload: string, useTextOnly = false): Request => {
+    const encoded = new TextEncoder().encode(payload);
+    const headers = new Headers({
+      Origin: 'https://temporalsync.online',
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+    });
+    return {
+      url,
+      method: 'POST',
+      headers,
+      body: {},
+      ...(useTextOnly
+        ? { text: async () => payload }
+        : { arrayBuffer: async () => encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) }),
+    } as unknown as Request;
+  };
+
+  const createRes = await handler(
+    makeShimRequest('https://temporalsync.online/api/blogs', JSON.stringify({ title: 'EdgeOne Post', content: 'Hello EdgeOne' })),
+    env,
+    { runtime: 'edgeone' },
+  );
+  assert.equal(createRes.status, 201);
+
+  const oversizedTextRes = await handler(
+    makeShimRequest('https://temporalsync.online/api/blogs/admin/auth', JSON.stringify({ passcode: 'x'.repeat(5000) }), true),
+    env,
+    { runtime: 'edgeone' },
+  );
+  noStore(oversizedTextRes, 413);
 });
 
 test('streaming body cap aborts chunked requests exceeding limit', async () => {

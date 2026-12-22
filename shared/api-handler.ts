@@ -110,6 +110,53 @@ function runInBackground(
   return Promise.resolve();
 }
 
+function cancelBodyQuietly(body: unknown): void {
+  if (!body || typeof body !== 'object') return;
+  const candidate = body as { cancel?: unknown; destroy?: unknown };
+  if (typeof candidate.cancel === 'function') {
+    try {
+      const result: unknown = candidate.cancel.call(body);
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        void (result as Promise<unknown>).catch(() => {});
+      }
+    } catch {
+      // Ignore stream cancel errors on shim bodies.
+    }
+    return;
+  }
+  if (typeof candidate.destroy === 'function') {
+    try {
+      candidate.destroy.call(body);
+    } catch {
+      // Ignore stream destroy errors on shim bodies.
+    }
+  }
+}
+
+function toUint8Array(chunk: unknown): Uint8Array | null {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (typeof chunk === 'string') {
+    return new TextEncoder().encode(chunk);
+  }
+  return null;
+}
+
+function mergeChunks(chunks: Uint8Array[], total: number): Uint8Array {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 async function readBoundedBytes(
   request: Request,
   maxBytes: number,
@@ -118,41 +165,86 @@ async function readBoundedBytes(
   if (contentLengthHeader) {
     const parsed = Number(contentLengthHeader);
     if (Number.isFinite(parsed) && parsed > maxBytes) {
-      void request.body?.cancel().catch(() => {});
+      cancelBodyQuietly(request.body);
       return { ok: false, status: 413 };
     }
   }
-  if (!request.body) {
-    return { ok: true, bytes: new Uint8Array(0) };
-  }
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return { ok: false, status: 413 };
-      }
-      chunks.push(value);
+  const body: unknown = request.body;
+  if (body === null || body === undefined) {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+      return { ok: true, bytes: new Uint8Array(0) };
     }
+    return readBoundedFallback(request, maxBytes);
+  }
+  if (typeof body === 'object' && typeof (body as { getReader?: unknown }).getReader === 'function') {
+    const reader = (body as ReadableStream<Uint8Array>).getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = toUint8Array(value);
+        if (!chunk || chunk.byteLength === 0) continue;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 413 };
+        }
+        chunks.push(chunk);
+      }
+    } catch {
+      return { ok: false, status: 400 };
+    }
+    return { ok: true, bytes: mergeChunks(chunks, total) };
+  }
+  if (typeof body === 'object' && Symbol.asyncIterator in body) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for await (const rawChunk of body as AsyncIterable<unknown>) {
+        const chunk = toUint8Array(rawChunk);
+        if (!chunk || chunk.byteLength === 0) continue;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          cancelBodyQuietly(body);
+          return { ok: false, status: 413 };
+        }
+        chunks.push(chunk);
+      }
+    } catch {
+      return { ok: false, status: 400 };
+    }
+    return { ok: true, bytes: mergeChunks(chunks, total) };
+  }
+  const direct = toUint8Array(body);
+  if (direct) {
+    if (direct.byteLength > maxBytes) return { ok: false, status: 413 };
+    return { ok: true, bytes: direct };
+  }
+  return readBoundedFallback(request, maxBytes);
+}
+
+async function readBoundedFallback(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413 }> {
+  try {
+    let bytes: Uint8Array;
+    if (typeof request.arrayBuffer === 'function') {
+      bytes = new Uint8Array(await request.arrayBuffer());
+    } else if (typeof request.text === 'function') {
+      bytes = new TextEncoder().encode(await request.text());
+    } else {
+      return { ok: true, bytes: new Uint8Array(0) };
+    }
+    if (bytes.byteLength > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+    return { ok: true, bytes };
   } catch {
     return { ok: false, status: 400 };
   }
-  if (chunks.length === 1) {
-    return { ok: true, bytes: chunks[0] };
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, bytes: merged };
 }
 
 async function readBoundedText(

@@ -208,6 +208,41 @@ function hasPdfMagic(header: Uint8Array, length: number): boolean {
   return true;
 }
 
+function cancelBodyQuietly(body: unknown): void {
+  if (!body || typeof body !== 'object') return;
+  const candidate = body as { cancel?: unknown; destroy?: unknown };
+  if (typeof candidate.cancel === 'function') {
+    try {
+      const result: unknown = candidate.cancel.call(body);
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        void (result as Promise<unknown>).catch(() => {});
+      }
+    } catch {
+      // Ignore stream cancel errors on shim bodies.
+    }
+    return;
+  }
+  if (typeof candidate.destroy === 'function') {
+    try {
+      candidate.destroy.call(body);
+    } catch {
+      // Ignore stream destroy errors on shim bodies.
+    }
+  }
+}
+
+function toUint8Array(chunk: unknown): Uint8Array | null {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (typeof chunk === 'string') {
+    return new TextEncoder().encode(chunk);
+  }
+  return null;
+}
+
 export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Promise<Response> {
   if (!isAllowedPdfUrl(pdfUrl)) {
     return Response.json({ error: 'PDF host is not in the open-access allowlist' }, { status: 400 });
@@ -226,7 +261,7 @@ export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Pr
       headers: { Accept: 'application/pdf,application/octet-stream;q=0.9' },
     });
     if (res.status >= 300 && res.status < 400) {
-      void res.body?.cancel().catch(() => {});
+      cancelBodyQuietly(res.body);
       if (hop >= MAX_PDF_REDIRECTS) {
         throw new Error('UpstreamError');
       }
@@ -251,18 +286,18 @@ export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Pr
   }
 
   if (!response || !response.ok) {
-    void response?.body?.cancel().catch(() => {});
+    cancelBodyQuietly(response?.body);
     throw new Error('UpstreamError');
   }
 
   const contentLength = Number(response.headers.get('content-length') || '0');
   if (Number.isFinite(contentLength) && contentLength > MAX_PDF_BYTES) {
-    void response.body?.cancel().catch(() => {});
+    cancelBodyQuietly(response.body);
     return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
   }
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   if (contentType && !contentType.includes('pdf') && !contentType.includes('octet-stream')) {
-    void response.body?.cancel().catch(() => {});
+    cancelBodyQuietly(response.body);
     throw new Error('UpstreamError');
   }
 
@@ -270,19 +305,21 @@ export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Pr
   let headerLen = 0;
   let totalBytes = 0;
   let merged: Uint8Array;
+  const responseBody: unknown = response.body;
 
-  if (response.body) {
-    const reader = response.body.getReader();
+  if (responseBody && typeof responseBody === 'object' && typeof (responseBody as { getReader?: unknown }).getReader === 'function') {
+    const reader = (responseBody as ReadableStream<Uint8Array>).getReader();
     const chunks: Uint8Array[] = [];
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (!value || value.byteLength === 0) continue;
+        const chunk = toUint8Array(value);
+        if (!chunk || chunk.byteLength === 0) continue;
 
         if (headerLen < PDF_MAGIC.byteLength) {
-          const take = Math.min(PDF_MAGIC.byteLength - headerLen, value.byteLength);
-          headerBuf.set(value.subarray(0, take), headerLen);
+          const take = Math.min(PDF_MAGIC.byteLength - headerLen, chunk.byteLength);
+          headerBuf.set(chunk.subarray(0, take), headerLen);
           headerLen += take;
           if (headerLen === PDF_MAGIC.byteLength && !hasPdfMagic(headerBuf, headerLen)) {
             await reader.cancel().catch(() => {});
@@ -290,15 +327,57 @@ export async function proxyAllowedPdf(pdfUrl: string, fetcher: typeof fetch): Pr
           }
         }
 
-        totalBytes += value.byteLength;
+        totalBytes += chunk.byteLength;
         if (totalBytes > MAX_PDF_BYTES) {
           await reader.cancel().catch(() => {});
           return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
         }
-        chunks.push(value);
+        chunks.push(chunk);
       }
     } catch (error) {
       await reader.cancel().catch(() => {});
+      throw error;
+    }
+
+    if (!hasPdfMagic(headerBuf, headerLen)) {
+      throw new Error('UpstreamError');
+    }
+    if (chunks.length === 1) {
+      merged = chunks[0];
+    } else {
+      merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+  } else if (responseBody && typeof responseBody === 'object' && Symbol.asyncIterator in responseBody) {
+    const chunks: Uint8Array[] = [];
+    try {
+      for await (const rawChunk of responseBody as AsyncIterable<unknown>) {
+        const chunk = toUint8Array(rawChunk);
+        if (!chunk || chunk.byteLength === 0) continue;
+
+        if (headerLen < PDF_MAGIC.byteLength) {
+          const take = Math.min(PDF_MAGIC.byteLength - headerLen, chunk.byteLength);
+          headerBuf.set(chunk.subarray(0, take), headerLen);
+          headerLen += take;
+          if (headerLen === PDF_MAGIC.byteLength && !hasPdfMagic(headerBuf, headerLen)) {
+            cancelBodyQuietly(responseBody);
+            throw new Error('UpstreamError');
+          }
+        }
+
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_PDF_BYTES) {
+          cancelBodyQuietly(responseBody);
+          return Response.json({ error: 'Remote PDF exceeds 25 MB limit' }, { status: 413 });
+        }
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      cancelBodyQuietly(responseBody);
       throw error;
     }
 

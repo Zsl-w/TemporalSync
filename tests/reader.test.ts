@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApiHandler } from '../shared/api-handler';
+import { proxyAllowedPdf } from '../shared/reader-server';
 import {
   formatBibTeX,
   formatCitation,
@@ -785,4 +786,51 @@ test('reader resolve, pdf rate limits, and 128 KB AI body limit are enforced', a
     headers: { Origin: 'https://temporalsync.online', 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ mode: 'invalid-mode' }),
   }), env, { clientIp: '10.1.0.5' })).status, 400);
+});
+
+test('proxyAllowedPdf handles upstream response body without getReader while enforcing PDF magic', async () => {
+  const validPdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+  const fakeValidResponse = {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/pdf' }),
+    body: {},
+    arrayBuffer: async () => validPdfBytes.buffer.slice(0),
+  } as unknown as Response;
+
+  const okRes = await proxyAllowedPdf('https://arxiv.org/pdf/1706.03762.pdf', async () => fakeValidResponse);
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(new Uint8Array(await okRes.arrayBuffer()), validPdfBytes);
+
+  const badBytes = new Uint8Array([0x3c, 0x68, 0x74, 0x6d, 0x6c, 0x3e]);
+  const fakeBadResponse = {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/pdf' }),
+    body: {},
+    arrayBuffer: async () => badBytes.buffer.slice(0),
+  } as unknown as Response;
+
+  await assert.rejects(
+    () => proxyAllowedPdf('https://arxiv.org/pdf/1706.03762.pdf', async () => fakeBadResponse),
+    /UpstreamError/,
+  );
+
+  // AsyncIterable body without getReader
+  const asyncBody = {
+    async *[Symbol.asyncIterator]() {
+      yield validPdfBytes.subarray(0, 3);
+      yield validPdfBytes.subarray(3);
+    },
+  };
+  const fakeAsyncResponse = {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/pdf' }),
+    body: asyncBody,
+  } as unknown as Response;
+
+  const asyncRes = await proxyAllowedPdf('https://arxiv.org/pdf/1706.03762.pdf', async () => fakeAsyncResponse);
+  assert.equal(asyncRes.status, 200);
+  assert.deepEqual(new Uint8Array(await asyncRes.arrayBuffer()), validPdfBytes);
 });
